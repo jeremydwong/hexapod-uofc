@@ -122,6 +122,11 @@ def default_protocol_dir(create: bool = False) -> Path:
     return folder
 
 
+def default_data_dir() -> Path:
+    """Default folder for recorded data, outside the repo: <User Documents>/hexapod-data-shortterm."""
+    return _resolve_documents_dir() / "hexapod-data-shortterm"
+
+
 def resolve_protocol_path(path: str | Path) -> Path:
     """Resolve a protocol path directly or relative to <User Documents>/hexapod."""
     p = Path(path)

@@ -15,6 +15,7 @@ import time
 import numpy as np
 
 from uofc_hexa import vendor
+from uofc_hexa.expt.protocol import default_data_dir
 
 DT = 0.01  # 100 Hz setpoint/log loop, same as the vendor CSV player; not a real-time actuator servo
 AXES = {"sway": 0, "surge": 1, "heave": 2}
@@ -274,8 +275,8 @@ def main():
                         help="FSDI accelerationProfile: shape of the controller's start/stop ramps")
     parser.add_argument("--hold", type=float, default=3.0, help="seconds to hold at the target after the move")
     parser.add_argument("--no-plot", action="store_true")
-    parser.add_argument("--output", type=Path, default=Path("output"),
-                        help="output folder, relative to where you run the command")
+    parser.add_argument("--output", type=Path, default=default_data_dir(),
+                        help="output folder (default: %(default)s)")
     args = parser.parse_args()
     if not args.hardware:
         parser.error("--hardware is required; there is no simulation mode")

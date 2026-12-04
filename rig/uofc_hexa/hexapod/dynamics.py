@@ -143,7 +143,8 @@ def main():
     rec, rows_states, summary = Recorder(device), [], []
     t0 = lambda: time.perf_counter() - rec.t0
     try:
-        parked, _, _, _ = tp.lenient_read(device)  # start from wherever it is (normally park)
+        parked, _, _, state = tp.lenient_read(device)  # start from wherever it is (normally park)
+        tp.check_liftable(state)
         parked[2] = max(parked[2], tp.LOWEST_HEAVE_MM)
         park_pose = np.array([0.0, 0.0, tp.LOWEST_HEAVE_MM])
         device.bound = tp.LIFT_BOUND_MM

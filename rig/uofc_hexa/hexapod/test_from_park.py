@@ -22,11 +22,15 @@ import time
 import numpy as np
 
 from uofc_hexa import vendor
+from uofc_hexa.expt.protocol import default_data_dir
 from uofc_hexa.hexapod import level_move as lm
 
 LIFT_BOUND_MM = 170.0  # heave single excursion is -165.8 mm (tech sheet); lift/lower only
 LOWEST_HEAVE_MM = -165.0  # FullMatch rejects the parked pose (-165.65 mm); -165.0 is accepted
 STALL_S = 5.0  # abort lift if the platform has not moved 1 mm after this long
+# Park-mode field values >= this are operator parks (ForceSeatDI_Structs.h: 0x80 to center, 0xA0 normal,
+# 0xC0 transport). They outrank the SDK's soft parks (0x20-0x60), so our commands cannot leave them.
+OPERATOR_PARK = 0x80
 # Single-axis excursions from home, docs/PS-6TL-350-tech-sheet.pdf p.2 (sway, surge, heave).
 AXIS_LIMITS_MM = {"sway": (-265.3, 265.3), "surge": (-306.0, 273.1), "heave": (-165.8, 189.1)}
 EDGE_MARGIN_MM = 10.0  # waypoints must stay at least this far inside the tech-sheet limits
@@ -43,6 +47,13 @@ STALL_ABORT_S = 0.5
 # USB traffic down.
 READ_EVERY = 5
 READ_DEAD_S = 30.0  # relay: readback dead this long -> stop after the current trial (placeholder)
+
+
+def check_liftable(state):
+    """Raise before a lift if the hardware remote holds the platform in operator park (KNEEL / E-STOP)."""
+    if state & lm.STATE_PARK_MASK >= OPERATOR_PARK:
+        raise RuntimeError(f"Operator park is active (state=0x{state:x}): the PS-SBR remote (KNEEL / E-STOP) "
+                           "outranks our commands, so the platform cannot lift. Release it there, then retry.")
 
 
 def lenient_read(device, tilt_limit_deg=lm.TILT_LIMIT_DEG):
@@ -214,8 +225,8 @@ def main():
     parser.add_argument("--lift-rate", type=float, default=10.0, help="lift/lower setpoint rate, mm/s")
     parser.add_argument("--max-speed", type=int, default=2000)
     parser.add_argument("--hardware", action="store_true")
-    parser.add_argument("--output", type=Path, default=Path("output"),
-                        help="output folder, relative to where you run the command")
+    parser.add_argument("--output", type=Path, default=default_data_dir(),
+                        help="output folder (default: %(default)s)")
     args = parser.parse_args()
     if not args.hardware:
         parser.error("--hardware is required")
@@ -242,6 +253,7 @@ def main():
     try:
         parked, _, _, state = lenient_read(device)
         print(f"Start: pose {np.round(parked, 2)} mm, state=0x{state:x}")
+        check_liftable(state)
         parked[2] = max(parked[2], LOWEST_HEAVE_MM)
         device.bound = args.bound  # paused path check needs the full test range
         rejected = precheck_path(device, waypoints)

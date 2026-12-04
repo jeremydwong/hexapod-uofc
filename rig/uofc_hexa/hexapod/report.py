@@ -14,6 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
+from uofc_hexa.expt.protocol import default_data_dir
+
 FPS = 30
 # Illustrative geometry (m). Neutral top-joint height chosen so heave -165.8 mm stays above the base.
 BASE_R, TOP_R, NEUTRAL_H, SPREAD = 0.62, 0.42, 0.46, np.deg2rad(12)
@@ -178,8 +180,8 @@ def animation(d):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("output"),
-                        help="folder holding trajectory.csv, relative to where you run the command")
+    parser.add_argument("--output", type=Path, default=default_data_dir(),
+                        help="folder holding trajectory.csv (default: %(default)s)")
     args = parser.parse_args()
     d = load(args.output / "trajectory.csv")
     t, ph = d["time_s"], d["phase"]

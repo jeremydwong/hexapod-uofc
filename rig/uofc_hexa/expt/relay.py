@@ -82,6 +82,7 @@ class Relay(threading.Thread):
         d = self.device
         parked, _, _, state = tfp.lenient_read(d)
         print(f"Hexapod start: pose {np.round(parked, 2)} mm, state=0x{state:x}")
+        tfp.check_liftable(state)
         parked[2] = max(parked[2], tfp.LOWEST_HEAVE_MM)
         self.parked = np.array([0.0, 0.0, tfp.LOWEST_HEAVE_MM])  # always end at the park height
         d.bound = self.bound

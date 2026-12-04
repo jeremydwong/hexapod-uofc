@@ -18,6 +18,7 @@ At shutdown, the crash-safe binary streams are exported to a time-aligned 1 kHz 
 
 Run: uv run hexapod-expt-run --protocol demo_surge.json
      uv run hexapod-expt-run --hexapod --protocol experiments/demo_fast.json
+     uv run hexapod-expt-run --hexapod --protocol predictability_2x2.json --trials 1-5
      uv run hexapod-expt-emulator & uv run hexapod-expt-run --target 127.0.0.1 --mock-hexapod --auto-start
 """
 from __future__ import annotations
@@ -146,11 +147,37 @@ def _read_rt_info(io_rt_path: Path, relay_rt_path: Path | None) -> dict:
     return info
 
 
+def parse_trial_selection(text: str, n_trials: int) -> list[int]:
+    """Parse "1-5,12,20-22" into sorted, de-duplicated 1-based trial numbers within 1..n_trials."""
+    picked = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo, sep, hi = part.partition("-")
+        try:
+            a = int(lo)
+            b = int(hi) if sep else a
+        except ValueError:
+            raise ValueError(f"bad trial range {part!r}: use numbers like 1-5,12") from None
+        if a > b:
+            raise ValueError(f"bad trial range {part!r}: start is after end")
+        if a < 1 or b > n_trials:
+            raise ValueError(f"trial range {part!r} is outside 1-{n_trials}")
+        picked.update(range(a, b + 1))
+    if not picked:
+        raise ValueError("no trials selected")
+    return sorted(picked)
+
+
 def main():
     default_read_every = 1 if sys.platform.startswith("linux") else tfp.READ_EVERY
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--protocol", default="experiments/demo_surge.json",
                         help="protocol JSON path (also searches <Documents>/hexapod automatically)")
+    parser.add_argument("--trials", metavar="LIST",
+                        help="run only these trials, 1-based in protocol order, e.g. 1-5 or 1-3,21,41-42 "
+                             "(default: all); the Speedgoat numbers them 1..N, the bundle maps them back")
     parser.add_argument("--target", default="192.168.7.5", help="Speedgoat IP (127.0.0.1 for the emulator)")
     parser.add_argument("--cmd-port", type=int, default=command.DEFAULT_PORT)
     parser.add_argument("--port", type=int, default=packet.DEFAULT_PORT, help="state stream from the Speedgoat")
@@ -163,7 +190,8 @@ def main():
     parser.add_argument("--headless", metavar="PNG", help="no window: run, then save the last frame here")
     parser.add_argument("--no-plot", action="store_true", help="no matplotlib window or PNG (terminal-only runner)")
     parser.add_argument("--timeout", type=float, default=600.0, help="headless/no-plot: give up after this many s")
-    parser.add_argument("--out", default="output/expt", help="where the recorded session bundle is saved")
+    parser.add_argument("--out", default=str(protocol.default_data_dir() / "expt"),
+                        help="where the recorded session bundle is saved (default: %(default)s)")
     parser.add_argument("--export-csv", action="store_true", help="also export a flat 1 kHz aligned CSV on exit")
     parser.add_argument("--scene", action=argparse.BooleanOptionalAction, default=None,
                         help="three.js 3D scene in the browser (default: on with --hexapod unless headless/no-plot)")
@@ -197,6 +225,20 @@ def main():
 
     proto_path = protocol.resolve_protocol_path(args.protocol)
     name, trials, spec = protocol.load_full(proto_path)
+    if args.trials:
+        try:
+            picked = parse_trial_selection(args.trials, len(trials))
+        except ValueError as error:
+            parser.error(f"--trials: {error}")
+        n_protocol = len(trials)
+        trials = [trials[k - 1] for k in picked]
+        # The bundle's protocol is what actually ran: its trials[i] is recorded trial i+1.
+        spec = dict(spec)
+        spec["trials"] = [spec["trials"][k - 1] for k in picked]
+        spec["trial_selection"] = {"arg": args.trials, "n_protocol_trials": n_protocol,
+                                   "protocol_trial_numbers": picked}
+        print(f"--trials {args.trials}: running {len(picked)} of {n_protocol} protocol trials "
+              f"(recorded as trials 1-{len(picked)})")
     print(f"{name} ({proto_path}): {len(trials)} trials -> Speedgoat {args.target}:{args.cmd_port}, "
           f"state on UDP {args.port}, checksum {command.table_sum(trials):.6g}")
     if args.start_target:
@@ -346,15 +388,20 @@ def main():
         if io_proc is not None:
             io_worker.stop_io_worker(bus, io_proc)
 
+        if relay_fault:
+            (raw_dir / "relay_fault.txt").write_text(relay_fault + "\n", encoding="utf-8")
         if state_bin.exists():
             try:
+                rt_info = _read_rt_info(io_rt_json, relay_rt_json)
+                if relay_fault:
+                    rt_info["relay_fault"] = relay_fault
                 stats = recorder.export_session(
                     state_bin=state_bin,
                     out_npz=out_npz,
                     name=name,
                     relay_bin=relay_bin if (relay_bin is not None and relay_bin.exists()) else None,
                     protocol_spec=spec,
-                    rt_info=_read_rt_info(io_rt_json, relay_rt_json),
+                    rt_info=rt_info,
                     export_csv=bool(args.export_csv),
                 )
                 print(f"Saved session bundle to {out_npz}")

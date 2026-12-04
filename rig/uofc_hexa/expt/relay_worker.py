@@ -330,6 +330,7 @@ def run_relay_worker(
             _publish(ready_flag=0, alive_flag=1)
 
             print(f"Hexapod start: pose {np.round(parked, 2)} mm, state=0x{dev_state:x}")
+            tfp.check_liftable(dev_state)
             parked[2] = max(parked[2], tfp.LOWEST_HEAVE_MM)
 
             device.bound = bound
