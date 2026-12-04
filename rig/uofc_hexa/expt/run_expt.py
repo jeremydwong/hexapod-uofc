@@ -1,76 +1,45 @@
 """Run an experiment on the Speedgoat from the host: send the protocol, start it, live-plot, record.
 
-Sequence:
-  1. (--start-target) run MATLAB in batch to load and start expt_rt on the Speedgoat; or have
-     it running already (start_expt_rt.m, or set it as the target's startup app).
-  2. Wait for the Speedgoat's state stream (UDP --port, 1 kHz).
-  3. Send the protocol's trial table with the 100 Hz heartbeat (UDP --target:--cmd-port), until
-     the Speedgoat echoes every row and the same checksum. Rejected rows stop here.
-  4. Start (button, or --auto-start). The Speedgoat runs the trials on its own clock: wait at
-     home, move out, wait for the CoP to settle (or max_wait_s), return home, next trial.
-  5. At DONE, or on Stop, Start goes to 0. On exit the heartbeat keeps going until the
-     Speedgoat is idle, so it does not fault mid-move; then the stream is saved to --out.
+Multi-process OS-agnostic realtime architecture (Linux, Windows, macOS):
+  1. IO worker process (io_worker.py): isolated OS process with no GUI/GIL contention.
+     Receives the 1 kHz Speedgoat state stream (8 MB UDP buffer), streams raw records straight
+     to a crash-safe binary file (state_stream.bin), updates a lock-free SharedMemory ring
+     buffer (ShmBus), and runs the 100 Hz command/heartbeat sender.
+  2. Hexapod relay process (relay_worker.py, when --hexapod or --mock-hexapod is set):
+     isolated OS process owning ForceSeatDI. Prechecks all targets (paused), lifts to home,
+     streams setpoints read lock-free from ShmBus, logs to relay_stream.bin, and lowers/parks
+     cleanly at exit.
+  3. UI / Live Plot / 3D Viewer process (main process): reads snapshots from ShmBus at ~20 Hz.
+     Matplotlib redraws or browser 3D updates can never stall the 1 kHz logger or the hexapod
+     relay.
 
-With --hexapod the host also relays the setpoint to the platform (relay.py): it checks every
-protocol target (paused) and lifts to home before Start is allowed, streams the Speedgoat's
-setpoint at 100 Hz during the run, and lowers and parks after it. Without it, the platform
-is not touched. With --hexapod (or --scene) a meshcat 3D view (scene3d.py) shows the pose the
-relay reads back, the setpoint and the plate forces.
+At shutdown, the crash-safe binary streams are exported to a time-aligned 1 kHz .npz bundle
+(and optional .csv via --export-csv) with a full packet-integrity report.
 
-Run: uv run hexapod-expt-run --protocol experiments/demo_surge.json
-     uv run hexapod-expt-run --hexapod --protocol experiments/demo_fast.json   (the platform, USB)
-     uv run hexapod-expt-emulator & uv run hexapod-expt-run --target 127.0.0.1 --auto-start   (no Speedgoat)
+Run: uv run hexapod-expt-run --protocol demo_surge.json
+     uv run hexapod-expt-run --hexapod --protocol experiments/demo_fast.json
+     uv run hexapod-expt-emulator & uv run hexapod-expt-run --target 127.0.0.1 --mock-hexapod --auto-start
 """
 from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import json
 from pathlib import Path
-import socket
 import subprocess
 import sys
-import threading
 import time
 
-import numpy as np
-
 from uofc_hexa import vendor
-from uofc_hexa.expt import command, packet, protocol, relay
+from uofc_hexa.expt import command, io_worker, packet, protocol, recorder, relay_worker
+from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_IDLE
+from uofc_hexa.expt.live_view import animate, build_figure, start_scene, stop_scene, update
+from uofc_hexa.expt.shm_bus import ShmBus, ShmCommanderView, ShmPoseView, ShmReceiverView
 from uofc_hexa.hexapod import level_move as lm
 from uofc_hexa.hexapod import test_from_park as tfp
-from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_IDLE
-from uofc_hexa.expt.live_view import Receiver, animate, build_figure, start_scene, stop_scene, update
 
 SPEEDGOAT_DIR = Path(__file__).resolve().parents[2] / "speedgoat"
-
-
-class Commander(threading.Thread):
-    """Heartbeat + start flag + trial rows (round robin while stopped), at --rate Hz."""
-
-    def __init__(self, target, port, trials, rate_hz):
-        super().__init__(daemon=True)
-        self.addr, self.trials, self.period = (target, port), trials, 1.0 / rate_hz
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.start_flag = False
-        self.running = True
-        self.sent = 0
-
-    def run(self):
-        seq, row, next_t = 0, 0, time.perf_counter()
-        while self.running:
-            if self.start_flag:
-                data = command.pack(seq, True, len(self.trials))
-            else:
-                data = command.pack(seq, False, len(self.trials), row + 1, self.trials[row])
-                row = (row + 1) % len(self.trials)
-            try:
-                self.sock.sendto(data, self.addr)
-                self.sent += 1
-            except OSError:  # network down or unreachable: keep trying, host_ok will show it
-                pass
-            seq += 1
-            next_t += self.period
-            time.sleep(max(0.0, next_t - time.perf_counter()))
+_TERMINAL_STATES = (S_IDLE, S_DONE, S_FAULT)
 
 
 class Session:
@@ -113,6 +82,8 @@ class Session:
         elif self.relay is not None and self.relay.blind:
             self.cmd.start_flag = False  # Speedgoat finishes this trial's return, then idles
             self.status = f"{self.relay.blind}: stopped after this trial; close the window to lower and park"
+        elif self.relay is not None and not self.relay.ready:
+            self.status = "hexapod preparing (path check / lifting to home)..."
         elif int(s.n_rejected):
             self.status = f"Speedgoat REJECTED {int(s.n_rejected)} rows (limits): fix the protocol"
         elif not self.loaded(s):
@@ -144,36 +115,42 @@ def start_target(matlab):
         raise SystemExit(f"MATLAB exited with {r.returncode}; start expt_rt by hand (start_expt_rt.m)")
 
 
-def shutdown(rx, cmd, timeout_s=20.0):
-    """Start = 0, keep the heartbeat until the Speedgoat is idle (or faulted), then stop sending."""
-    cmd.start_flag = False
+def _wait_speedgoat_idle(bus: ShmBus, io_proc, timeout_s: float = 20.0) -> None:
+    """Force Start = 0 and wait for the Speedgoat to finish returning home while 1 kHz RX stays active."""
+    bus.start_flag = False
+    bus.cmd_stop = True
     t0 = time.perf_counter()
-    while rx.last is not None and int(rx.last.state) not in (S_IDLE, S_DONE, S_FAULT):
+    while io_proc.is_alive():
+        snap = bus.read_state(unpack_state=True)
+        st = None if snap is None else snap["state"]
+        if st is None or int(st.state) in _TERMINAL_STATES:
+            break
         if time.perf_counter() - t0 > timeout_s:
-            print("Speedgoat still not idle; stopping the heartbeat anyway (it will FAULT and hold)")
+            print("Speedgoat still not idle; proceeding with shutdown (it will FAULT and hold)")
             break
         time.sleep(0.05)
-    time.sleep(0.1)
-    cmd.running = False
 
 
-def save(rx, out_dir, name, relay_obj=None):
-    with rx.lock:
-        data = np.array(rx.record) if rx.record else np.zeros((0, len(packet.FIELDS)))
-    out = Path(out_dir) / f"{name}_{datetime.now():%Y%m%d_%H%M%S}.npz"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    extra = {}
-    if relay_obj is not None:  # what was sent to the hexapod and what the SDK reported, at 100 Hz
-        rows = np.array(relay_obj.rows, dtype=float) if relay_obj.rows else np.zeros((0, len(relay.FIELDS)))
-        extra = {"relay": rows, "relay_fields": np.array(relay.FIELDS)}
-    np.savez_compressed(out, data=data, fields=np.array(packet.FIELDS), **extra)
-    print(f"Saved {len(data)} packets to {out} ({rx.lost} lost, {rx.bad} bad)"
-          + (f", {len(extra['relay'])} relay rows" if extra else ""))
+def _read_rt_info(io_rt_path: Path, relay_rt_path: Path | None) -> dict:
+    info: dict = {}
+    if io_rt_path.exists():
+        try:
+            info["io_worker"] = json.loads(io_rt_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    if relay_rt_path is not None and relay_rt_path.exists():
+        try:
+            info["relay_worker"] = json.loads(relay_rt_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return info
 
 
 def main():
+    default_read_every = 1 if sys.platform.startswith("linux") else tfp.READ_EVERY
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--protocol", default="experiments/demo_surge.json")
+    parser.add_argument("--protocol", default="experiments/demo_surge.json",
+                        help="protocol JSON path (also searches <Documents>/hexapod automatically)")
     parser.add_argument("--target", default="192.168.7.5", help="Speedgoat IP (127.0.0.1 for the emulator)")
     parser.add_argument("--cmd-port", type=int, default=command.DEFAULT_PORT)
     parser.add_argument("--port", type=int, default=packet.DEFAULT_PORT, help="state stream from the Speedgoat")
@@ -184,12 +161,16 @@ def main():
     parser.add_argument("--exit-when-done", action="store_true")
     parser.add_argument("--window", type=float, default=20.0, help="seconds of history in the time plots")
     parser.add_argument("--headless", metavar="PNG", help="no window: run, then save the last frame here")
-    parser.add_argument("--timeout", type=float, default=600.0, help="headless: give up after this many s")
-    parser.add_argument("--out", default="output/expt", help="where the recorded stream is saved")
+    parser.add_argument("--no-plot", action="store_true", help="no matplotlib window or PNG (terminal-only runner)")
+    parser.add_argument("--timeout", type=float, default=600.0, help="headless/no-plot: give up after this many s")
+    parser.add_argument("--out", default="output/expt", help="where the recorded session bundle is saved")
+    parser.add_argument("--export-csv", action="store_true", help="also export a flat 1 kHz aligned CSV on exit")
     parser.add_argument("--scene", action=argparse.BooleanOptionalAction, default=None,
-                        help="meshcat 3D scene in the browser (default: on with --hexapod)")
-    hexa = parser.add_argument_group("hexapod relay (off unless --hexapod)")
+                        help="three.js 3D scene in the browser (default: on with --hexapod unless headless/no-plot)")
+    hexa = parser.add_argument_group("hexapod relay (off unless --hexapod or --mock-hexapod)")
     hexa.add_argument("--hexapod", action="store_true", help="lift, relay the setpoint to the platform, park")
+    hexa.add_argument("--mock-hexapod", action="store_true",
+                      help="run the isolated relay process against an in-process mock platform (no hardware)")
     hexa.add_argument("--library", default=vendor.default_library(),
                       help=f"ForceSeatDI native library (default: ${vendor.LIBRARY_ENV})")
     transport = hexa.add_mutually_exclusive_group()
@@ -199,116 +180,193 @@ def main():
     hexa.add_argument("--run-byte", type=int, choices=[0, 1], default=0,
                       help="pause-field value meaning RUN (0: verified on the PS-6TL-350, 2026-10-20)")
     hexa.add_argument("--max-speed", type=int, default=65535,
-                      help="FSDI maxSpeed, logical units, NOT mm/s (default: no controller cap; the "
-                           "setpoint is already speed-limited by the protocol and the relay)")
+                      help="FSDI maxSpeed, logical units, NOT mm/s (default: no controller cap)")
     hexa.add_argument("--tilt-limit", type=float, default=1.0,
-                      help="pause if reported roll/pitch/yaw exceeds this during the run, deg (fast moves "
-                           "show transient tilt: up to 0.46 deg on the M10)")
+                      help="pause if reported roll/pitch/yaw exceeds this during the run, deg")
     hexa.add_argument("--lift-rate", type=float, default=50.0, help="lift/lower peak speed, mm/s (165 mm: ~6 s at 50)")
     hexa.add_argument("--accel-profile", choices=list(lm.ACCEL_PROFILES), default="auto",
                       help="FSDI accelerationProfile: shape of the controller's start/stop ramps")
+    hexa.add_argument("--relay-rate", type=float, default=100.0, help="relay setpoint send rate, Hz (default: 100)")
+    hexa.add_argument("--read-every", type=int, default=default_read_every,
+                      help=f"poll SDK pose every N relay cycles (default: {default_read_every} on {sys.platform})")
     args = parser.parse_args()
-    if args.hexapod and not args.library:
-        parser.error(f"--hexapod needs --library (or ${vendor.LIBRARY_ENV})")
-    if args.hexapod:
-        import sys
-        sys.setswitchinterval(0.001)  # the plot and receiver share the GIL with the 100 Hz relay loop
 
-    name, trials = protocol.load(args.protocol)
-    print(f"{name}: {len(trials)} trials -> Speedgoat {args.target}:{args.cmd_port}, "
+    use_relay = bool(args.hexapod or args.mock_hexapod)
+    if args.hexapod and not args.mock_hexapod and not args.library:
+        parser.error(f"--hexapod needs --library (or ${vendor.LIBRARY_ENV})")
+
+    proto_path = protocol.resolve_protocol_path(args.protocol)
+    name, trials, spec = protocol.load_full(proto_path)
+    print(f"{name} ({proto_path}): {len(trials)} trials -> Speedgoat {args.target}:{args.cmd_port}, "
           f"state on UDP {args.port}, checksum {command.table_sum(trials):.6g}")
     if args.start_target:
         start_target(args.matlab)
 
-    rx = Receiver(args.port, args.window, record=True)
-    rx.start()
-    cmd = Commander(args.target, args.cmd_port, trials, args.rate)
-    cmd.start()
-    device = hexapod = None
-    if args.hexapod:
-        t0 = time.perf_counter()
-        while rx.last is None:  # the relay follows the stream, so it must be up before the lift
-            if time.perf_counter() - t0 > 30:
-                cmd.running = rx.stop = True
-                raise SystemExit(f"No state packets on UDP {args.port} after 30 s; hexapod not touched")
-            time.sleep(0.1)
-        device = lm.Device(args.library, args.ip, args.serial, args.run_byte, args.max_speed,
-                           lm.ACCEL_PROFILES[args.accel_profile], tfp.LIFT_BOUND_MM)
-        try:
-            hexapod = relay.Relay(device, rx, trials, lift_rate=args.lift_rate, tilt_limit_deg=args.tilt_limit)
-            hexapod.prepare()
-        except BaseException as error:
-            device.close()
-            cmd.running = rx.stop = True
-            if device.read_failures or "SDK error 2" in str(error):
-                vendor.reset_platform_usb()
-            raise
-        hexapod.start()
-    scene = start_scene(rx, hexapod) if (args.hexapod if args.scene is None else args.scene) else None
-    session = Session(rx, cmd, trials, args.auto_start or bool(args.headless),
-                      args.exit_when_done or bool(args.headless), relay=hexapod)
-    last_status = None
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = Path(args.out)
+    raw_dir = out_dir / f"{name}_{stamp}_raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    state_bin = raw_dir / "state_stream.bin"
+    relay_bin = (raw_dir / "relay_stream.bin") if use_relay else None
+    io_rt_json = raw_dir / "io_rt.json"
+    relay_rt_json = (raw_dir / "relay_rt.json") if use_relay else None
+    out_npz = out_dir / f"{name}_{stamp}.npz"
 
-    def tick():
-        nonlocal last_status
-        session.poll()
-        if session.status != last_status:
-            print(f"[{datetime.now():%H:%M:%S}] {session.status}")
-            last_status = session.status
+    bus = ShmBus.create(window_s=args.window)
+    rx = ShmReceiverView(bus, args.port)
+    cmd = ShmCommanderView(bus)
+    relay_view = ShmPoseView(bus) if use_relay else None
+    io_proc = relay_proc = scene = None
+    headless_mode = bool(args.headless or args.no_plot)
 
-    import matplotlib
-    if args.headless:
-        matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    fig, ax, lines, circles, title = build_figure()
     try:
-        if args.headless:
+        io_proc = io_worker.start_io_worker(
+            bus,
+            rx_port=args.port,
+            target_ip=args.target,
+            cmd_port=args.cmd_port,
+            trials=trials,
+            cmd_rate_hz=args.rate,
+            state_bin_path=state_bin,
+            rt_info_path=io_rt_json,
+        )
+
+        if use_relay:
+            print(f"Waiting for Speedgoat state stream on UDP {args.port} before preparing hexapod...")
+            t0 = time.perf_counter()
+            while rx.last is None:
+                if not io_proc.is_alive():
+                    raise SystemExit("IO worker exited unexpectedly before receiving Speedgoat packets")
+                if time.perf_counter() - t0 > 30.0:
+                    raise SystemExit(f"No state packets on UDP {args.port} after 30 s; hexapod not touched")
+                time.sleep(0.05)
+
+            relay_proc = relay_worker.start_relay_worker(
+                bus,
+                trials,
+                library=args.library,
+                ip=args.ip,
+                serial=args.serial,
+                run_byte=args.run_byte,
+                max_speed=args.max_speed,
+                accel_profile=args.accel_profile,
+                lift_rate=args.lift_rate,
+                tilt_limit_deg=args.tilt_limit,
+                rate_hz=args.relay_rate,
+                read_every=max(1, args.read_every),
+                relay_bin_path=relay_bin,
+                mock_device=bool(args.mock_hexapod),
+                lift_hold_s=0.2 if args.mock_hexapod else 2.0,
+                rt_info_path=relay_rt_json,
+            )
+            print("Hexapod relay process started: running path precheck and lift to home...")
+            t_prep = time.perf_counter()
+            while not relay_view.ready:
+                if relay_view.fault:
+                    raise SystemExit(f"Hexapod prepare failed: {relay_view.fault}")
+                if not relay_proc.is_alive():
+                    raise SystemExit("Hexapod relay process exited during prepare")
+                if time.perf_counter() - t_prep > 90.0:
+                    raise SystemExit("Hexapod prepare timed out after 90 s")
+                time.sleep(0.05)
+            print("Hexapod ready at home (isolated relay process streaming)")
+
+        want_scene = (use_relay and not headless_mode) if args.scene is None else bool(args.scene)
+        scene = start_scene(rx, relay_view) if want_scene else None
+        session = Session(
+            rx,
+            cmd,
+            trials,
+            args.auto_start or headless_mode,
+            args.exit_when_done or headless_mode,
+            relay=relay_view,
+        )
+        last_status = None
+
+        def tick():
+            nonlocal last_status
+            session.poll()
+            if session.status != last_status:
+                print(f"[{datetime.now():%H:%M:%S}] {session.status}")
+                last_status = session.status
+
+        if args.no_plot:
             t0 = time.perf_counter()
             while not session.finished and time.perf_counter() - t0 < args.timeout:
                 tick()
                 time.sleep(0.05)
-            update(rx, fig, ax, lines, circles, title, args.window, status=session.status)
-            fig.savefig(args.headless, dpi=90)
-            print(f"Saved {args.headless}")
         else:
-            from matplotlib.widgets import Button
-            b_start = Button(fig.add_axes([0.02, 0.02, 0.08, 0.045]), "Start", color="#d5f5e3")
-            b_stop = Button(fig.add_axes([0.11, 0.02, 0.08, 0.045]), "Stop", color="#fadbd8")
-            b_start.on_clicked(lambda _: session.start())
-            b_stop.on_clicked(lambda _: session.stop())
+            import matplotlib
+            if args.headless:
+                matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            fig, ax, lines, circles, title = build_figure()
+            if args.headless:
+                t0 = time.perf_counter()
+                while not session.finished and time.perf_counter() - t0 < args.timeout:
+                    tick()
+                    time.sleep(0.05)
+                update(rx, fig, ax, lines, circles, title, args.window, status=session.status)
+                fig.savefig(args.headless, dpi=90)
+                print(f"Saved {args.headless}")
+            else:
+                from matplotlib.widgets import Button
+                b_start = Button(fig.add_axes([0.02, 0.02, 0.08, 0.045]), "Start", color="#d5f5e3")
+                b_stop = Button(fig.add_axes([0.11, 0.02, 0.08, 0.045]), "Stop", color="#fadbd8")
+                b_start.on_clicked(lambda _: session.start())
+                b_stop.on_clicked(lambda _: session.stop())
 
-            def frame():
-                tick()
-                full = update(rx, fig, ax, lines, circles, title, args.window, status=session.status)
-                if session.finished:
-                    timer.stop()
-                    plt.close(fig)
-                    return False
-                return full
+                def frame():
+                    tick()
+                    full = update(rx, fig, ax, lines, circles, title, args.window, status=session.status)
+                    if session.finished:
+                        timer.stop()
+                        plt.close(fig)
+                        return False
+                    return full
 
-            timer = animate(fig, lines, circles, title, frame)
-            plt.show()
-            timer.stop()
+                timer = animate(fig, lines, circles, title, frame)
+                plt.show()
+                timer.stop()
     except KeyboardInterrupt:
         pass
     finally:
         print("Shutting down: Start = 0, waiting for the Speedgoat to idle")
         stop_scene(scene)
-        shutdown(rx, cmd)
-        if hexapod is not None:
+        if io_proc is not None:
+            _wait_speedgoat_idle(bus, io_proc)
+        read_failures = 0
+        relay_fault = None
+        if relay_proc is not None:
+            print("Lowering and parking the hexapod (relay process)")
+            relay_worker.stop_relay_worker(bus, relay_proc)
+            if relay_view is not None:
+                read_failures = relay_view.read_failures
+                relay_fault = relay_view.fault
+        if io_proc is not None:
+            io_worker.stop_io_worker(bus, io_proc)
+
+        if state_bin.exists():
             try:
-                print("Lowering and parking the hexapod")
-                hexapod.finish()
-            except Exception as error:  # still save the log below (a lost log hid the 14:09 fault)
-                print(f"Lowering/parking failed: {error}; platform paused, use the E-stop if needed",
-                      file=sys.stderr)
-            finally:
-                device.close()
-        rx.stop = True
-        save(rx, args.out, name, hexapod)
-        if device is not None and device.read_failures:
-            print(f"{device.read_failures} pose reads failed (SDK error {device.read_error}): "
-                  "resetting the controller's USB link")
+                stats = recorder.export_session(
+                    state_bin=state_bin,
+                    out_npz=out_npz,
+                    name=name,
+                    relay_bin=relay_bin if (relay_bin is not None and relay_bin.exists()) else None,
+                    protocol_spec=spec,
+                    rt_info=_read_rt_info(io_rt_json, relay_rt_json),
+                    export_csv=bool(args.export_csv),
+                )
+                print(f"Saved session bundle to {out_npz}")
+                print(recorder.format_integrity_report(stats))
+            except Exception as error:
+                print(f"Export failed ({error}); raw binary streams preserved in {raw_dir} "
+                      f"(recover with: uv run hexapod-expt-export {raw_dir})", file=sys.stderr)
+        bus.close()
+        bus.unlink()
+
+        if args.hexapod and not args.mock_hexapod and (read_failures > 0 or (relay_fault and "SDK error 2" in relay_fault)):
+            print(f"{read_failures} pose reads failed (fault={relay_fault}): resetting the controller's USB link")
             vendor.reset_platform_usb()
 
 

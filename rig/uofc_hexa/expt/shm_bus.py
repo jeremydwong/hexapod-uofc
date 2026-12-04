@@ -1,0 +1,647 @@
+"""Cross-platform lock-free SharedMemory IPC bus between IO, relay, and UI processes.
+
+Single SharedMemory segment with cache-line-aligned regions and seqlock (even/odd uint64)
+snapshots so the 1 kHz IO worker and 100 Hz relay worker never block on OS locks:
+
+  [0..63]      Header + control block (UI -> workers: start_flag, stop flags, n_trials)
+  [64..511]    Latest state slot (IO -> relay & UI, seqlock-protected)
+  [512..1279]  Latest relay slot (relay -> UI & scene3d, seqlock-protected)
+  [1280..1343] Ring buffer write counter (uint64)
+  [1344..end]  State ring buffer: (ring_capacity, 39) float64
+"""
+from __future__ import annotations
+
+import mmap
+from multiprocessing.shared_memory import SharedMemory
+import os
+from pathlib import Path
+import secrets
+import struct
+import sys
+import tempfile
+
+import numpy as np
+
+from uofc_hexa.expt import packet
+
+MAGIC = 0x4845584153484D31  # 'HEXASHM1'
+VERSION = 1
+N_FIELDS = len(packet.FIELDS)  # 39
+PKT_SIZE = packet.SIZE  # 312 bytes
+MIN_RING_CAPACITY = 5000
+MSG_BYTES = 256
+_FILE_PREFIX = "file:"
+
+# Cache-line aligned section offsets
+CTRL_OFF = 0
+HDR_STRUCT = struct.Struct("<QII")  # magic, version, ring_capacity (16 B)
+START_FLAG_OFF = 16
+CMD_STOP_OFF = 17
+RELAY_STOP_OFF = 18
+RX_STOP_OFF = 19
+N_TRIALS_OFF = 20  # int32 (<i)
+
+STATE_SEQ_OFF = 64
+STATE_RAW_OFF = 72
+STATE_RAW_END = STATE_RAW_OFF + PKT_SIZE  # 384
+STATE_META_OFF = STATE_RAW_END  # 384
+STATE_META_STRUCT = struct.Struct("<dQQQddQQB")  # host_mono_s, received, lost, bad, rate_hz, max_gap_ms, seq_gaps, cmd_sent, io_alive
+STATE_META_END = STATE_META_OFF + STATE_META_STRUCT.size  # 449 <= 512
+
+RELAY_SEQ_OFF = 512
+RELAY_PAYLOAD_OFF = 520
+RELAY_STRUCT = struct.Struct("<3d3d3d3dqddiIIBBBx256s256s")
+RELAY_PAYLOAD_END = RELAY_PAYLOAD_OFF + RELAY_STRUCT.size  # 1168 <= 1280
+
+RING_WRITTEN_OFF = 1280
+RING_DATA_OFF = 1344
+
+assert STATE_META_END <= RELAY_SEQ_OFF
+assert RELAY_PAYLOAD_END <= RING_WRITTEN_OFF
+assert RING_DATA_OFF % 64 == 0
+
+
+def _encode_msg(msg: str | None) -> bytes:
+    if not msg:
+        return b""
+    raw = msg.encode("utf-8")
+    if len(raw) > MSG_BYTES:
+        raw = raw[:MSG_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
+    return raw
+
+
+def _decode_msg(raw: bytes) -> str | None:
+    text = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+    return text or None
+
+
+def default_ring_capacity(window_s: float = 20.0) -> int:
+    """Ring rows for `window_s` at 1 kHz with 25% headroom (minimum 5000)."""
+    return max(MIN_RING_CAPACITY, int(window_s * 1000 * 1.25))
+
+
+class _FileSharedMemory:
+    """File-backed mmap fallback with the same interface as multiprocessing.shared_memory.SharedMemory.
+
+    Used only when OS POSIX shm_open fails with PermissionError (e.g., restricted /dev/shm containers).
+    """
+
+    def __init__(self, path: Path, size: int, create: bool):
+        self._path = path
+        self.name = f"{_FILE_PREFIX}{path}"
+        flags = os.O_RDWR | (os.O_CREAT | os.O_EXCL if create else 0)
+        self._fd = os.open(str(path), flags, 0o600)
+        try:
+            if create:
+                os.ftruncate(self._fd, size)
+                map_size = size
+            else:
+                map_size = os.fstat(self._fd).st_size
+            self._mm: mmap.mmap | None = mmap.mmap(self._fd, map_size, access=mmap.ACCESS_WRITE)
+            self.buf: memoryview | None = memoryview(self._mm)
+        except BaseException:
+            os.close(self._fd)
+            if create:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
+
+    def close(self) -> None:
+        if self.buf is not None:
+            self.buf.release()
+            self.buf = None
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+    def unlink(self) -> None:
+        try:
+            self._path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+class ShmBus:
+    """SharedMemory IPC bus with seqlock snapshots and lock-free state ring buffer."""
+
+    def __init__(self, shm: SharedMemory | _FileSharedMemory, ring_capacity: int, owner: bool):
+        self._shm: SharedMemory | _FileSharedMemory | None = shm
+        self.name: str = shm.name
+        self.ring_capacity: int = int(ring_capacity)
+        self._owner: bool = owner
+        self._closed: bool = False
+
+        buf = shm.buf
+        self._state_seq = np.ndarray((1,), dtype="<u8", buffer=buf, offset=STATE_SEQ_OFF)
+        self._relay_seq = np.ndarray((1,), dtype="<u8", buffer=buf, offset=RELAY_SEQ_OFF)
+        self._ring_written = np.ndarray((1,), dtype="<u8", buffer=buf, offset=RING_WRITTEN_OFF)
+        self._ring = np.ndarray((self.ring_capacity, N_FIELDS), dtype="<f8", buffer=buf, offset=RING_DATA_OFF)
+
+    @classmethod
+    def create(
+        cls,
+        window_s: float = 20.0,
+        ring_capacity: int | None = None,
+        name: str | None = None,
+    ) -> ShmBus:
+        """Allocate and initialize a new SharedMemory bus (called by the parent/UI process)."""
+        cap = default_ring_capacity(window_s) if ring_capacity is None else max(1, int(ring_capacity))
+        total_bytes = RING_DATA_OFF + cap * PKT_SIZE
+        shm: SharedMemory | _FileSharedMemory
+        if name is not None and name.startswith(_FILE_PREFIX):
+            shm = _FileSharedMemory(Path(name[len(_FILE_PREFIX):]), total_bytes, create=True)
+        else:
+            try:
+                shm = SharedMemory(name=name, create=True, size=total_bytes)
+            except PermissionError:
+                tag = name or f"hexashm_{os.getpid()}_{secrets.token_hex(6)}"
+                path = Path(tempfile.gettempdir()) / f"{tag}.bin"
+                shm = _FileSharedMemory(path, total_bytes, create=True)
+        try:
+            # Zero header, control block, and both seqlock slots
+            shm.buf[:RING_DATA_OFF] = bytes(RING_DATA_OFF)
+            HDR_STRUCT.pack_into(shm.buf, CTRL_OFF, MAGIC, VERSION, cap)
+            return cls(shm, cap, owner=True)
+        except BaseException:
+            shm.close()
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+
+    @classmethod
+    def attach(cls, name: str, ring_capacity: int | None = None) -> ShmBus:
+        """Attach to an existing SharedMemory bus by name (called by worker processes)."""
+        shm: SharedMemory | _FileSharedMemory
+        if name.startswith(_FILE_PREFIX):
+            shm = _FileSharedMemory(Path(name[len(_FILE_PREFIX):]), 0, create=False)
+        elif sys.version_info >= (3, 13):
+            shm = SharedMemory(name=name, create=False, track=False)
+        else:
+            shm = SharedMemory(name=name, create=False)
+            if sys.platform != "win32":
+                try:
+                    from multiprocessing import resource_tracker
+                    resource_tracker.unregister(shm._name, "shared_memory")
+                except Exception:
+                    pass
+        try:
+            magic, version, hdr_cap = HDR_STRUCT.unpack_from(shm.buf, CTRL_OFF)
+            if magic != MAGIC or version != VERSION:
+                raise ValueError(f"Invalid ShmBus header: magic=0x{magic:x}, version={version}")
+            if ring_capacity is not None and int(ring_capacity) != hdr_cap:
+                raise ValueError(f"ring_capacity mismatch: expected {ring_capacity}, header has {hdr_cap}")
+            return cls(shm, hdr_cap, owner=False)
+        except BaseException:
+            shm.close()
+            raise
+
+    def close(self) -> None:
+        """Release all buffer views and close this process's SharedMemory handle."""
+        if self._closed:
+            return
+        self._closed = True
+        # Drop all ndarray buffer views BEFORE calling SharedMemory.close() to avoid BufferError.
+        self._state_seq = None
+        self._relay_seq = None
+        self._ring_written = None
+        self._ring = None
+        if self._shm is not None:
+            self._shm.close()
+
+    def unlink(self) -> None:
+        """Remove the SharedMemory segment from the OS (call once from the creator after workers exit)."""
+        if self._shm is not None:
+            try:
+                self._shm.unlink()
+            except FileNotFoundError:
+                pass
+
+    def __enter__(self) -> ShmBus:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+        if self._owner:
+            self.unlink()
+
+    # --- Control block (UI -> workers) ---
+
+    @property
+    def start_flag(self) -> bool:
+        return bool(self._shm.buf[START_FLAG_OFF])
+
+    @start_flag.setter
+    def start_flag(self, value: bool) -> None:
+        self._shm.buf[START_FLAG_OFF] = 1 if value else 0
+
+    @property
+    def cmd_stop(self) -> bool:
+        return bool(self._shm.buf[CMD_STOP_OFF])
+
+    @cmd_stop.setter
+    def cmd_stop(self, value: bool) -> None:
+        self._shm.buf[CMD_STOP_OFF] = 1 if value else 0
+
+    @property
+    def relay_stop(self) -> bool:
+        return bool(self._shm.buf[RELAY_STOP_OFF])
+
+    @relay_stop.setter
+    def relay_stop(self, value: bool) -> None:
+        self._shm.buf[RELAY_STOP_OFF] = 1 if value else 0
+
+    @property
+    def rx_stop(self) -> bool:
+        return bool(self._shm.buf[RX_STOP_OFF])
+
+    @rx_stop.setter
+    def rx_stop(self, value: bool) -> None:
+        self._shm.buf[RX_STOP_OFF] = 1 if value else 0
+
+    @property
+    def n_trials(self) -> int:
+        return struct.unpack_from("<i", self._shm.buf, N_TRIALS_OFF)[0]
+
+    @n_trials.setter
+    def n_trials(self, value: int) -> None:
+        struct.pack_into("<i", self._shm.buf, N_TRIALS_OFF, int(value))
+
+    # --- Latest state slot (single writer: IO worker) ---
+
+    def write_state(
+        self,
+        raw_packet: bytes | bytearray | memoryview | None,
+        *,
+        host_mono_s: float,
+        received: int,
+        lost: int,
+        bad: int,
+        rate_hz: float,
+        max_gap_ms: float,
+        seq_gaps: int,
+        cmd_sent: int,
+        io_alive: int | bool = 1,
+    ) -> None:
+        """Seqlock-protected write of the latest state packet and IO counters."""
+        buf = self._shm.buf
+        seq = int(self._state_seq[0])
+        self._state_seq[0] = seq + 1  # odd: writer active
+        if raw_packet is not None:
+            buf[STATE_RAW_OFF:STATE_RAW_END] = raw_packet
+        STATE_META_STRUCT.pack_into(
+            buf,
+            STATE_META_OFF,
+            float(host_mono_s),
+            int(received),
+            int(lost),
+            int(bad),
+            float(rate_hz),
+            float(max_gap_ms),
+            int(seq_gaps),
+            int(cmd_sent),
+            1 if io_alive else 0,
+        )
+        self._state_seq[0] = seq + 2  # even: committed
+
+    def read_state_raw(self, max_retries: int = 64) -> tuple[bytes, tuple] | None:
+        """Lock-free consistent snapshot -> (raw_312_bytes, meta_tuple) or None if never written."""
+        buf = self._shm.buf
+        for _ in range(max_retries):
+            s1 = int(self._state_seq[0])
+            if s1 == 0:
+                return None
+            if s1 & 1:
+                continue
+            blob = bytes(buf[STATE_RAW_OFF:STATE_META_END])
+            s2 = int(self._state_seq[0])
+            if s1 == s2:
+                raw_pkt = blob[:PKT_SIZE]
+                meta = STATE_META_STRUCT.unpack_from(blob, PKT_SIZE)
+                return raw_pkt, meta
+        return None
+
+    def read_state(self, unpack_state: bool = True) -> dict | None:
+        """Lock-free consistent read of the latest state slot as a dict."""
+        snap = self.read_state_raw()
+        if snap is None:
+            return None
+        raw_pkt, meta = snap
+        host_mono_s, received, lost, bad, rate_hz, max_gap_ms, seq_gaps, cmd_sent, io_alive = meta
+        state_obj = packet.unpack(raw_pkt) if (unpack_state and received > 0) else None
+        return {
+            "raw": raw_pkt,
+            "state": state_obj,
+            "host_mono_s": host_mono_s,
+            "received": received,
+            "lost": lost,
+            "bad": bad,
+            "rate_hz": rate_hz,
+            "max_gap_ms": max_gap_ms,
+            "seq_gaps": seq_gaps,
+            "cmd_sent": cmd_sent,
+            "io_alive": bool(io_alive),
+        }
+
+    # --- State ring buffer (single writer: IO worker) ---
+
+    def push_ring_bytes(self, raw_packet: bytes | bytearray | memoryview) -> int:
+        """Write one raw 312-byte packet into the next ring slot and advance ring_written."""
+        n = int(self._ring_written[0])
+        slot = n % self.ring_capacity
+        off = RING_DATA_OFF + slot * PKT_SIZE
+        self._shm.buf[off:off + PKT_SIZE] = raw_packet
+        self._ring_written[0] = n + 1
+        return n + 1
+
+    @property
+    def ring_written(self) -> int:
+        return int(self._ring_written[0])
+
+    def snapshot(self, last: int | None = None) -> np.ndarray | None:
+        """Lock-free copy of the newest `last` ring rows (oldest first), shape (m, 39), or None."""
+        size = self.ring_capacity
+        out = None
+        for _ in range(8):
+            n1 = int(self._ring_written[0])
+            if n1 == 0:
+                return None
+            m = min(n1, size) if last is None else min(n1, size, int(last))
+            if m <= 0:
+                return None
+            idx = n1 % size
+            if m <= idx:
+                out = self._ring[idx - m:idx].copy()
+            else:
+                tail = m - idx
+                out = np.empty((m, N_FIELDS), dtype="<f8")
+                out[:tail] = self._ring[size - tail:]
+                out[tail:] = self._ring[:idx]
+            n2 = int(self._ring_written[0])
+            delta = n2 - n1
+            if delta <= size - m:
+                return out
+            # Writer lapped the oldest `overlap` rows during copy; drop those rows if partial
+            overlap = delta - (size - m)
+            if 0 < overlap < m:
+                out = out[overlap:]
+        return out
+
+    # --- Latest relay slot (single writer: relay worker) ---
+
+    def write_relay(
+        self,
+        *,
+        relay_t: float,
+        sg_t: float,
+        sg_seq: float,
+        cmd_xyz,
+        act_xyz,
+        act_rpy,
+        dev_state: int,
+        read_err: int,
+        ready: bool | int,
+        has_pose: bool | int,
+        stalls: int,
+        rate_hz: float,
+        max_dt_ms: float,
+        read_failures: int,
+        fault_msg: str | None = None,
+        blind_msg: str | None = None,
+        relay_alive: bool | int = 1,
+    ) -> None:
+        """Seqlock-protected write of the latest relay status and pose."""
+        buf = self._shm.buf
+        seq = int(self._relay_seq[0])
+        self._relay_seq[0] = seq + 1  # odd: writer active
+        RELAY_STRUCT.pack_into(
+            buf,
+            RELAY_PAYLOAD_OFF,
+            float(relay_t),
+            float(sg_t),
+            float(sg_seq),
+            float(cmd_xyz[0]),
+            float(cmd_xyz[1]),
+            float(cmd_xyz[2]),
+            float(act_xyz[0]),
+            float(act_xyz[1]),
+            float(act_xyz[2]),
+            float(act_rpy[0]),
+            float(act_rpy[1]),
+            float(act_rpy[2]),
+            int(dev_state),
+            float(rate_hz),
+            float(max_dt_ms),
+            int(read_err),
+            int(stalls),
+            int(read_failures),
+            1 if ready else 0,
+            1 if has_pose else 0,
+            1 if relay_alive else 0,
+            _encode_msg(fault_msg),
+            _encode_msg(blind_msg),
+        )
+        self._relay_seq[0] = seq + 2  # even: committed
+
+    def read_relay(self, max_retries: int = 64) -> dict | None:
+        """Lock-free consistent read of the latest relay slot as a dict, or None if unwritten."""
+        buf = self._shm.buf
+        for _ in range(max_retries):
+            s1 = int(self._relay_seq[0])
+            if s1 == 0:
+                return None
+            if s1 & 1:
+                continue
+            blob = bytes(buf[RELAY_PAYLOAD_OFF:RELAY_PAYLOAD_END])
+            s2 = int(self._relay_seq[0])
+            if s1 == s2:
+                v = RELAY_STRUCT.unpack(blob)
+                return {
+                    "relay_t": v[0],
+                    "sg_t": v[1],
+                    "sg_seq": v[2],
+                    "cmd_xyz": np.array(v[3:6], dtype=float),
+                    "act_xyz": np.array(v[6:9], dtype=float),
+                    "act_rpy": np.array(v[9:12], dtype=float),
+                    "dev_state": int(v[12]),
+                    "rate_hz": v[13],
+                    "max_dt_ms": v[14],
+                    "read_err": int(v[15]),
+                    "stalls": int(v[16]),
+                    "read_failures": int(v[17]),
+                    "ready": bool(v[18]),
+                    "has_pose": bool(v[19]),
+                    "relay_alive": bool(v[20]),
+                    "fault_msg": _decode_msg(v[21]),
+                    "blind_msg": _decode_msg(v[22]),
+                }
+        return None
+
+
+class _SockProxy:
+    """Tiny socket-like proxy so live_view.update() / Session.poll() can call rx.sock.getsockname()[1]."""
+
+    def __init__(self, port: int):
+        self._port = int(port)
+
+    def getsockname(self) -> tuple[str, int]:
+        return ("0.0.0.0", self._port)
+
+
+class ShmReceiverView:
+    """Duck-typed Receiver view backed by ShmBus for live_view, scene3d, and Session."""
+
+    def __init__(self, bus: ShmBus, port: int = packet.DEFAULT_PORT):
+        self._bus = bus
+        self.port = int(port)
+        self.sock = _SockProxy(self.port)
+
+    def _snap(self, unpack_state: bool = False) -> dict | None:
+        return self._bus.read_state(unpack_state=unpack_state)
+
+    @property
+    def last(self) -> packet.State | None:
+        snap = self._snap(unpack_state=True)
+        return None if snap is None else snap["state"]
+
+    def snapshot(self, last: int | None = None) -> np.ndarray | None:
+        return self._bus.snapshot(last=last)
+
+    @property
+    def received(self) -> int:
+        snap = self._snap()
+        return 0 if snap is None else snap["received"]
+
+    @property
+    def lost(self) -> int:
+        snap = self._snap()
+        return 0 if snap is None else snap["lost"]
+
+    @property
+    def bad(self) -> int:
+        snap = self._snap()
+        return 0 if snap is None else snap["bad"]
+
+    @property
+    def rate(self) -> float:
+        snap = self._snap()
+        return 0.0 if snap is None else snap["rate_hz"]
+
+    @property
+    def max_gap_ms(self) -> float:
+        snap = self._snap()
+        return 0.0 if snap is None else snap["max_gap_ms"]
+
+    @property
+    def seq_gaps(self) -> int:
+        snap = self._snap()
+        return 0 if snap is None else snap["seq_gaps"]
+
+    @property
+    def cmd_sent(self) -> int:
+        snap = self._snap()
+        return 0 if snap is None else snap["cmd_sent"]
+
+    @property
+    def io_alive(self) -> bool:
+        snap = self._snap()
+        return False if snap is None else snap["io_alive"]
+
+    @property
+    def stop(self) -> bool:
+        return self._bus.rx_stop
+
+    @stop.setter
+    def stop(self, value: bool) -> None:
+        self._bus.rx_stop = bool(value)
+
+
+class ShmPoseView:
+    """Duck-typed Relay/Pose view backed by ShmBus for Session, live_view.start_scene, and run_expt."""
+
+    def __init__(self, bus: ShmBus):
+        self._bus = bus
+
+    def snapshot(self) -> dict | None:
+        return self._bus.read_relay()
+
+    @property
+    def pose(self) -> tuple[np.ndarray, np.ndarray, int] | None:
+        snap = self._bus.read_relay()
+        if snap is None or not snap["has_pose"]:
+            return None
+        return (snap["act_xyz"], snap["act_rpy"], snap["dev_state"])
+
+    @property
+    def ready(self) -> bool:
+        snap = self._bus.read_relay()
+        return False if snap is None else snap["ready"]
+
+    @property
+    def fault(self) -> str | None:
+        snap = self._bus.read_relay()
+        return None if snap is None else snap["fault_msg"]
+
+    @property
+    def blind(self) -> str | None:
+        snap = self._bus.read_relay()
+        return None if snap is None else snap["blind_msg"]
+
+    @property
+    def stalls(self) -> int:
+        snap = self._bus.read_relay()
+        return 0 if snap is None else snap["stalls"]
+
+    @property
+    def rate_hz(self) -> float:
+        snap = self._bus.read_relay()
+        return 0.0 if snap is None else snap["rate_hz"]
+
+    @property
+    def max_dt_ms(self) -> float:
+        snap = self._bus.read_relay()
+        return 0.0 if snap is None else snap["max_dt_ms"]
+
+    @property
+    def read_failures(self) -> int:
+        snap = self._bus.read_relay()
+        return 0 if snap is None else snap["read_failures"]
+
+    @property
+    def alive(self) -> bool:
+        snap = self._bus.read_relay()
+        return False if snap is None else snap["relay_alive"]
+
+
+class ShmCommanderView:
+    """Duck-typed Commander view backed by ShmBus for Session and shutdown helpers."""
+
+    def __init__(self, bus: ShmBus):
+        self._bus = bus
+
+    @property
+    def start_flag(self) -> bool:
+        return self._bus.start_flag
+
+    @start_flag.setter
+    def start_flag(self, value: bool) -> None:
+        self._bus.start_flag = bool(value)
+
+    @property
+    def running(self) -> bool:
+        return not self._bus.cmd_stop
+
+    @running.setter
+    def running(self, value: bool) -> None:
+        self._bus.cmd_stop = not bool(value)
+
+    @property
+    def sent(self) -> int:
+        snap = self._bus.read_state(unpack_state=False)
+        return 0 if snap is None else snap["cmd_sent"]

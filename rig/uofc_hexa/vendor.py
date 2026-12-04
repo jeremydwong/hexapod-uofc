@@ -18,8 +18,10 @@ from pathlib import Path
 import sys
 
 BUNDLED_SDK = Path(__file__).resolve().parent / "_sdk"
-REPO_SDK = Path(__file__).resolve().parents[2] / "code"  # rig/uofc_hexa/vendor.py -> repo root
+REPO_ROOT = Path(__file__).resolve().parents[2]  # rig/uofc_hexa/vendor.py -> repo root
+REPO_SDK = REPO_ROOT / "code"
 LIBRARY_ENV = "FORCESEATDI_LIBRARY"
+LINUX_LIBRARY_NAMES = ("ForceSeatDI64.so", "ForceSeatDI64.LinuxPC.so", "libForceSeatDI64.so")
 
 
 def sdk_dir():
@@ -42,12 +44,34 @@ def structs():
 
 
 def default_library():
-    """$FORCESEATDI_LIBRARY, else the newest ~/Documents/MotionSystems/ForceSeatDI_*/ForceSeatDI64.dll
-    (where the lab PC has it), else None."""
+    """$FORCESEATDI_LIBRARY, else auto-discovered native ForceSeatDI library, else None.
+
+    Windows: newest ~/Documents/MotionSystems/ForceSeatDI_*/ForceSeatDI64.dll.
+    Linux:   ForceSeatDI64.so / ForceSeatDI64.LinuxPC.so in the repo root, /usr/local/lib,
+             or newest ~/Documents/MotionSystems/ForceSeatDI_*/*.
+    """
     if os.environ.get(LIBRARY_ENV):
         return os.environ[LIBRARY_ENV]
-    found = sorted((Path.home() / "Documents" / "MotionSystems").glob("ForceSeatDI_*/ForceSeatDI64.dll"))
-    return str(found[-1]) if found else None
+    ms_dir = Path.home() / "Documents" / "MotionSystems"
+    if sys.platform == "win32":
+        found = sorted(ms_dir.glob("ForceSeatDI_*/ForceSeatDI64.dll"))
+        return str(found[-1]) if found else None
+    if sys.platform.startswith("linux"):
+        for folder in (REPO_ROOT, Path("/usr/local/lib")):
+            for name in LINUX_LIBRARY_NAMES:
+                candidate = folder / name
+                if candidate.is_file():
+                    return str(candidate)
+        for name in LINUX_LIBRARY_NAMES:
+            found = sorted(ms_dir.glob(f"ForceSeatDI_*/{name}"))
+            if found:
+                return str(found[-1])
+        # Also allow nested subfolders under ~/Documents/MotionSystems/ForceSeatDI_* (e.g. lib/x64)
+        for name in LINUX_LIBRARY_NAMES:
+            found = sorted(ms_dir.glob(f"ForceSeatDI_*/**/{name}"))
+            if found:
+                return str(found[-1])
+    return None
 
 
 MS_SERVICES = ("MotionSystems Com64", "MotionSystems AppWatcher64")

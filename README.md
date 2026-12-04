@@ -54,6 +54,106 @@ Simulink model using the ForceSeatDI blocks) first: only one program can
 hold the device. `--serial` defaults to the M10 imitator; pass the platform
 controller's serial (or use `hexapod-move --ip`) for the real platform.
 
+## Pilot testing checklist (host)
+
+After pulling onto the host PC (Windows or Linux):
+
+```bash
+git pull
+uv sync
+```
+
+- **Windows:** open an **Administrator PowerShell** and run `.\stop_ms_processes.bat` first so `MotionSystems Com64` / `AppWatcher64` do not fight over USB. `ForceSeatDI64.dll` is auto-discovered under `~/Documents/MotionSystems/ForceSeatDI_*` (or set `$env:FORCESEATDI_LIBRARY`).
+- **Linux:** copy `ForceSeatDI64.LinuxPC.so` (or `ForceSeatDI64.so`) to the repo root or `/usr/local/lib`, or export `FORCESEATDI_LIBRARY=/path/to/ForceSeatDI64.LinuxPC.so`.
+
+### Protocol JSON folder (default)
+
+Protocols created by the Experiment Builder default to the current user's `Documents/hexapod` folder:
+
+- **Windows:** `C:\Users\<user>\Documents\hexapod\` (resolved via Windows Shell Documents path)
+- **Linux:** `~/Documents/hexapod/` (or `$XDG_DOCUMENTS_DIR/hexapod`)
+- **macOS:** `~/Documents/hexapod/`
+
+Check the exact path on the current machine:
+
+```bash
+uv run hexapod-expt-protocol dir --create
+```
+
+`hexapod-expt-run --protocol <name>.json` automatically searches this folder if the path is not found locally (repo demos also remain in `experiments/demo_*.json`).
+
+### 1. Delta-read SDK timing test (start here — NO motion)
+
+Measure how fast and reliably ForceSeatDI pose readbacks land (inter-read `dt` p50/p95/p99/max, call duration, stalls, and `SDK error 2`) while the platform stays parked:
+
+```bash
+# Read-only sweep at 100, 250, 500, 1000 Hz (10 s each, no motion):
+uv run hexapod-read-timing --serial any --rates 100,250,500,1000 --seconds 10 --out output/timing/read_only.csv
+
+# Paused-send + read sweep (still NO motion — checks whether active sends trigger SDK error 2):
+uv run hexapod-read-timing --serial any --paused-send --rates 100,250 --seconds 20 --out output/timing/paused_send.csv
+```
+
+*(Pass `--ip 10.1.1.75` instead of `--serial any` if testing over Ethernet, or `--mock --seconds 2` to sanity-check without hardware.)*
+
+- **What to look for:** `rd_err = 0`, `stalls = 0`, and `dt p99` close to the target period (`10 ms` at 100 Hz, `4 ms` at 250 Hz, `1 ms` at 1000 Hz). If `rd_err > 0` (`e2`) appears under `--paused-send` on Windows, test on Linux or Ethernet and use `--read-every 5` (20 Hz readback) as fallback.
+
+### 2. Experiment Builder GUI (create/edit JSON protocols)
+
+```bash
+uv run hexapod-expt-builder
+```
+
+- Load a starter preset (e.g., **2x2 Predictability (PD-PT / PD-UT / UD-PT / UD-UT)** or **Quick Pilot**) or build custom trial types (surge, sway, catch `0 mm`) and blocks (`predictable_blocked`, `unpredictable_random`, `unpredictable_pseudo`, `alternating`; delay `none`, `fixed`, or `random_uniform`).
+- Click **Export JSON** (or **Export Per-Block JSONs**) — saves validated JSON(s) directly to `<User Documents>/hexapod/`.
+- Inspect any JSON from the terminal:
+
+```bash
+uv run hexapod-expt-protocol show quick_pilot.json
+```
+
+### 3. Multi-process 1 kHz dry run (emulator + mock hexapod, no hardware)
+
+Verifies the isolated 3-process realtime stack (1 kHz IO/logger process + relay process + matplotlib/3D UI process) with zero hardware risk:
+
+```bash
+# Terminal 1 — 1 kHz Speedgoat emulator (empty plates):
+uv run hexapod-expt-emulator --fz 0
+
+# Terminal 2 — 3-process runner with mock hexapod + CSV export:
+uv run hexapod-expt-run --target 127.0.0.1 --mock-hexapod --protocol experiments/demo_surge.json --export-csv
+```
+
+- Click **Start** in the live window while the 3D view is also open.
+- **What to look for:** at exit, the printed `Session integrity report` shows `lost 0`, `seq gaps 0`, `effective ~1000 Hz`, and `relay stalls 0`, and writes `output/expt/<name>_<timestamp>.npz` + `.csv`.
+
+### 4. Real Speedgoat + Hexapod tests (area clear, E-stop in hand)
+
+1. **Idle soft-start & zero-stall window-open check** (plates empty, `demo_idle.json` waits 5/15/25/40 s):
+   ```bash
+   uv run hexapod-expt-run --hexapod --protocol experiments/demo_idle.json
+   uv run hexapod-expt-run --hexapod --accel-profile rapid --protocol experiments/demo_idle.json
+   ```
+   Verify the relay does **not** stall when the matplotlib + 3D windows open, and check whether `--accel-profile rapid` eliminates the >20 s idle lag.
+2. **Pilot protocol from `<Documents>/hexapod/`** (replace with the filename you exported from the builder; pass `--read-every 1` for 100 Hz readback if Step 1 passed cleanly with 0 errors):
+   ```bash
+   uv run hexapod-expt-run --hexapod --protocol quick_pilot.json --export-csv
+   ```
+3. **Inspect / recover any recording** (raw crash-safe streams are saved continuously in `output/expt/<name>_<timestamp>_raw/`):
+   ```bash
+   uv run hexapod-expt-export output/expt/<name>_<timestamp>_raw --csv
+   ```
+4. **If a fault ever leaves the platform paused up in the air:**
+   ```bash
+   uv run kneel
+   ```
+
+### 5. Automated unit & 1 kHz integration tests
+
+```bash
+uv run python -m unittest discover -s tests -v
+```
+
 # Architecture notes (Jeremy, 2026-09-23)
 
 ## Proposed wiring and communication (per Ryan/Tyler emails below)
