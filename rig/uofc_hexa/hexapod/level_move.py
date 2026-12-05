@@ -92,19 +92,21 @@ class Device:
             if ip:
                 self.call("ConnectToNetworkDevice", ip.encode("ascii"))
             else:
-                busy = vendor.running_ms_services()
+                busy = vendor.running_ms_processes()
                 if busy:
-                    raise RuntimeError(f"{' and '.join(busy)} running: they share the USB link with us. "
-                                       "Run stop_ms_processes.bat (repo root) first; "
-                                       "start_ms_processes.bat restores them for ForceSeatPM.")
+                    raise RuntimeError(
+                        f"ForceSeatPM / Motion Systems owns the USB link ({', '.join(busy)} running). "
+                        "Run stop_ms_processes.bat (repo root) first, then retry; "
+                        "start_ms_processes.bat restores them for ForceSeatPM."
+                    )
                 # NULL name, as in the vendor's PrecisePos_CPP_Win; NULL serial = any attached device.
                 wanted = None if serial in (None, "", "any") else serial
                 if self.lib.ForceSeatDI_ConnectToUsbDevice(self.api, None, wanted) != b"\x01":
                     error = self.lib.ForceSeatDI_GetRecentErrorCode(self.api)
                     raise RuntimeError(
                         f"ConnectToUsbDevice failed for serial {wanted or 'any'} (SDK error {error}). "
-                        "Check: ForceSeatPM fully closed (including the tray icon); the controller is "
-                        "connected to this PC by USB; the serial is right (try --serial any). "
+                        "Check: run stop_ms_processes.bat first so ForceSeatPM (and its tray/services) "
+                        "do not own the USB link; verify the USB cable and serial (try --serial any). "
                         "If the controller is on Ethernet, use --ip instead.")
             sn = ct.create_string_buffer(28)  # FSDI_SerialNumberStringLength
             if self.lib.ForceSeatDI_GetSerialNumber(self.api, sn) == b"\x01":

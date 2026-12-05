@@ -9,8 +9,8 @@ function start_expt_rt(rebuild)
 %
 %   The app then runs until stopped (StopTime Inf), idle until the host sends a trial
 %   table and Start. Stop it with: tg = slrealtime; stop(tg)
-%   To skip MATLAB on later sessions, make it boot with the target:
-%   tg = slrealtime; setStartupApp(tg, 'expt_rt')
+%   To skip MATLAB and --start-target on later sessions, run install_startup_expt once
+%   (which calls install(tg, 'expt_rt.mldatx') + setStartupApp(tg, 'expt_rt')).
 
 if nargin < 1, rebuild = false; end
 here = fileparts(mfilename('fullpath'));

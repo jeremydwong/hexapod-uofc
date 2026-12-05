@@ -282,6 +282,8 @@ def main():
     use_relay = bool(args.hexapod or args.mock_hexapod)
     if args.hexapod and not args.mock_hexapod and not args.library:
         parser.error(f"--hexapod needs --library (or ${vendor.LIBRARY_ENV})")
+    if args.hexapod and not args.mock_hexapod and not args.ip:
+        vendor.warn_if_ms_running()
 
     proto_path = protocol.resolve_protocol_path(args.protocol)
     name, trials, spec = protocol.load_full(proto_path)
@@ -343,11 +345,20 @@ def main():
         if use_relay:
             print(f"Waiting for Speedgoat state stream on UDP {args.port} before preparing hexapod...")
             t0 = time.perf_counter()
+            hinted = False
             while rx.last is None:
                 if not io_proc.is_alive():
                     raise SystemExit("IO worker exited unexpectedly before receiving Speedgoat packets")
-                if time.perf_counter() - t0 > 30.0:
-                    raise SystemExit(f"No state packets on UDP {args.port} after 30 s; hexapod not touched")
+                elapsed = time.perf_counter() - t0
+                if elapsed > 5.0 and not hinted:
+                    hinted = True
+                    print("Still waiting for Speedgoat packets: if expt_rt is not running on the target, "
+                          "re-run with --start-target (or run install_startup_expt once in MATLAB).")
+                if elapsed > 30.0:
+                    raise SystemExit(
+                        f"No state packets on UDP {args.port} after 30 s; hexapod not touched. "
+                        "Re-run with --start-target (or run install_startup_expt once in MATLAB)."
+                    )
                 time.sleep(0.05)
 
             relay_proc = relay_worker.start_relay_worker(

@@ -63,8 +63,9 @@ git pull
 uv sync
 ```
 
-- **Windows:** open an **Administrator PowerShell** and run `.\stop_ms_processes.bat` first so `MotionSystems Com64` / `AppWatcher64` do not fight over USB. `ForceSeatDI64.dll` is auto-discovered under `~/Documents/MotionSystems/ForceSeatDI_*` (or set `$env:FORCESEATDI_LIBRARY`).
+- **Windows:** open an **Administrator PowerShell** and run `.\stop_ms_processes.bat` first so `ForceSeatPM.exe` / `MotionSystems Com64` / `AppWatcher64` do not hold ownership of USB (our tools also warn immediately if any of them are running). `ForceSeatDI64.dll` is auto-discovered under `~/Documents/MotionSystems/ForceSeatDI_*` (or set `$env:FORCESEATDI_LIBRARY`).
 - **Linux:** copy `ForceSeatDI64.LinuxPC.so` (or `ForceSeatDI64.so`) to the repo root or `/usr/local/lib`, or export `FORCESEATDI_LIBRARY=/path/to/ForceSeatDI64.LinuxPC.so`.
+- **Speedgoat auto-boot (skip `--start-target`):** in MATLAB on the Speedgoat PC, run `cd rig/speedgoat; install_startup_expt` once (plates empty). Simply running `setStartupApp(tg, 'expt_rt')` without `install(tg, 'expt_rt.mldatx')` does not persist across reboots; `install_startup_expt` installs to the Speedgoat SSD, sets the startup app, and verifies `getStartupApp(tg)`.
 
 ### Protocol JSON folder (default)
 

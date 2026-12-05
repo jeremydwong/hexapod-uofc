@@ -601,6 +601,8 @@ def main():
         parser.error(f"--pose needs --library or ${vendor.LIBRARY_ENV}")
     pose = None
     if args.pose:
+        if not args.ip:
+            vendor.warn_if_ms_running()
         pose = PoseReader(args.library, args.ip, args.serial)
         pose.start()
     import matplotlib

@@ -41,6 +41,24 @@ class TestRealtimeStack(unittest.TestCase):
                 found = vendor.default_library()
                 self.assertEqual(found, str(so_file))
 
+    def test_vendor_warns_on_forceseatpm_ownership(self):
+        import io
+        from types import SimpleNamespace
+
+        def fake_run(cmd, **_kw):
+            if cmd[0] == "sc":
+                return SimpleNamespace(stdout="STATE : 4 RUNNING" if "Com64" in cmd[2] else "STATE : 1 STOPPED")
+            if cmd[0] == "tasklist":
+                return SimpleNamespace(stdout="ForceSeatPM.exe   1234 Console   1   50,000 K\n")
+            return SimpleNamespace(stdout="")
+
+        buf = io.StringIO()
+        with mock.patch("sys.platform", "win32"), mock.patch("subprocess.run", side_effect=fake_run):
+            busy = vendor.warn_if_ms_running(stream=buf)
+        self.assertIn("MotionSystems Com64", busy)
+        self.assertIn("ForceSeatPM.exe", busy)
+        self.assertIn("stop_ms_processes.bat", buf.getvalue())
+
     def test_rt_os_context_and_sleep(self):
         with rt_os.RealtimeContext("worker", disable_gc=True) as info:
             self.assertIn("os", info)

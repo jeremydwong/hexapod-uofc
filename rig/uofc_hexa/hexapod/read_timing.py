@@ -150,6 +150,9 @@ def main() -> None:
     if not args.mock and not args.library:
         parser.error(f"Needs --library (or ${vendor.LIBRARY_ENV}), or pass --mock")
 
+    if not args.mock and not args.ip:
+        vendor.warn_if_ms_running()
+
     if args.mock:
         from uofc_hexa.expt.relay_worker import MockDevice
         device = MockDevice(bound=tfp.LIFT_BOUND_MM, run_byte=args.run_byte)

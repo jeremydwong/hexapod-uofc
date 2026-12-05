@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--rate", type=float, default=50.0, help="peak lowering speed, mm/s (165 mm: ~6 s at 50)")
     args = parser.parse_args()
 
+    vendor.warn_if_ms_running()
     d = lm.Device(args.library, None, args.serial, args.run_byte, 2000, 0, tfp.LIFT_BOUND_MM)
     try:
         start, rpy, _, state = tfp.lenient_read(d)

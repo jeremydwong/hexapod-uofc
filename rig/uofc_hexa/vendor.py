@@ -75,6 +75,7 @@ def default_library():
 
 
 MS_SERVICES = ("MotionSystems Com64", "MotionSystems AppWatcher64")
+MS_APPS = ("ForceSeatPM.exe",)
 
 
 def running_ms_services():
@@ -92,6 +93,47 @@ def running_ms_services():
         if "RUNNING" in out:
             running.append(name)
     return running
+
+
+def running_ms_processes():
+    """Return running Motion Systems services AND ForceSeatPM.exe (Windows only; [] elsewhere)."""
+    if sys.platform != "win32":
+        return []
+    import subprocess
+    running = list(running_ms_services())
+    for exe in MS_APPS:
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {exe}", "/NH"],
+                capture_output=True, text=True,
+            ).stdout
+            if exe.lower() in out.lower():
+                running.append(exe)
+        except OSError:
+            pass
+    return running
+
+
+def warn_if_ms_running(stream=None):
+    """Print a prominent warning if ForceSeatPM / Motion Systems services own the USB link.
+
+    Returns the list of detected running service/process names (empty if clean or non-Windows).
+    """
+    busy = running_ms_processes()
+    if busy:
+        out = sys.stderr if stream is None else stream
+        bat = REPO_ROOT / "stop_ms_processes.bat"
+        print(
+            "\n"
+            "========================================================================\n"
+            f"WARNING: ForceSeatPM / Motion Systems has ownership of the hexapod USB\n"
+            f"  Running: {', '.join(busy)}\n"
+            f"  Run stop_ms_processes.bat first ({bat}), then retry.\n"
+            "  (start_ms_processes.bat restores them later for ForceSeatPM users.)\n"
+            "========================================================================\n",
+            file=out,
+        )
+    return busy
 
 
 PLATFORM_USB_ID = r"USB\VID_0483&PID_A110\*"  # ForceSeatMP1 controllers (PS-6TL-350, M10)
