@@ -81,7 +81,7 @@ class Relay(threading.Thread):
         """Path check (paused), then lift to home. Raises with nothing moved on a rejection."""
         d = self.device
         parked, _, _, state = tfp.lenient_read(d)
-        print(f"Hexapod start: pose {np.round(parked, 2)} mm, state=0x{state:x}")
+        print(f"Hexapod start: pose {np.round(parked, 2)} mm, {lm.format_state(state)}")
         tfp.check_liftable(state)
         parked[2] = max(parked[2], tfp.LOWEST_HEAVE_MM)
         self.parked = np.array([0.0, 0.0, tfp.LOWEST_HEAVE_MM])  # always end at the park height
@@ -121,7 +121,7 @@ class Relay(threading.Thread):
                     if st is not None:
                         state = st
                         if state & (lm.STATE_PAUSED | lm.STATE_PARK_MASK):
-                            raise RuntimeError(f"hexapod paused or parked during the run; state=0x{state:x}")
+                            raise RuntimeError(f"hexapod paused or parked during the run; {lm.format_state(state)}")
                     if xyz is None:
                         if err != d.read_error:
                             print(f"relay: platform readback failed (SDK error {err}); streaming on "

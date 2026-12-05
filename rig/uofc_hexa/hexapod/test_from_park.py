@@ -51,8 +51,13 @@ READ_DEAD_S = 30.0  # relay: readback dead this long -> stop after the current t
 
 def check_liftable(state):
     """Raise before a lift if the hardware remote holds the platform in operator park (KNEEL / E-STOP)."""
+    if lm.is_kneel_button_pressed(state):
+        raise RuntimeError(
+            f"The 'kneel' yellow button is pressed ({lm.format_state(state)}): release the yellow KNEEL "
+            "button on the PS-SBR remote, then retry."
+        )
     if state & lm.STATE_PARK_MASK >= OPERATOR_PARK:
-        raise RuntimeError(f"Operator park is active (state=0x{state:x}): the PS-SBR remote (KNEEL / E-STOP) "
+        raise RuntimeError(f"Operator park is active ({lm.format_state(state)}): the PS-SBR remote (KNEEL / E-STOP) "
                            "outranks our commands, so the platform cannot lift. Release it there, then retry.")
 
 
@@ -68,7 +73,7 @@ def lenient_read(device, tilt_limit_deg=lm.TILT_LIMIT_DEG):
     act = lm.sized(s.FSDI_ActualActuatorsPositionLogical)
     device.call("GetActuatorsPosLog", ct.byref(act))
     if info.state & lm.STATE_OFFLINE or not info.state & lm.STATE_REF_RUN_DONE:
-        raise RuntimeError(f"Device offline or not referenced; state=0x{info.state:x}")
+        raise RuntimeError(f"Device offline or not referenced; {lm.format_state(info.state)}")
     xyz = np.array([pose.sway, pose.surge, pose.heave], dtype=float)
     rpy = np.array([pose.roll, pose.pitch, pose.yaw], dtype=float)
     if not np.all(np.isfinite(np.r_[xyz, rpy])):
@@ -92,7 +97,7 @@ def soft_read(device, tilt_limit_deg=lm.TILT_LIMIT_DEG):
         if info.moduleErrorCode:
             raise RuntimeError(f"Module {info.moduleErrorIndex}: error {info.moduleErrorCode}")
         if info.state & lm.STATE_OFFLINE or not info.state & lm.STATE_REF_RUN_DONE:
-            raise RuntimeError(f"Device offline or not referenced; state=0x{info.state:x}")
+            raise RuntimeError(f"Device offline or not referenced; {lm.format_state(info.state)}")
         state = info.state
     pose = lm.sized(s.FSDI_ActualTopTablePositionPhysical)
     if lib.ForceSeatDI_GetTopTablePosPhy(api, ct.byref(pose)) != b"\x01":
@@ -180,7 +185,7 @@ def stream(device, start, end, rate, phase, t0, rows, states, hold=2., bound=Non
                 if st is not None:
                     state = st
                     if bound is not None and state & (lm.STATE_PAUSED | lm.STATE_PARK_MASK):
-                        raise RuntimeError(f"Device paused or parked during test; state=0x{state:x}")
+                        raise RuntimeError(f"Device paused or parked during test; {lm.format_state(state)}")
                 if xyz is None:
                     if err != device.read_error:
                         print(f"{phase}: platform readback failed (SDK error {err}); "
@@ -197,7 +202,7 @@ def stream(device, start, end, rate, phase, t0, rows, states, hold=2., bound=Non
             states.append((t0(), state))
             if (phase == "lift" and far and t > STALL_S and t_read is not None and t_read > STALL_S
                     and np.max(np.abs(actual - start)) < 1.):
-                raise RuntimeError(f"Platform did not leave park after {STALL_S:g} s; state=0x{state:x}")
+                raise RuntimeError(f"Platform did not leave park after {STALL_S:g} s; {lm.format_state(state)}")
         return command
     except BaseException:
         try:
@@ -252,7 +257,7 @@ def main():
     t0 = lambda: time.monotonic() - clock0
     try:
         parked, _, _, state = lenient_read(device)
-        print(f"Start: pose {np.round(parked, 2)} mm, state=0x{state:x}")
+        print(f"Start: pose {np.round(parked, 2)} mm, {lm.format_state(state)}")
         check_liftable(state)
         parked[2] = max(parked[2], LOWEST_HEAVE_MM)
         device.bound = args.bound  # paused path check needs the full test range
@@ -280,7 +285,7 @@ def main():
             actual, rpy, actuators, state = lenient_read(device)
             rows.append([t0(), "park", *parked, *actual, *parked, *rpy, *actuators])
             states.append((t0(), state))
-        print(f"End: pose {np.round(actual, 2)} mm, state=0x{state:x}")
+        print(f"End: pose {np.round(actual, 2)} mm, {lm.format_state(state)}")
     finally:
         device.close()
         if rows:

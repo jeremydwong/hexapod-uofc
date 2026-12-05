@@ -31,6 +31,25 @@ M10_SERIAL = "5f0051-000150-344335-353720"  # Controller S/N of our M10 imitator
 
 # FSDI_State bits (code/ForceSeatDI_Structs.h)
 STATE_PAUSED, STATE_OFFLINE, STATE_REF_RUN_DONE, STATE_PARK_MASK = 1 << 0, 1 << 2, 1 << 4, 0xE0
+STATE_OPERATOR_PARK = 0x80
+STATE_KNEEL_BUTTON = 0xB2  # PS-SBR remote yellow KNEEL button pressed (operator normal park + ref done)
+
+
+def is_kneel_button_pressed(state: int | None) -> bool:
+    """True when the controller reports 0xB2 (PS-SBR yellow KNEEL button is pressed)."""
+    return state is not None and int(state) == STATE_KNEEL_BUTTON
+
+
+def format_state(state: int | None) -> str:
+    """Format an FSDI_State bitmask with explicit KNEEL yellow-button / operator-park feedback."""
+    if state is None:
+        return "state=None"
+    s = int(state)
+    if s == STATE_KNEEL_BUTTON:
+        return f"state=0x{s:x} [KNEEL yellow button is pressed on the PS-SBR remote!]"
+    if (s & STATE_PARK_MASK) >= STATE_OPERATOR_PARK:
+        return f"state=0x{s:x} [operator park active on PS-SBR remote]"
+    return f"state=0x{s:x}"
 
 
 def sized(cls):
@@ -117,7 +136,7 @@ class Device:
         self.call("GetActuatorsPosLog", ct.byref(act))
         for state in [info.state, pose.state, act.state]:
             if state & (STATE_PAUSED | STATE_OFFLINE | STATE_PARK_MASK) or not state & STATE_REF_RUN_DONE:
-                raise RuntimeError(f"Device must be referenced, unpaused and unparked; state=0x{state:x}")
+                raise RuntimeError(f"Device must be referenced, unpaused and unparked; {format_state(state)}")
         xyz = np.array([pose.sway, pose.surge, pose.heave], dtype=float)
         rpy = np.array([pose.roll, pose.pitch, pose.yaw], dtype=float)
         actuators = np.array(list(act.actualMotorPosition), dtype=float)

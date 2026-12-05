@@ -183,8 +183,9 @@ function apply(f) {
     } else a.visible = false;
     lines.push((i == 0 ? 'R' : 'L') + ' ' + (F ? 'F ' + F.map(v => v.toFixed(0).padStart(6)).join('') + ' N' : 'no force data') + (p && p.cop ? '  CoP ' + p.cop.map(v => v.toFixed(0).padStart(5)).join('') + ' mm' : ''));
   }
+  const stTag = f.state === 0xB2 ? ' [KNEEL YELLOW BUTTON PRESSED!]' : ((f.state & 0xE0) >= 0x80 ? ' [OPERATOR PARK]' : ((f.state & 0xE0) ? ' PARKED' : '')) + ((f.state & 1) ? ' PAUSED' : '');
   const ps = f.pose ? 'sway ' + f.pose[0].toFixed(1) + '  surge ' + f.pose[1].toFixed(1) + '  heave ' + f.pose[2].toFixed(1) + ' mm\\nroll ' + f.pose[3].toFixed(2) + '  pitch ' + f.pose[4].toFixed(2) + '  yaw ' + f.pose[5].toFixed(2) + ' deg'
-    + '  state 0x' + (f.state || 0).toString(16) + ((f.state & 0xE0) ? ' PARKED' : '') + ((f.state & 1) ? ' PAUSED' : '') : 'no pose (drawing home)';
+    + '  state 0x' + (f.state || 0).toString(16) + stTag : 'no pose (drawing home)';
   const sp = f.sp ? '\\nsetpoint ' + f.sp.map(v => v.toFixed(1)).join(', ') + ' mm' : '';
   hud.textContent = ps + sp + '\\n' + lines.join('\\n') + '\\n' + fps.toFixed(0) + ' fps, ' + mps.toFixed(0) + ' frames/s in';
 }

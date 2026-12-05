@@ -164,7 +164,7 @@ def main() -> None:
         parked_cmd[2] = max(parked_cmd[2], tfp.LOWEST_HEAVE_MM)
         mode = "paused-send + read (NO MOTION)" if args.paused_send else "read-only (NO MOTION)"
         print(f"Delta-read timing test [{mode}] on {sys.platform}")
-        print(f"Initial pose: {np.round(parked, 2)} mm, rpy {np.round(np.rad2deg(rpy), 3)} deg, state=0x{state:x}")
+        print(f"Initial pose: {np.round(parked, 2)} mm, rpy {np.round(np.rad2deg(rpy), 3)} deg, {lm.format_state(state)}")
         print(
             f"{'Target':>8} {'Actual':>8} | {'dt p50':>7} {'dt p95':>7} {'dt p99':>7} {'dt max':>7} | "
             f"{'call p50':>8} {'call max':>8} | {'stalls':>6} {'rd_err':>6} {'snd_err':>7}"

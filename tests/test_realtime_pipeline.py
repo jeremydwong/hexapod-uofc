@@ -71,6 +71,89 @@ class TestRealtimeStack(unittest.TestCase):
         finally:
             dev.close()
 
+    def test_kneel_0xb2_feedback(self):
+        from uofc_hexa.hexapod import level_move as lm
+        from uofc_hexa.hexapod import test_from_park as tfp
+
+        self.assertTrue(lm.is_kneel_button_pressed(0xB2))
+        self.assertFalse(lm.is_kneel_button_pressed(0x52))
+        self.assertIn("KNEEL yellow button", lm.format_state(0xB2))
+        with self.assertRaises(RuntimeError) as ctx:
+            tfp.check_liftable(0xB2)
+        self.assertIn("yellow button", str(ctx.exception).lower())
+
+    def test_cop_baseline_estimator_and_window_layout(self):
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from types import SimpleNamespace
+        from uofc_hexa.expt import audio, live_view
+
+        # Verify WAV tone generation works cleanly
+        wav_bytes = audio._make_sine_wav_bytes(660.0, 100)
+        self.assertTrue(wav_bytes.startswith(b"RIFF"))
+
+        # Feed synthetic loaded plate packets into ShmBus and run CoPBaselineEstimator (audio=False)
+        bus = ShmBus.create(window_s=2.0, ring_capacity=5000)
+        try:
+            rx = ShmReceiverView(bus, 25000)
+            # Load both plates equally with +0.35 V on Fz (ch 3 and ch 9 -> 350 N each = 700 N total, CoP near 0,0)
+            for i in range(600):
+                raw = packet.pack({
+                    "magic": packet.MAGIC,
+                    "version": packet.VERSION,
+                    "seq": float(i),
+                    "t": i * 0.001,
+                    "state": 0.0,
+                    "ai3": 0.35,
+                    "ai9": 0.35,
+                    "ai4": 0.01,  # small Mx
+                    "ai10": 0.01,
+                })
+                bus.push_ring_bytes(raw)
+                bus.write_state(
+                    raw, host_mono_s=10.0 + i * 0.001, received=i + 1, lost=0, bad=0,
+                    rate_hz=1000.0, max_gap_ms=1.0, seq_gaps=0, cmd_sent=1, io_alive=1,
+                )
+
+            est = audio.CoPBaselineEstimator(countdown_s=0, measure_s=0.5, audio=False)
+            self.assertTrue(est.start(rx))
+            self.assertEqual(est.phase, "measuring")
+            # Simulate measurement completion
+            est._phase_t0 -= 1.0
+            est.poll(rx)
+            self.assertEqual(est.phase, "done")
+            self.assertIsNotNone(est.result)
+            self.assertIsNotNone(est.center_mm)
+            self.assertAlmostEqual(est.result["fz_mean_N"], 700.0, delta=5.0)
+            self.assertAlmostEqual(est.center_mm[0], 0.0, delta=1.0)
+
+            # Verify live_view.update renders cop_center and 0xB2 kneel warning cleanly
+            fig, ax, lines, circles, title = live_view.build_figure()
+            try:
+                fake_pose = SimpleNamespace(pose=(np.zeros(3), np.zeros(3), 0xB2))
+                live_view.update(rx, fig, ax, lines, circles, title, 2.0,
+                                 status="ready", pose=fake_pose, cop_center=est.center_mm)
+                self.assertIn("KNEEL YELLOW BUTTON PRESSED", title.get_text())
+            finally:
+                plt.close(fig)
+
+            # Verify position_window_left_half sets 1/2 display width at +0+0 on Tk-like window
+            geom_calls = []
+
+            class FakeTkWin:
+                def update_idletasks(self): pass
+                def winfo_screenwidth(self): return 1920
+                def winfo_screenheight(self): return 1080
+                def geometry(self, g): geom_calls.append(g)
+
+            fake_fig = SimpleNamespace(canvas=SimpleNamespace(manager=SimpleNamespace(window=FakeTkWin())))
+            self.assertTrue(live_view.position_window_left_half(fake_fig))
+            self.assertEqual(geom_calls, ["960x1004+0+0"])
+        finally:
+            bus.close()
+            bus.unlink()
+
     def test_shm_bus_roundtrip_and_ring_wraparound(self):
         bus = ShmBus.create(window_s=1.0, ring_capacity=5000)
         try:

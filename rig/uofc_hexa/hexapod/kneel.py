@@ -24,7 +24,7 @@ def main():
     d = lm.Device(args.library, None, args.serial, args.run_byte, 2000, 0, tfp.LIFT_BOUND_MM)
     try:
         start, rpy, _, state = tfp.lenient_read(d)
-        print(f"Start: pose {np.round(start, 2)} mm, rpy {np.round(np.rad2deg(rpy), 3)} deg, state=0x{state:x}")
+        print(f"Start: pose {np.round(start, 2)} mm, rpy {np.round(np.rad2deg(rpy), 3)} deg, {lm.format_state(state)}")
         if np.max(np.abs(start[:2])) > 5 or np.max(np.abs(np.rad2deg(rpy))) > 0.5:
             raise SystemExit("Not near centre and level; not lowering")
         target = np.array([0.0, 0.0, tfp.LOWEST_HEAVE_MM])
@@ -36,7 +36,7 @@ def main():
         print(f"Park request: {'ok' if park(d.api, 0) == b'\x01' else 'FAILED'}")
         time.sleep(3)
         end, _, _, state = tfp.lenient_read(d)
-        print(f"End: pose {np.round(end, 2)} mm, state=0x{state:x}")
+        print(f"End: pose {np.round(end, 2)} mm, {lm.format_state(state)}")
     finally:
         d.close()
 

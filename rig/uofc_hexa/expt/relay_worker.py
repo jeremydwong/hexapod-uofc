@@ -329,7 +329,7 @@ def run_relay_worker(
             has_pose = 1
             _publish(ready_flag=0, alive_flag=1)
 
-            print(f"Hexapod start: pose {np.round(parked, 2)} mm, state=0x{dev_state:x}")
+            print(f"Hexapod start: pose {np.round(parked, 2)} mm, {lm.format_state(dev_state)}")
             tfp.check_liftable(dev_state)
             parked[2] = max(parked[2], tfp.LOWEST_HEAVE_MM)
 
@@ -393,7 +393,7 @@ def run_relay_worker(
                     if st is not None:
                         dev_state = int(st)
                         if dev_state & (lm.STATE_PAUSED | lm.STATE_PARK_MASK):
-                            raise RuntimeError(f"hexapod paused or parked during the run; state=0x{dev_state:x}")
+                            raise RuntimeError(f"hexapod paused or parked during the run; {lm.format_state(dev_state)}")
                     if xyz is None:
                         if err != device.read_error:
                             print(

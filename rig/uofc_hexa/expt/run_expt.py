@@ -32,9 +32,18 @@ import sys
 import time
 
 from uofc_hexa import vendor
-from uofc_hexa.expt import command, io_worker, packet, protocol, recorder, relay_worker
+from uofc_hexa.expt import audio, command, io_worker, packet, protocol, recorder, relay_worker
 from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_IDLE
-from uofc_hexa.expt.live_view import animate, build_figure, start_scene, stop_scene, update
+from uofc_hexa.expt.live_view import (
+    animate,
+    attach_control_bar,
+    build_figure,
+    focus_window,
+    position_window_left_half,
+    start_scene,
+    stop_scene,
+    update,
+)
 from uofc_hexa.expt.shm_bus import ShmBus, ShmCommanderView, ShmPoseView, ShmReceiverView
 from uofc_hexa.hexapod import level_move as lm
 from uofc_hexa.hexapod import test_from_park as tfp
@@ -46,8 +55,11 @@ _TERMINAL_STATES = (S_IDLE, S_DONE, S_FAULT)
 class Session:
     """Host-side steps, polled from the plot timer (or the headless loop)."""
 
-    def __init__(self, rx, cmd, trials, auto_start, exit_when_done, relay=None):
+    def __init__(self, rx, cmd, trials, auto_start, exit_when_done, relay=None, cop_est=None, cop_out_path=None):
         self.rx, self.cmd, self.trials, self.relay = rx, cmd, trials, relay
+        self.cop_est = cop_est
+        self.cop_out_path = Path(cop_out_path) if cop_out_path is not None else None
+        self._last_saved_cop_ts = None
         self.expected = command.table_sum(trials)
         self.auto_start, self.exit_when_done = auto_start, exit_when_done
         self.started = self.finished = False
@@ -58,19 +70,59 @@ class Session:
         return (int(s.n_trials) == len(self.trials) and int(s.n_loaded) == len(self.trials)
                 and int(s.n_rejected) == 0 and command.sums_match(s.table_sum, self.expected))
 
+    def measure_cop(self):
+        if self.cop_est is None:
+            return
+        s = self.rx.last
+        if s is None:
+            self.status = "Measure CoP: waiting for Speedgoat stream"
+            print(self.status)
+            return
+        if int(s.state) not in (S_IDLE, S_DONE):
+            self.status = "Measure CoP is only available while idle (press Stop first)"
+            print(self.status)
+            return
+        self.cop_est.start(self.rx)
+
     def start(self):
+        if self.cop_est is not None and self.cop_est.active:
+            self.status = "Wait for CoP measurement to finish (or press Stop to cancel)"
+            print(self.status)
+            return
         s = self.rx.last
         relay_ok = self.relay is None or (self.relay.ready and not self.relay.fault and not self.relay.blind)
-        if s is not None and self.loaded(s) and int(s.state) in (S_IDLE, S_DONE) and relay_ok:
-            self.cmd.start_flag, self.started, self.done_at = True, True, None
-            print("Start sent")
+        if s is None:
+            print("Start ignored: no state packets from Speedgoat yet")
+            return
+        if not self.loaded(s):
+            print(f"Start ignored: table still loading ({int(s.n_loaded)}/{len(self.trials)}, rejected {int(s.n_rejected)})")
+            return
+        if int(s.state) not in (S_IDLE, S_DONE):
+            print(f"Start ignored: Speedgoat is in state {packet.STATES.get(int(s.state), int(s.state))}")
+            return
+        if not relay_ok:
+            print("Start ignored: hexapod relay is not ready or has faulted")
+            return
+        self.cmd.start_flag, self.started, self.done_at = True, True, None
+        print("Start sent")
 
     def stop(self):
+        if self.cop_est is not None and self.cop_est.active:
+            self.cop_est.cancel()
         if self.cmd.start_flag:
             self.cmd.start_flag = False
             print("Stop sent: the Speedgoat finishes the current trial's return, then idles")
 
     def poll(self):
+        cop_msg = self.cop_est.poll(self.rx) if self.cop_est is not None else ""
+        if (self.cop_est is not None and self.cop_est.result is not None
+                and self.cop_out_path is not None
+                and self.cop_est.result.get("measured_utc") != self._last_saved_cop_ts):
+            self._last_saved_cop_ts = self.cop_est.result.get("measured_utc")
+            try:
+                self.cop_out_path.write_text(json.dumps(self.cop_est.result, indent=2) + "\n", encoding="utf-8")
+            except OSError:
+                pass
         s = self.rx.last
         if s is None:
             self.status = (f"no state packets on UDP {self.rx.sock.getsockname()[1]}"
@@ -92,10 +144,15 @@ class Session:
         elif st == S_FAULT:
             self.cmd.start_flag = False
             self.status = "FAULT (host link lost): stop and restart the app on the Speedgoat"
+        elif self.cop_est is not None and self.cop_est.active:
+            self.status = cop_msg
         elif not self.started:
             if self.auto_start:
                 self.start()
-            self.status = "table loaded: press Start"
+            if self.cop_est is not None and self.cop_est.result is not None:
+                self.status = f"{cop_msg} — press Start"
+            else:
+                self.status = "table loaded: press Measure CoP or Start"
         elif st == S_DONE or (st == S_IDLE and not self.cmd.start_flag):
             self.cmd.start_flag = False
             self.done_at = self.done_at or time.perf_counter()
@@ -193,6 +250,9 @@ def main():
     parser.add_argument("--out", default=str(protocol.default_data_dir() / "expt"),
                         help="where the recorded session bundle is saved (default: %(default)s)")
     parser.add_argument("--export-csv", action="store_true", help="also export a flat 1 kHz aligned CSV on exit")
+    parser.add_argument("--cop-countdown", type=int, default=3, help="audio countdown seconds before CoP measurement")
+    parser.add_argument("--cop-measure-s", type=float, default=3.0, help="seconds to average for Measure CoP baseline")
+    parser.add_argument("--no-audio", action="store_true", help="disable audio beeps during Measure CoP countdown")
     parser.add_argument("--scene", action=argparse.BooleanOptionalAction, default=None,
                         help="three.js 3D scene in the browser (default: on with --hexapod unless headless/no-plot)")
     hexa = parser.add_argument_group("hexapod relay (off unless --hexapod or --mock-hexapod)")
@@ -252,7 +312,14 @@ def main():
     relay_bin = (raw_dir / "relay_stream.bin") if use_relay else None
     io_rt_json = raw_dir / "io_rt.json"
     relay_rt_json = (raw_dir / "relay_rt.json") if use_relay else None
+    cop_baseline_json = raw_dir / "cop_baseline.json"
     out_npz = out_dir / f"{name}_{stamp}.npz"
+
+    cop_est = audio.CoPBaselineEstimator(
+        countdown_s=args.cop_countdown,
+        measure_s=args.cop_measure_s,
+        audio=not args.no_audio,
+    )
 
     bus = ShmBus.create(window_s=args.window)
     rx = ShmReceiverView(bus, args.port)
@@ -322,12 +389,17 @@ def main():
             args.auto_start or headless_mode,
             args.exit_when_done or headless_mode,
             relay=relay_view,
+            cop_est=cop_est,
+            cop_out_path=cop_baseline_json,
         )
         last_status = None
+        ctrl_bar = None
 
         def tick():
             nonlocal last_status
             session.poll()
+            if ctrl_bar is not None:
+                ctrl_bar["set_status"](session.status)
             if session.status != last_status:
                 print(f"[{datetime.now():%H:%M:%S}] {session.status}")
                 last_status = session.status
@@ -348,19 +420,18 @@ def main():
                 while not session.finished and time.perf_counter() - t0 < args.timeout:
                     tick()
                     time.sleep(0.05)
-                update(rx, fig, ax, lines, circles, title, args.window, status=session.status)
+                update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
+                       pose=relay_view, cop_center=cop_est.center_mm)
                 fig.savefig(args.headless, dpi=90)
                 print(f"Saved {args.headless}")
             else:
-                from matplotlib.widgets import Button
-                b_start = Button(fig.add_axes([0.02, 0.02, 0.08, 0.045]), "Start", color="#d5f5e3")
-                b_stop = Button(fig.add_axes([0.11, 0.02, 0.08, 0.045]), "Stop", color="#fadbd8")
-                b_start.on_clicked(lambda _: session.start())
-                b_stop.on_clicked(lambda _: session.stop())
+                position_window_left_half(fig)
+                ctrl_bar = attach_control_bar(fig, session.measure_cop, session.start, session.stop)
 
                 def frame():
                     tick()
-                    full = update(rx, fig, ax, lines, circles, title, args.window, status=session.status)
+                    full = update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
+                                  pose=relay_view, cop_center=cop_est.center_mm)
                     if session.finished:
                         timer.stop()
                         plt.close(fig)
@@ -368,6 +439,10 @@ def main():
                     return full
 
                 timer = animate(fig, lines, circles, title, frame)
+                focus_window(fig)
+                if scene is not None:
+                    # Browser opening for the 3D scene can steal focus asynchronously; reclaim it cleanly
+                    focus_window(fig, delay_ms=800)
                 plt.show()
                 timer.stop()
     except KeyboardInterrupt:
@@ -395,6 +470,8 @@ def main():
                 rt_info = _read_rt_info(io_rt_json, relay_rt_json)
                 if relay_fault:
                     rt_info["relay_fault"] = relay_fault
+                if cop_est.result is not None:
+                    rt_info["cop_baseline"] = cop_est.result
                 stats = recorder.export_session(
                     state_bin=state_bin,
                     out_npz=out_npz,

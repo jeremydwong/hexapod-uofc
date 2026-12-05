@@ -29,6 +29,7 @@ import numpy as np
 
 from uofc_hexa import vendor
 from uofc_hexa.expt import forces, packet
+from uofc_hexa.hexapod import level_move as lm
 
 STATE_COLORS = {0: "#9e9e9e", 1: "#2e86c1", 2: "#e67e22", 3: "#8e44ad", 4: "#16a085", 5: "#2c3e50", 9: "#c0392b"}
 ROW = {code: i for i, code in enumerate(STATE_COLORS)}  # evenly spaced rows in the state plot
@@ -171,14 +172,14 @@ def _plate_outline(cx, half=forces.PLATE_SIDE_MM / 2):
     return [cx - half, cx + half, cx + half, cx - half, cx - half], [-half, -half, half, half, -half]
 
 
-def build_figure():
+def build_figure(figsize=(10.5, 9.2), bottom=0.08):
     import matplotlib.patches as mp
     import matplotlib.pyplot as plt
-    fig = plt.figure(figsize=(17, 9.5))
-    gs = fig.add_gridspec(5, 3, width_ratios=[1.2, 1.4, 1.6], height_ratios=[0.8, 1, 1, 1, 1], hspace=0.5, wspace=0.25,
-                          bottom=0.1)
+    fig = plt.figure(figsize=figsize)
+    gs = fig.add_gridspec(5, 3, width_ratios=[1.15, 1.35, 1.5], height_ratios=[0.8, 1, 1, 1, 1],
+                          hspace=0.52, wspace=0.30, left=0.06, right=0.98, top=0.90, bottom=bottom)
     ax = {"cop": fig.add_subplot(gs[:, 0]), "state": fig.add_subplot(gs[0, 2])}
-    fgs = gs[:, 1].subgridspec(3, 1, hspace=0.35)
+    fgs = gs[:, 1].subgridspec(3, 1, hspace=0.38)
     ax["fz"] = fig.add_subplot(fgs[0], sharex=ax["state"])
     ax["fxy"] = fig.add_subplot(fgs[1], sharex=ax["state"])
     ax["mom"] = fig.add_subplot(fgs[2], sharex=ax["state"])
@@ -188,25 +189,25 @@ def build_figure():
     ax["stable"] = fig.add_subplot(gs[4, 2], sharex=ax["state"])
 
     a = ax["cop"]
-    a.set_title("Centre of pressure on the plates (host)", fontsize=10)
-    a.set_xlabel("x (mm, + right)"); a.set_ylabel("y (mm, + front)")
+    a.set_title("Centre of pressure (host)", fontsize=9)
+    a.set_xlabel("x (mm, + right)", fontsize=8); a.set_ylabel("y (mm, + front)", fontsize=8)
     a.set_aspect("equal"); a.grid(alpha=.3)
     for (cx, _), name in zip(forces.PLATE_CENTERS_MM, forces.PLATE_NAMES):
         a.plot(*_plate_outline(cx), color="#555", lw=1.2)
         a.text(cx, forces.PLATE_SIDE_MM / 2 + 8, name, ha="center", fontsize=8, color="#555")
     a.set_xlim(-240, 240); a.set_ylim(-160, 160)
+    a.tick_params(labelsize=7)
 
-    ax["state"].set_yticks(list(ROW.values())); ax["state"].set_yticklabels([packet.STATES[k] for k in ROW], fontsize=7)
-    ax["state"].set_ylim(-0.5, len(ROW) - 0.5); ax["state"].set_title("FSM state", fontsize=9)
-    ax["fz"].set_title("Plate forces: lab gains, channel order ASSUMED, signs UNVERIFIED (R solid, L dashed)",
-                       fontsize=8)
-    ax["fz"].set_ylabel("Fz (N)"); ax["fxy"].set_ylabel("Fx, Fy (N)"); ax["mom"].set_ylabel("moments (NÂ·m)")
-    ax["mom"].set_xlabel("time (s, 0 = newest packet)")
+    ax["state"].set_yticks(list(ROW.values())); ax["state"].set_yticklabels([packet.STATES[k] for k in ROW], fontsize=6.5)
+    ax["state"].set_ylim(-0.5, len(ROW) - 0.5); ax["state"].set_title("FSM state", fontsize=8.5)
+    ax["fz"].set_title("Plate forces (R solid, L dashed)", fontsize=8.5)
+    ax["fz"].set_ylabel("Fz (N)", fontsize=8); ax["fxy"].set_ylabel("Fx, Fy (N)", fontsize=8); ax["mom"].set_ylabel("moments (N·m)", fontsize=8)
+    ax["mom"].set_xlabel("time (s, 0 = newest)", fontsize=8)
     for k, lim in FORCE_YLIM.items():
         ax[k].set_ylim(*lim)
-    ax["sp"].set_ylabel("setpoint (mm)"); ax["copt"].set_ylabel("CoP host (mm)")
-    ax["sd"].set_ylabel("CoP SD (mm)\n(Speedgoat)", fontsize=8); ax["stable"].set_ylabel("stable time (s)")
-    ax["stable"].set_xlabel("time (s, 0 = newest packet)")
+    ax["sp"].set_ylabel("setpoint (mm)", fontsize=8); ax["copt"].set_ylabel("CoP host (mm)", fontsize=8)
+    ax["sd"].set_ylabel("CoP SD (mm)\n(Speedgoat)", fontsize=7.5); ax["stable"].set_ylabel("stable (s)", fontsize=8)
+    ax["stable"].set_xlabel("time (s, 0 = newest)", fontsize=8)
     for k in ("state", "fz", "fxy", "mom", "sp", "copt", "sd", "stable"):
         ax[k].grid(alpha=.3)
         ax[k].tick_params(labelsize=7, labelbottom=k in ("mom", "stable"))
@@ -217,6 +218,7 @@ def build_figure():
         "cop_now": P("cop", "o", color="#c0392b", ms=7),
         "plate_cop": P("cop", "x", color="#555", ms=6, mew=1.5),
         "center": P("cop", "+", color="k", ms=12, mew=2),
+        "cop_baseline": P("cop", "*", color="#16a085", ms=11, mew=1.0),
         "state": P("state", drawstyle="steps-post", color="#333"),
         "fz_r": P("fz", lw=.9, color=PLATE_COLORS["Fz"], label="R Fz"),
         "fz_l": P("fz", lw=.9, color=PLATE_COLORS["Fz"], ls="--", label="L Fz"),
@@ -224,7 +226,7 @@ def build_figure():
         "sp_surge": P("sp", label="surge"), "sp_sway": P("sp", label="sway"),
         "cop_x": P("copt", label="x"), "cop_y": P("copt", label="y"),
         "sd": P("sd", label="SD", color="#8e44ad"),
-        "sd_thr": P("sd", "--", color="#8e44ad", alpha=.6, label="SD threshold"),
+        "sd_thr": P("sd", "--", color="#8e44ad", alpha=.6, label="SD thr"),
         "stable": P("stable", color="#16a085", label="stable"),
         "stable_need": P("stable", "--", color="#16a085", alpha=.6, label="needed"),
     }
@@ -238,11 +240,172 @@ def build_figure():
     for c in circles.values():
         ax["cop"].add_patch(c)
     for k in ("fz", "sp", "copt", "sd", "stable"):
-        ax[k].legend(loc="upper left", fontsize=7, ncol=3)
-    ax["fxy"].legend(loc="upper left", fontsize=7, ncol=4, handlelength=1.5)
-    ax["mom"].legend(loc="upper left", fontsize=7, ncol=6, handlelength=1.5, columnspacing=0.8)
-    title = fig.suptitle("waiting for packets...", fontsize=12)
+        ax[k].legend(loc="upper left", fontsize=6.5, ncol=3)
+    ax["fxy"].legend(loc="upper left", fontsize=6.5, ncol=4, handlelength=1.4)
+    ax["mom"].legend(loc="upper left", fontsize=6.5, ncol=6, handlelength=1.3, columnspacing=0.6)
+    title = fig.suptitle("waiting for packets...", fontsize=10)
     return fig, ax, lines, circles, title
+
+
+def position_window_left_half(fig):
+    """Size the figure window to 1/2 display width and place it on the left edge (Win/Linux/macOS)."""
+    try:
+        mgr = fig.canvas.manager
+    except Exception:
+        return False
+    if mgr is None or not hasattr(mgr, "window"):
+        return False
+    win = mgr.window
+    try:
+        # TkAgg backend (default on Windows / Linux)
+        if hasattr(win, "winfo_screenwidth") and hasattr(win, "geometry"):
+            win.update_idletasks()
+            sw = int(win.winfo_screenwidth())
+            sh = int(win.winfo_screenheight())
+            if sw > 200 and sh > 200:
+                w = max(500, sw // 2)
+                h = max(450, sh - 76)  # leave space for taskbar / window chrome
+                win.geometry(f"{w}x{h}+0+0")
+                return True
+        # QtAgg / Qt5Agg backend
+        if hasattr(win, "screen") and hasattr(win, "setGeometry"):
+            scr = win.screen()
+            if scr is not None:
+                g = scr.availableGeometry()
+                win.setGeometry(int(g.x()), int(g.y()), max(500, int(g.width()) // 2), max(450, int(g.height())))
+                return True
+        # WXAgg backend
+        if hasattr(win, "SetPosition") and hasattr(win, "SetSize"):
+            import wx
+            g = wx.GetClientDisplayRect()
+            win.SetPosition((g.x, g.y))
+            win.SetSize((max(500, g.width // 2), max(450, g.height)))
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def focus_window(fig, delay_ms: int = 0):
+    """Bring the figure window to front and give it input focus so buttons respond on the first click."""
+    try:
+        mgr = fig.canvas.manager
+        win = getattr(mgr, "window", None)
+    except Exception:
+        return
+    if win is None:
+        return
+
+    def _do_focus():
+        try:
+            # TkAgg
+            if hasattr(win, "lift") and hasattr(win, "focus_force"):
+                win.deiconify()
+                win.lift()
+                try:
+                    win.attributes("-topmost", True)
+                    win.update_idletasks()
+                    win.attributes("-topmost", False)
+                except Exception:
+                    pass
+                win.focus_force()
+                return
+            # QtAgg
+            if hasattr(win, "raise_") and hasattr(win, "activateWindow"):
+                win.raise_()
+                win.activateWindow()
+        except Exception:
+            pass
+
+    if delay_ms > 0 and hasattr(win, "after"):
+        try:
+            win.after(int(delay_ms), _do_focus)
+            return
+        except Exception:
+            pass
+    _do_focus()
+
+
+def attach_control_bar(fig, on_measure_cop, on_start, on_stop):
+    """Attach reliable single-click Measure CoP / Start / Stop controls.
+
+    Uses native Tk buttons packed below the canvas on TkAgg (never clobbered by Blitter and always
+    fires on the first click); falls back to Matplotlib Button widgets with direct press handling
+    on non-Tk backends. Returns a dict with a `set_status(text)` helper and widget references.
+    """
+    canvas = fig.canvas
+    # Native Tk control bar on TkAgg: immune to Blitter redraws and Matplotlib double-click quirks
+    if hasattr(canvas, "get_tk_widget"):
+        try:
+            import tkinter as tk
+            root = canvas.manager.window
+            bar = tk.Frame(root, bg="#f4f6f8", bd=1, relief="raised", padx=8, pady=5)
+            bar.pack(side=tk.BOTTOM, fill=tk.X)
+
+            b_cop = tk.Button(
+                bar, text="Measure CoP", command=on_measure_cop,
+                bg="#d6eaf8", activebackground="#aed6f1", fg="#1b4f72",
+                font=("TkDefaultFont", 10, "bold"), padx=12, pady=4, takefocus=0,
+            )
+            b_start = tk.Button(
+                bar, text="Start", command=on_start,
+                bg="#d5f5e3", activebackground="#abebc6", fg="#145a32",
+                font=("TkDefaultFont", 10, "bold"), padx=16, pady=4, takefocus=0,
+            )
+            b_stop = tk.Button(
+                bar, text="Stop", command=on_stop,
+                bg="#fadbd8", activebackground="#f5b7b1", fg="#78281f",
+                font=("TkDefaultFont", 10, "bold"), padx=16, pady=4, takefocus=0,
+            )
+            b_cop.pack(side=tk.LEFT, padx=(0, 6))
+            b_start.pack(side=tk.LEFT, padx=(0, 6))
+            b_stop.pack(side=tk.LEFT, padx=(0, 12))
+
+            status_var = tk.StringVar(value="")
+            lbl = tk.Label(bar, textvariable=status_var, bg="#f4f6f8", fg="#2c3e50",
+                           anchor="w", font=("TkDefaultFont", 9))
+            lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            def set_status(text: str):
+                try:
+                    status_var.set(text)
+                except Exception:
+                    pass
+
+            return {"kind": "tk", "bar": bar, "buttons": (b_cop, b_start, b_stop), "set_status": set_status}
+        except Exception:
+            pass
+
+    # Fallback for QtAgg / macosx / other interactive backends: Matplotlib Buttons + press-event trigger
+    from matplotlib.widgets import Button
+    fig.subplots_adjust(bottom=0.11)
+    ax_cop = fig.add_axes([0.02, 0.015, 0.14, 0.045])
+    ax_start = fig.add_axes([0.17, 0.015, 0.09, 0.045])
+    ax_stop = fig.add_axes([0.27, 0.015, 0.09, 0.045])
+    b_cop = Button(ax_cop, "Measure CoP", color="#d6eaf8", hovercolor="#aed6f1")
+    b_start = Button(ax_start, "Start", color="#d5f5e3", hovercolor="#abebc6")
+    b_stop = Button(ax_stop, "Stop", color="#fadbd8", hovercolor="#f5b7b1")
+
+    last_fire = {"t": 0.0}
+
+    def _fire(fn):
+        now = time.perf_counter()
+        if now - last_fire["t"] < 0.2:
+            return
+        last_fire["t"] = now
+        fn()
+
+    # Trigger immediately on mouse press so unfocused-window single clicks aren't dropped on release
+    def _on_press(event):
+        if event.inaxes is ax_cop:
+            _fire(on_measure_cop)
+        elif event.inaxes is ax_start:
+            _fire(on_start)
+        elif event.inaxes is ax_stop:
+            _fire(on_stop)
+
+    cid = canvas.mpl_connect("button_press_event", _on_press)
+    return {"kind": "mpl", "buttons": (b_cop, b_start, b_stop), "cid": cid, "set_status": lambda _t: None}
 
 
 def _autoscale_y(a):
@@ -290,10 +453,10 @@ def _force_ylim(a, default):
     return True
 
 
-def update(rx, fig, ax, lines, circles, title, window_s, trail_s=5.0, status="", pose=None):
+def update(rx, fig, ax, lines, circles, title, window_s, trail_s=5.0, status="", pose=None, cop_center=None):
     """Set the artists from the newest window_s of the stream; True if the axes limits changed (so a
     blitted view needs a full redraw). Time axes are relative (0 = newest packet) so they stay fixed.
-    pose is accepted for compatibility and ignored (the pose is shown in the 3D scene)."""
+    cop_center: optional (x, y) mm explicitly measured CoP baseline shown as a green star."""
     frame = update.frames = getattr(update, "frames", -1) + 1
     full = False
     if ax["state"].get_xlim() != (-window_s, 0.2):
@@ -335,7 +498,13 @@ def update(rx, fig, ax, lines, circles, title, window_s, trail_s=5.0, status="",
     lines["cop_now"].set_data(*(([cop_now[0]], [cop_now[1]]) if cop_now is not None else ([], [])))
     cx, cy = L("center_x"), L("center_y")
     lines["center"].set_data([cx], [cy])
-    circles["radius"].center, circles["radius"].radius = (cx, cy), max(L("radius"), 0.1)
+    if "cop_baseline" in lines:
+        if cop_center is not None:
+            lines["cop_baseline"].set_data([cop_center[0]], [cop_center[1]])
+        else:
+            lines["cop_baseline"].set_data([], [])
+    rcx, rcy = cop_center if cop_center is not None else (cx, cy)
+    circles["radius"].center, circles["radius"].radius = (rcx, rcy), max(L("radius"), 0.1)
     if cop_now is not None:
         circles["sd"].set_visible(True)
         circles["sd"].center, circles["sd"].radius = tuple(cop_now), max(L("cop_sd"), 0.1)
@@ -355,12 +524,17 @@ def update(rx, fig, ax, lines, circles, title, window_s, trail_s=5.0, status="",
     state = int(L("state"))
     host = "host ok" if L("host_ok") else "NO HOST"
     cop_txt = f"CoP {cop_now[0]:+.0f},{cop_now[1]:+.0f} mm" if cop_now is not None else "CoP -- (unloaded)"
+    kneel_warn = ""
+    if pose is not None:
+        p_val = getattr(pose, "pose", None)
+        if p_val is not None and len(p_val) >= 3 and lm.is_kneel_button_pressed(p_val[2]):
+            kneel_warn = "  |  KNEEL YELLOW BUTTON PRESSED (0xb2)!"
     title.set_text(f"t {L('t'):7.1f} s   trial {int(L('trial'))}/{int(L('n_trials'))}   {packet.STATES.get(state, state)} "
                    f"({L('t_state'):.1f} s)   stable {L('stable_s'):.1f}/{L('stable_need'):.1f} s   "
-                   f"CoP SD {L('cop_sd'):.1f}/{L('sd_thr'):.1f} mm   Fz {fz_now:.0f} N (host)   {cop_txt}\n"
+                   f"SD {L('cop_sd'):.1f}/{L('sd_thr'):.1f} mm   Fz {fz_now:.0f} N   {cop_txt}\n"
                    f"{host}   table {int(L('n_loaded'))}/{int(L('n_trials'))}   |   "
-                   f"{rx.rate:.0f} pkt/s, lost {rx.lost}, bad {rx.bad}   {status}")
-    title.set_color(STATE_COLORS.get(state, "#333"))
+                   f"{rx.rate:.0f} pkt/s, lost {rx.lost}, bad {rx.bad}   {status}{kneel_warn}")
+    title.set_color("#d35400" if kneel_warn else STATE_COLORS.get(state, "#333"))
     return full
 
 
@@ -445,7 +619,12 @@ def main():
             fig.savefig(args.snapshot, dpi=90)
             print(f"Saved {args.snapshot}: {rx.received} packets, {rx.lost} lost, {rx.bad} bad")
             return
-        timer = animate(fig, lines, circles, title, lambda: update(rx, fig, ax, lines, circles, title, args.window))
+        position_window_left_half(fig)
+        timer = animate(fig, lines, circles, title,
+                        lambda: update(rx, fig, ax, lines, circles, title, args.window, pose=pose))
+        focus_window(fig)
+        if scene is not None:
+            focus_window(fig, delay_ms=800)
         plt.show()
         timer.stop()
     finally:
