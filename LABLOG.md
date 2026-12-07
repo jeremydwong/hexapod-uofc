@@ -2,6 +2,48 @@
 
 Newest entry first. What was done, what is known, what to try next.
 
+## 2026-12-07: unified web dashboard, Speedgoat TTL sync outputs, IMU cancellation plan
+
+### Done
+
+- **Multi-process 1 kHz realtime stack + Experiment Builder GUI** (`io_worker.py`, `relay_worker.py`, `shm_bus.py`, `recorder.py`, `rt_os.py`, `builder.py`, `read_timing.py`): 3 isolated OS processes with lock-free SharedMemory ring buffer, crash-safe binary logging (`state_stream.bin` / `relay_stream.bin` -> aligned 1 kHz `.npz` / `.csv`), and `<User Documents>/hexapod` default protocol folder.
+- **Host UX & safety fixes:** explicit `0xB2` KNEEL yellow-button warnings everywhere; **Measure CoP** button with cross-platform audio countdown (`audio.py`); upfront warning when `ForceSeatPM.exe` / Motion Systems services own USB (`vendor.warn_if_ms_running`); `install_startup_expt.m` (calls `install(tg, app)` + `setStartupApp(tg, 'expt_rt')` so standalone Speedgoat boot persists across power cycles).
+- **Unified single-window 2D + 3D + Controls web dashboard** (`dashboard.py`, `web/dashboard.{html,css,js}`): replaces Matplotlib + separate browser tab as the default `--ui web` in `hexapod-expt-run` and `hexapod-live` (`--ui matplotlib` kept as fallback). Frameless Chrome/Edge `--app` window (or `pywebview`), ~1.1 ms/frame Python build time on 20k rows, 60 fps Three.js + HiDPI HTML5 Canvas charts, single-click `Measure CoP` (`M`) / `Start` / `Stop` (`Space`) controls, `0xB2` KNEEL alert banner. All 23 unit/integration tests pass.
+- **Speedgoat hardware 0/5 V TTL sync outputs (`rig/speedgoat/sync_ttl.m`, `expt_params.m`, `build_expt_rt.m`, `test_host_rx.m`):**
+  - Uses IO324 Analog output **DAC 1** and **DAC 2** (`±5 V` scalar Model Step mode, reset to `0 V` on stop; no change to the 312 B UDP packet, 100% wire-compatible with the host):
+    - **DAC 1 (`sync_gate_v`):** `+5.0 V` while the experiment is active (`HOMED` / `MOVETGT` / `WAIT_COP` / `RETURN`), `0 V` in `IDLE` / `DONE` / `FAULT` (rising edge = Start, falling edge = Stop/Done → **Delsys Trigger Module Start/Stop Trigger In**).
+    - **DAC 2 (`sync_pulse_v`):** `+5.0 V` pulse for **50 ms** on every perturbation onset (`events` bit 1 → per-trial marker / IMU `SyncIn` / drift check).
+  - Both signals are also logged to the Speedgoat target file log. **Requires one Speedgoat rebuild on MATLAB R2025b.**
+
+### Next: IMU trigger sync & unloaded inertial-cancellation tests
+
+1. **Rebuild & install `expt_rt` on the Speedgoat (plates empty):**
+   - In MATLAB on the Speedgoat PC:
+     ```matlab
+     cd rig/speedgoat
+     test_host_rx                  % desktop check: verifies host_rx + cop_from_plates + sync_ttl
+     install_startup_expt(true)    % forces rebuild with DAC 1/2 TTL outputs, installs to SSD, sets startup app
+     ```
+   - Inspect the `build_expt_rt` dialog checklist to confirm `AnalogSetup` has DAC 1 & 2 enabled (`±5 V`, `Model Step`, `EnableFrame = off`) and `AnalogOut` has channels `[1 2]` at `0.001 s`.
+   - Test standalone boot: `reboot(tg)` (plates empty) → after ~30 s, `uv run hexapod-expt-run --protocol experiments/demo_surge.json` should receive 1 kHz packets without `--start-target`.
+2. **Verify hardware 0/5 V TTL outputs before connecting Delsys:**
+   - Measure **IO324 DAC 1** and **DAC 2** BNCs with a multimeter / oscilloscope (or loop DAC 2 into a spare IO324 AI channel) while running `experiments/demo_one.json` (no hexapod needed):
+     - Confirm **DAC 1** steps cleanly `0 V → +5.0 V` on **Start** and drops `+5.0 V → 0 V` on **DONE / Stop**.
+     - Confirm **DAC 2** emits one crisp `+5.0 V`, **50 ms** pulse per trial right at `MOVETGT` (`events` bit 1).
+3. **Verify Delsys Trigger Module sync (Speedgoat = master):**
+   - Connect **DAC 1 → Delsys Trigger Module Start/Stop Trigger In** (configure Delsys software to Start on Rising Edge, Stop on Falling Edge).
+   - Mount one Trigno Avanti pod rigidly onto the hexapod top frame between the force plates, configured in its **highest-rate IMU-only mode** (avoid 148 Hz EMG+IMU mode if a 370/518 Hz IMU-only mode is available).
+   - Arm Delsys, click **Start** in the unified web dashboard, confirm Delsys starts and stops automatically and total duration matches Speedgoat `t_end - t_start` to within a few ms.
+4. **Run unloaded inertial-cancellation experiment (decides Delsys vs. wired `Movella MTi-610`):**
+   - With the **plates completely empty**, run `experiments/demo_fast.json` (0.41 g surge) plus Michael's 15 cm/s (400 ms) AP surges (and ±1.125° rolls once roll is added), logging 1 kHz forces on Speedgoat + Delsys IMU.
+   - Offline in Python:
+     1. Cross-correlate unloaded $F_x, F_y$ against Delsys $a_x, a_y$ to measure exact fixed pipeline lag $\Delta t$ (ms) and check whether $\Delta t$ stays constant across the first vs. last trial (clock drift check).
+     2. Check for any RF packet dropouts near the servo drives.
+     3. Fit a $6 \times 3$ empirical regression matrix $\mathbf{K}$ per plate ($\hat{\mathbf{F}}_{\text{artefact}} = \mathbf{K}\mathbf{a} + \mathbf{b}$) on half the unloaded trials and evaluate residuals on the held-out half.
+   - **Decision threshold:**
+     - Unloaded residual **~1–2 N** (comparable to Bertec static noise) with zero RF drops → Delsys is viable for pilot offline cancellation (and natively time-locks EMG to $T_0$).
+     - Unloaded residual **> 5–10 N** at onset/deceleration, lag jitter, or RF dropouts — or for zero-setup permanent lab operation across all future studies → order wired **`Movella (Xsens) MTi-610`** (~$1.3k CAD w/ breakout cable) + wire `SyncOut`/`SyncIn` to Speedgoat.
+
 ## 2026-10-21: readback faults, tolerant relay, 3D viewer, tunable calibration
 
 ### Found

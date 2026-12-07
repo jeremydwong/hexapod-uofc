@@ -91,7 +91,9 @@ which means a rebuild (minutes) for every protocol change.
 | `host_rx.m` | MATLAB Function block: command packet → Start, host_ok, trial table, echo |
 | `fsm_expt.m` | MATLAB Function block: the trial state machine and open-loop setpoints |
 | `cop_from_plates.m` | MATLAB Function block: tare, then analog inputs → combined CoP and total Fz |
+| `sync_ttl.m` | MATLAB Function block: hardware 0/5 V TTL sync on IO324 DAC 1 (run gate) & DAC 2 (50 ms onset pulse) |
 | `pack_state.m` | MATLAB Function block: the 39-double state packet, as bytes |
+| `install_startup_expt.m` | Build if needed, `install` to Speedgoat SSD, `setStartupApp`, verify `getStartupApp`, start |
 | `expt_params.m` | Build-time parameters `P` (limits, CoP filter, AI channels, plate channels) and `net` |
 | `expt_cal.m` | Tunable calibration: plate gains, centres, dz, `min_fz_N`, `noise_floor_N` (no rebuild) |
 | `expt_tunables.m` | Creates the `CAL_*` Simulink.Parameters for the build |

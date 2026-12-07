@@ -33,6 +33,14 @@ P.ai_channels = 1:12;            % IO324 channels to read, at most 12 are sent t
 % Force plates: gains, centres and depths are tunable (expt_cal.m, no rebuild). Channels are build-time.
 P.plate_channels = [1:6; 7:12];  % row k = plate k's [Fx Fy Fz Mx My Mz] positions: 1 RIGHT (AI 1-6), 2 LEFT (AI 7-12)
 
+% Hardware TTL sync outputs on IO324 Analog output (DAC, +-5 V range; reset to 0 V on stop).
+%   AO 1 = sync_gate_v  (0->5 V rising edge on Start, 5->0 V falling edge on Done/Stop/Fault: Delsys Start/Stop)
+%   AO 2 = sync_pulse_v (50 ms +5 V pulse on every perturbation onset, events bit 1: per-trial sync / IMU SyncIn)
+P.ttl_enable = true;
+P.ttl_ao_channels = [1 2];
+P.ttl_high_V = 5.0;
+P.ttl_pulse_s = 0.050;
+
 % Packets (rig/uofc_hexa/expt/packet.py and command.py)
 P.magic = 1212504129;            % 'HEXA' as a big-endian uint32: Speedgoat -> host state
 P.version = 2;

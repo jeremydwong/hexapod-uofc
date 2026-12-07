@@ -13,7 +13,7 @@ addpath(here);
 P = expt_params();
 cal = expt_cal();
 check_cop(cal, P);
-clear host_rx fsm_expt cop_from_plates     % reset persistent state
+clear host_rx fsm_expt cop_from_plates sync_ttl     % reset persistent state
 dt = P.dt;
 
 if nargin < 1
@@ -35,7 +35,7 @@ end
 
 n_steps = size(cmds, 2) * 10;
 out = zeros(312, n_steps, 'uint8');
-log = zeros(n_steps, 6);                  % t state trial n_loaded n_rejected start
+log = zeros(n_steps, 8);                  % t state trial n_loaded n_rejected start sync_gate sync_pulse
 rejected_seen = false;
 for i = 1:n_steps
     t = (i - 1) * dt;
@@ -51,9 +51,10 @@ for i = 1:n_steps
     cop_xy = [0 20]; fz = 700;             % use a synthetic, steady participant instead
     [sp, state, trial, t_state, stable_s, cop_sd, center, events, radius, sd_thr, stable_need] = ...
         fsm_expt(t, start, host_ok, cop_xy, fz, TTt, n_trials, cal.min_fz_N, cal.noise_floor_N, P);
+    [sync_gate_v, sync_pulse_v] = sync_ttl(state, events, P);
     out(:, i) = pack_state(t, state, trial, sp, cop_xy, cop_sd, stable_s, fz, events, t_state, center, ...
         radius, sd_thr, stable_need, n_trials, n_loaded, table_sum, host_ok, cmd_seq, n_rejected, volts, P);
-    log(i, :) = [t state trial n_loaded n_rejected start];
+    log(i, :) = [t state trial n_loaded n_rejected start sync_gate_v sync_pulse_v];
 end
 
 v = typecast(out(:, end), 'double');
@@ -67,7 +68,17 @@ if nargin < 1
         seen = unique(log(log(:, 3) == k, 2));
         assert(all(ismember([2 3 4], seen)), 'trial %d skipped a state', k);
     end
-    disp('host_rx chain OK: bad row rejected, table loaded, all trials ran, packet layout OK.');
+    % Verify hardware TTL sync outputs: gate high during active states, 0 V on IDLE/DONE;
+    % onset pulse emits exactly n pulses of width P.ttl_pulse_s.
+    gate = log(:, 7);
+    pulse = log(:, 8);
+    assert(gate(1) == 0 && gate(end) == 0, 'sync_gate_v must be 0 V in IDLE and DONE');
+    assert(max(gate) == P.ttl_high_V, 'sync_gate_v never reached ttl_high_V');
+    rising = find(diff([0; pulse > 0]) == 1);
+    assert(numel(rising) == n, 'expected %d onset TTL pulses, got %d', n, numel(rising));
+    expected_samples = round(P.ttl_pulse_s / P.dt);
+    assert(sum(pulse == P.ttl_high_V) == n * expected_samples, 'unexpected total TTL pulse samples');
+    disp('host_rx + sync_ttl chain OK: bad row rejected, table loaded, all trials & TTL pulses OK.');
 else
     fid = fopen(state_file, 'w'); fwrite(fid, out(:), 'uint8'); fclose(fid);
     fprintf('Wrote %d state packets to %s\n', n_steps, state_file);

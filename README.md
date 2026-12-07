@@ -155,7 +155,23 @@ uv run hexapod-expt-run --target 127.0.0.1 --mock-hexapod --protocol experiments
    uv run kneel
    ```
 
-### 5. Automated unit & 1 kHz integration tests
+### 5. Speedgoat TTL trigger sync & unloaded IMU cancellation check
+
+`expt_rt` outputs two hardware **0 / +5 V TTL** sync signals on **IO324 Analog Output (DAC 1 & DAC 2)** ([sync_ttl.m](rig/speedgoat/sync_ttl.m)):
+- **DAC 1 (`sync_gate_v`):** `+5 V` while running (`HOMED` / `MOVETGT` / `WAIT_COP` / `RETURN`), `0 V` in `IDLE` / `DONE` / `FAULT` → wire to **Delsys Trigger Module Start/Stop Trigger In** (rising = start, falling = stop).
+- **DAC 2 (`sync_pulse_v`):** **50 ms `+5 V`** pulse on every perturbation onset (`events` bit 1) → per-trial marker / IMU `SyncIn` / drift verification.
+
+Next steps on the lab PC (see `LABLOG.md`, 2026-12-07 for full details):
+1. **Rebuild & install onto Speedgoat SSD (plates empty)** in MATLAB:
+   ```matlab
+   cd rig/speedgoat
+   test_host_rx                % desktop check of host_rx + cop_from_plates + sync_ttl
+   install_startup_expt(true)  % rebuilds with DAC 1/2 TTL, installs to SSD, sets startup app
+   ```
+2. **Verify voltages on DAC 1 & DAC 2** (scope / multimeter) with `uv run hexapod-expt-run --protocol experiments/demo_one.json` (no hexapod needed): DAC 1 goes `0 → 5 V` on Start and `5 → 0 V` on DONE; DAC 2 pulses `+5 V` for 50 ms at onset.
+3. **Test Delsys Trigger sync & unloaded cancellation:** wire DAC 1 → Delsys Trigger In, rigidly mount a Trigno Avanti pod in its highest-rate IMU-only mode on the top frame, run unloaded `demo_fast.json` + 15 cm/s surges, measure fixed lag $\Delta t$ and RF dropouts, and fit per-plate $6\times 3$ regression $\hat{\mathbf{F}} = \mathbf{K}\mathbf{a} + \mathbf{b}$ to check whether unloaded residuals drop to ~1–2 N (or whether to install a permanent wired `Movella MTi-610`).
+
+### 6. Automated unit & 1 kHz integration tests
 
 ```bash
 uv run python -m unittest discover -s tests -v

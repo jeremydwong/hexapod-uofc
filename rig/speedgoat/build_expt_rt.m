@@ -16,8 +16,10 @@ function build_expt_rt()
 %     CAL_C1, CAL_C2, CAL_ORIGIN_MM, CAL_DZ_MM, CAL_TARE_SEQ --> cop_from_plates
 %     CAL_MIN_FZ_N, CAL_NOISE_FLOOR_N --> fsm_expt
 %     Digital Clock --t--> host_rx, fsm_expt, pack_state
+%     fsm_expt (state, events) --> sync_ttl --> IO324 Analog output (DAC 1: run gate 0/5 V, DAC 2: 50 ms onset pulse)
 %     fsm_expt + host_rx echo + zeroed volts --> pack_state --312 bytes--> UDP Send (net.host_ip:net.state_port)
-%   Logged to the target's file log: raw and zeroed volts, CoP, Fz, setpoint, state, trial, events, start, host_ok.
+%   Logged to the target's file log: raw and zeroed volts, CoP, Fz, setpoint, state, trial, events, start, host_ok,
+%   sync_gate_v, sync_pulse_v.
 
 here = fileparts(mfilename('fullpath'));
 addpath(here);
@@ -45,6 +47,20 @@ add_block([ref '/IO324 Analog setup'], [mdl '/AnalogSetup'], 'Position', [220 20
 for k = 1:32
     set_param([mdl '/AnalogSetup'], sprintf('parAdcChannel%d', k), onoff(ismember(k, P.ai_channels)));
 end
+if P.ttl_enable
+    % Configure IO324 DAC channels in scalar (Model Step) mode at +-5 V, resetting to 0 V on stop.
+    set_any([mdl '/AnalogSetup'], {'parDacEnableFrame'}, 'off');
+    set_any([mdl '/AnalogSetup'], {'parDacTriggerMode'}, 'Model Step');
+    for k = 1:8
+        en = ismember(k, P.ttl_ao_channels);
+        set_param([mdl '/AnalogSetup'], sprintf('parDacChannel%d', k), onoff(en));
+        if en
+            set_any([mdl '/AnalogSetup'], {sprintf('parDacRange%d', k)}, '+-5 V');
+            set_any([mdl '/AnalogSetup'], {sprintf('parDacInitValue%d', k)}, '0');
+            set_any([mdl '/AnalogSetup'], {sprintf('parDacReset%d', k)}, 'on');
+        end
+    end
+end
 add_block([ref '/IO324 Analog input'], [mdl '/AnalogIn'], 'Position', [40 380 200 520]);
 set_param([mdl '/AnalogIn'], 'parAiChannels', mat2str(P.ai_channels), 'parSampleTime', num2str(P.dt));
 checks{end + 1} = sprintf('AnalogIn / AnalogSetup: channels %s enabled, +-5.12 V, 1 ms', mat2str(P.ai_channels));
@@ -65,6 +81,7 @@ checks{end + 1} = set_any(rx, {'sampleTime', 'ts'}, num2str(P.dt));
 fn_block(mdl, 'host_rx', here, [300 140 480 330]);
 fn_block(mdl, 'cop_from_plates', here, [300 400 480 480]);
 fn_block(mdl, 'fsm_expt', here, [600 120 800 500]);
+fn_block(mdl, 'sync_ttl', here, [950 680 1130 780]);
 fn_block(mdl, 'pack_state', here, [950 80 1130 640]);
 
 % UDP Receive: data -> host_rx/2; length -> host_rx/3 if the block has a length port.
@@ -139,6 +156,29 @@ if numel(ph.Inport) > 1
     add_line(mdl, 'TxLen/1', 'UDP Tx/2', 'autorouting', 'on');
 end
 
+% --- Hardware TTL sync outputs: sync_ttl -> IO324 Analog output (0 V / +5 V) ---
+add_line(mdl, 'fsm_expt/2', 'sync_ttl/1', 'autorouting', 'on');   % state
+add_line(mdl, 'fsm_expt/8', 'sync_ttl/2', 'autorouting', 'on');   % events
+if P.ttl_enable
+    ao = [mdl '/AnalogOut'];
+    add_block(io324_ao_block(), ao, 'Position', [1250 675 1410 785]);
+    set_any(ao, {'id'}, '1');
+    checks{end + 1} = set_any(ao, {'parAoChannels', 'parDacChannels', 'channels'}, mat2str(P.ttl_ao_channels));
+    checks{end + 1} = set_any(ao, {'parSampleTime', 'sampleTime', 'ts'}, num2str(P.dt));
+    ph_ao = get_param(ao, 'PortHandles');
+    if numel(ph_ao.Inport) >= 2
+        add_line(mdl, 'sync_ttl/1', 'AnalogOut/1', 'autorouting', 'on');
+        add_line(mdl, 'sync_ttl/2', 'AnalogOut/2', 'autorouting', 'on');
+    else
+        add_block('simulink/Signal Routing/Mux', [mdl '/AoMux'], 'Inputs', '2', 'Position', [1185 690 1190 770]);
+        add_line(mdl, 'sync_ttl/1', 'AoMux/1', 'autorouting', 'on');
+        add_line(mdl, 'sync_ttl/2', 'AoMux/2', 'autorouting', 'on');
+        add_line(mdl, 'AoMux/1', 'AnalogOut/1', 'autorouting', 'on');
+    end
+    checks{end + 1} = sprintf('AnalogOut: DAC %s enabled, +-5 V scalar (Model Step), 1 ms (AO1=gate, AO2=50ms onset)', ...
+        mat2str(P.ttl_ao_channels));
+end
+
 % --- File log: the authoritative record on the target ---
 log_port('AiMux', 1, 'volts');
 log_port('cop_from_plates', 1, 'cop_xy');
@@ -150,6 +190,8 @@ for k = 1:numel(names)
 end
 log_port('host_rx', 1, 'start');
 log_port('host_rx', 2, 'host_ok');
+log_port('sync_ttl', 1, 'sync_gate_v');
+log_port('sync_ttl', 2, 'sync_pulse_v');
 
 save_system(mdl, fullfile(here, [mdl '.slx']));
 fprintf('Built %s.\nCheck in the block dialogs:\n', fullfile(here, [mdl '.slx']));
@@ -170,6 +212,23 @@ chart = sfroot().find('-isa', 'Stateflow.EMChart', 'Path', blk);
 chart.Script = fileread(fullfile(here, [name '.m']));
 param = chart.find('-isa', 'Stateflow.Data', 'Name', 'P');
 param.Scope = 'Parameter';
+end
+
+function lib_blk = io324_ao_block()
+% Find the Speedgoat IO324 Analog output block in the FPGA analog I/O library.
+for lib = {'speedgoatlib_fpga_analog_io', 'speedgoatlib_IO324'}
+    try
+        load_system(lib{1});
+        hit = find_system(lib{1}, 'LookUnderMasks', 'all', 'FollowLinks', 'on', 'Name', 'IO324 Analog output');
+        if ~isempty(hit)
+            lib_blk = hit{1};
+            return;
+        end
+    catch
+    end
+end
+error(['Could not find "IO324 Analog output" in speedgoatlib_fpga_analog_io. In the Library Browser, ' ...
+       'locate Speedgoat > FPGA > Analog IO > IO324 Analog output, or set P.ttl_enable = false in expt_params.m.']);
 end
 
 function lib_blk = udp_block(name)
