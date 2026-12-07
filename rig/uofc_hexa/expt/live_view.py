@@ -10,12 +10,16 @@ Forces and CoP are computed on the host from the tared analog volts (forces.py):
 Speedgoat's own cop_x / cop_y / fz_total still use placeholder calibration. Its centre,
 radius and SD come from its FSM and are drawn as sent.
 
-With --pose (or --scene) a meshcat 3D view (scene3d.py, in the browser) shows the platform's
-reported pose (read-only over ForceSeatDI; never sends a command) against the setpoint, with
-the plate forces.
+By default (`--ui web`), opens the unified single-window read-only web dashboard (top-down CoP,
+live Three.js 3D hexapod view, plate forces/moments, and FSM/setpoint/SD/stability plots). Pass
+`--ui matplotlib` for the legacy Matplotlib figure (+ optional separate `--scene` 3D view).
 
-Run: uv run hexapod-live                      (Windows may ask to allow Python through the firewall)
+With --pose the 3D view shows the platform's reported pose (read-only over ForceSeatDI; never sends
+a command) against the setpoint, with the plate forces.
+
+Run: uv run hexapod-live                      (unified read-only web dashboard; Windows may ask for firewall)
      uv run hexapod-live --pose               (+ live platform pose in 3D; $FORCESEATDI_LIBRARY set)
+     uv run hexapod-live --ui matplotlib      (legacy Matplotlib window)
      uv run hexapod-live --snapshot out.png --seconds 20    (no window: save one frame)
 """
 from __future__ import annotations
@@ -28,7 +32,7 @@ import time
 import numpy as np
 
 from uofc_hexa import vendor
-from uofc_hexa.expt import forces, packet
+from uofc_hexa.expt import dashboard, forces, packet
 from uofc_hexa.hexapod import level_move as lm
 
 STATE_COLORS = {0: "#9e9e9e", 1: "#2e86c1", 2: "#e67e22", 3: "#8e44ad", 4: "#16a085", 5: "#2c3e50", 9: "#c0392b"}
@@ -582,21 +586,64 @@ def animate(fig, lines, circles, title, step, interval_ms=50):
     return timer
 
 
-def main():
+class _WindowArgAction(argparse.Action):
+    """Accept `--window <seconds>` (time-plot history) as well as `--window pywebview|app`."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        low = str(values).strip().lower()
+        if low in ("app", "pywebview"):
+            setattr(namespace, "window_mode", low)
+            return
+        try:
+            sec = float(values)
+        except ValueError:
+            parser.error(f"{option_string}: expected seconds (float) or 'app'/'pywebview', got {values!r}")
+        if sec <= 0:
+            parser.error(f"{option_string}: seconds must be > 0, got {values!r}")
+        setattr(namespace, self.dest, sec)
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=packet.DEFAULT_PORT)
-    parser.add_argument("--window", type=float, default=20.0, help="seconds of history in the time plots")
+    parser.add_argument("--ui", choices=["web", "matplotlib"], default="web",
+                        help="interactive UI: unified read-only web dashboard (default) or legacy matplotlib")
+    parser.add_argument("--matplotlib", action="store_true",
+                        help="alias for --ui matplotlib")
+    parser.add_argument("--dashboard-port", type=int, default=dashboard.DEFAULT_PORT,
+                        help=f"HTTP/WebSocket port for the unified web dashboard (default: {dashboard.DEFAULT_PORT})")
+    parser.add_argument("--no-browser", action="store_true",
+                        help="do not auto-open the web dashboard window (print URL only)")
+    parser.add_argument("--window-mode", choices=["app", "pywebview"], default="app",
+                        help="web dashboard window launcher: frameless browser --app window or optional pywebview")
+    parser.add_argument("--window", action=_WindowArgAction, default=20.0, metavar="SEC",
+                        help="seconds of history in the time plots (default: 20.0; also accepts 'pywebview')")
     parser.add_argument("--snapshot", help="save one frame to this PNG after --seconds, no window")
     parser.add_argument("--seconds", type=float, default=10.0)
     parser.add_argument("--pose", action="store_true",
                         help="also read the platform's pose over the SDK, read-only, for the 3D scene")
     parser.add_argument("--scene", action=argparse.BooleanOptionalAction, default=None,
-                        help="meshcat 3D scene in the browser (default: on with --pose)")
+                        help="legacy --ui matplotlib only: separate three.js 3D scene in the browser (default: on with --pose)")
     parser.add_argument("--library", default=vendor.default_library(),
                         help=f"ForceSeatDI native library (default: ${vendor.LIBRARY_ENV})")
     parser.add_argument("--ip", help="controller IP, for a controller on Ethernet")
     parser.add_argument("--serial", default="any", help="USB controller S/N (default: any attached)")
-    args = parser.parse_args()
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.matplotlib:
+        args.ui = "matplotlib"
+    return args
+
+
+def main(argv: list[str] | None = None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.matplotlib:
+        args.ui = "matplotlib"
     if args.pose and not args.library:
         parser.error(f"--pose needs --library or ${vendor.LIBRARY_ENV}")
     pose = None
@@ -605,22 +652,70 @@ def main():
             vendor.warn_if_ms_running()
         pose = PoseReader(args.library, args.ip, args.serial)
         pose.start()
-    import matplotlib
-    if args.snapshot:
-        matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
 
     rx = Receiver(args.port, args.window)
     rx.start()
-    scene = start_scene(rx, pose) if (args.pose if args.scene is None else args.scene) else None
-    fig, ax, lines, circles, title = build_figure()
+    scene = None
+    dash_srv = None
     try:
         if args.snapshot:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            fig, ax, lines, circles, title = build_figure()
             time.sleep(args.seconds)
-            update(rx, fig, ax, lines, circles, title, args.window)
+            update(rx, fig, ax, lines, circles, title, args.window, pose=pose)
             fig.savefig(args.snapshot, dpi=90)
+            plt.close(fig)
             print(f"Saved {args.snapshot}: {rx.received} packets, {rx.lost} lost, {rx.bad} bad")
             return
+
+        if args.ui == "web":
+            import importlib.util
+
+            def status_fn():
+                if pose is not None and pose.error:
+                    return {"status": pose.error}
+                if rx.last is None:
+                    return {"status": f"waiting for packets on UDP {args.port}..."}
+                return {"status": "read-only live monitor"}
+
+            dash_srv = dashboard.DashboardServer(
+                rx,
+                pose,
+                window_s=args.window,
+                port=args.dashboard_port,
+                controls_enabled=False,
+                protocol_name="LIVE",
+                status_fn=status_fn,
+                open_window=False,
+            ).start()
+            print(f"Dashboard: {dash_srv.url}  (press Quit in the dashboard or Ctrl+C here to exit)")
+
+            use_pywebview = (
+                not args.no_browser
+                and args.window_mode == "pywebview"
+                and importlib.util.find_spec("webview") is not None
+            )
+            if not args.no_browser and args.window_mode == "pywebview" and not use_pywebview:
+                print("pywebview is not installed; falling back to browser app window")
+
+            if use_pywebview:
+                dashboard.run_pywebview_window(
+                    dash_srv.url,
+                    title="Hexapod Live",
+                    on_closed=dash_srv.close_requested.set,
+                )
+            else:
+                if not args.no_browser:
+                    dash_srv.window_info = dashboard.open_dashboard_window(dash_srv.url, title="Hexapod Live")
+                while not dash_srv.close_requested.is_set():
+                    time.sleep(0.05)
+            return
+
+        import matplotlib.pyplot as plt
+        scene = start_scene(rx, pose) if (args.pose if args.scene is None else args.scene) else None
+        fig, ax, lines, circles, title = build_figure()
         position_window_left_half(fig)
         timer = animate(fig, lines, circles, title,
                         lambda: update(rx, fig, ax, lines, circles, title, args.window, pose=pose))
@@ -629,7 +724,11 @@ def main():
             focus_window(fig, delay_ms=800)
         plt.show()
         timer.stop()
+    except KeyboardInterrupt:
+        pass
     finally:
+        if dash_srv is not None:
+            dash_srv.close()
         rx.stop = True
         stop_scene(scene)
         if pose:

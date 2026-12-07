@@ -9,9 +9,10 @@ Multi-process OS-agnostic realtime architecture (Linux, Windows, macOS):
      isolated OS process owning ForceSeatDI. Prechecks all targets (paused), lifts to home,
      streams setpoints read lock-free from ShmBus, logs to relay_stream.bin, and lowers/parks
      cleanly at exit.
-  3. UI / Live Plot / 3D Viewer process (main process): reads snapshots from ShmBus at ~20 Hz.
-     Matplotlib redraws or browser 3D updates can never stall the 1 kHz logger or the hexapod
-     relay.
+  3. UI / Live Dashboard process (main process): serves the unified single-window 2D + 3D +
+     Controls web dashboard (`--ui web`, default) or the legacy Matplotlib + 3D view
+     (`--ui matplotlib`), reading snapshots from ShmBus at ~20–30 Hz. UI redraws can never stall
+     the 1 kHz logger or the hexapod relay.
 
 At shutdown, the crash-safe binary streams are exported to a time-aligned 1 kHz .npz bundle
 (and optional .csv via --export-csv) with a full packet-integrity report.
@@ -19,6 +20,7 @@ At shutdown, the crash-safe binary streams are exported to a time-aligned 1 kHz 
 Run: uv run hexapod-expt-run --protocol demo_surge.json
      uv run hexapod-expt-run --hexapod --protocol experiments/demo_fast.json
      uv run hexapod-expt-run --hexapod --protocol predictability_2x2.json --trials 1-5
+     uv run hexapod-expt-run --ui matplotlib --protocol demo_surge.json
      uv run hexapod-expt-emulator & uv run hexapod-expt-run --target 127.0.0.1 --mock-hexapod --auto-start
 """
 from __future__ import annotations
@@ -27,12 +29,14 @@ import argparse
 from datetime import datetime
 import json
 from pathlib import Path
+import queue
 import subprocess
 import sys
+import threading
 import time
 
 from uofc_hexa import vendor
-from uofc_hexa.expt import audio, command, io_worker, packet, protocol, recorder, relay_worker
+from uofc_hexa.expt import audio, command, dashboard, io_worker, packet, protocol, recorder, relay_worker
 from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_IDLE
 from uofc_hexa.expt.live_view import (
     animate,
@@ -163,6 +167,66 @@ class Session:
         else:
             self.status = "running"
 
+    def ui_state(self) -> dict:
+        """Snapshot of UI/button state for DashboardServer.set_state() (call on main thread)."""
+        s = self.rx.last
+        cop_measuring = bool(self.cop_est is not None and self.cop_est.active)
+        cop_baseline_mm = self.cop_est.center_mm if self.cop_est is not None else None
+        relay_ok = self.relay is None or (self.relay.ready and not self.relay.fault and not self.relay.blind)
+        st = None if s is None else int(s.state)
+        can_start = bool(
+            s is not None
+            and not cop_measuring
+            and self.loaded(s)
+            and st in (S_IDLE, S_DONE)
+            and relay_ok
+            and not self.cmd.start_flag
+        )
+        running = bool(self.cmd.start_flag or (st is not None and st not in _TERMINAL_STATES))
+        return {
+            "status": self.status,
+            "cop_baseline_mm": cop_baseline_mm,
+            "cop_measuring": cop_measuring,
+            "running": running,
+            "can_start": can_start,
+        }
+
+
+def drain_commands(cmd_queue: queue.SimpleQueue[str], session: Session) -> bool:
+    """Drain queued web-UI commands on the main thread; return True if 'close' was requested."""
+    close_req = False
+    while True:
+        try:
+            cmd = cmd_queue.get_nowait()
+        except queue.Empty:
+            break
+        if cmd == "measure_cop":
+            session.measure_cop()
+        elif cmd == "start":
+            session.start()
+        elif cmd == "stop":
+            session.stop()
+        elif cmd == "close":
+            close_req = True
+    return close_req
+
+
+class _WindowArgAction(argparse.Action):
+    """Accept `--window <seconds>` (time-plot history) as well as `--window pywebview|app`."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        low = str(values).strip().lower()
+        if low in ("app", "pywebview"):
+            setattr(namespace, "window_mode", low)
+            return
+        try:
+            sec = float(values)
+        except ValueError:
+            parser.error(f"{option_string}: expected seconds (float) or 'app'/'pywebview', got {values!r}")
+        if sec <= 0:
+            parser.error(f"{option_string}: seconds must be > 0, got {values!r}")
+        setattr(namespace, self.dest, sec)
+
 
 def start_target(matlab):
     """Load and start expt_rt on the Speedgoat via MATLAB in batch mode (MATLAB exits, the app runs on)."""
@@ -227,7 +291,7 @@ def parse_trial_selection(text: str, n_trials: int) -> list[int]:
     return sorted(picked)
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     default_read_every = 1 if sys.platform.startswith("linux") else tfp.READ_EVERY
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--protocol", default="experiments/demo_surge.json",
@@ -243,9 +307,20 @@ def main():
     parser.add_argument("--matlab", default="matlab", help="MATLAB executable for --start-target")
     parser.add_argument("--auto-start", action="store_true", help="start as soon as the table is loaded")
     parser.add_argument("--exit-when-done", action="store_true")
-    parser.add_argument("--window", type=float, default=20.0, help="seconds of history in the time plots")
+    parser.add_argument("--ui", choices=["web", "matplotlib"], default="web",
+                        help="interactive UI: unified single-window web dashboard (default) or legacy matplotlib")
+    parser.add_argument("--matplotlib", action="store_true",
+                        help="alias for --ui matplotlib")
+    parser.add_argument("--dashboard-port", type=int, default=dashboard.DEFAULT_PORT,
+                        help=f"HTTP/WebSocket port for the unified web dashboard (default: {dashboard.DEFAULT_PORT})")
+    parser.add_argument("--no-browser", action="store_true",
+                        help="do not auto-open the web dashboard window (print URL only)")
+    parser.add_argument("--window-mode", choices=["app", "pywebview"], default="app",
+                        help="web dashboard window launcher: frameless browser --app window or optional pywebview")
+    parser.add_argument("--window", action=_WindowArgAction, default=20.0, metavar="SEC",
+                        help="seconds of history in the time plots (default: 20.0; also accepts 'pywebview')")
     parser.add_argument("--headless", metavar="PNG", help="no window: run, then save the last frame here")
-    parser.add_argument("--no-plot", action="store_true", help="no matplotlib window or PNG (terminal-only runner)")
+    parser.add_argument("--no-plot", action="store_true", help="no UI window or PNG (terminal-only runner)")
     parser.add_argument("--timeout", type=float, default=600.0, help="headless/no-plot: give up after this many s")
     parser.add_argument("--out", default=str(protocol.default_data_dir() / "expt"),
                         help="where the recorded session bundle is saved (default: %(default)s)")
@@ -254,7 +329,8 @@ def main():
     parser.add_argument("--cop-measure-s", type=float, default=3.0, help="seconds to average for Measure CoP baseline")
     parser.add_argument("--no-audio", action="store_true", help="disable audio beeps during Measure CoP countdown")
     parser.add_argument("--scene", action=argparse.BooleanOptionalAction, default=None,
-                        help="three.js 3D scene in the browser (default: on with --hexapod unless headless/no-plot)")
+                        help="legacy --ui matplotlib only: separate three.js 3D scene in the browser "
+                             "(default: on with --hexapod unless headless/no-plot)")
     hexa = parser.add_argument_group("hexapod relay (off unless --hexapod or --mock-hexapod)")
     hexa.add_argument("--hexapod", action="store_true", help="lift, relay the setpoint to the platform, park")
     hexa.add_argument("--mock-hexapod", action="store_true",
@@ -277,7 +353,22 @@ def main():
     hexa.add_argument("--relay-rate", type=float, default=100.0, help="relay setpoint send rate, Hz (default: 100)")
     hexa.add_argument("--read-every", type=int, default=default_read_every,
                       help=f"poll SDK pose every N relay cycles (default: {default_read_every} on {sys.platform})")
-    args = parser.parse_args()
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.matplotlib:
+        args.ui = "matplotlib"
+    return args
+
+
+def main(argv: list[str] | None = None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.matplotlib:
+        args.ui = "matplotlib"
 
     use_relay = bool(args.hexapod or args.mock_hexapod)
     if args.hexapod and not args.mock_hexapod and not args.library:
@@ -327,7 +418,7 @@ def main():
     rx = ShmReceiverView(bus, args.port)
     cmd = ShmCommanderView(bus)
     relay_view = ShmPoseView(bus) if use_relay else None
-    io_proc = relay_proc = scene = None
+    io_proc = relay_proc = scene = dash_srv = None
     headless_mode = bool(args.headless or args.no_plot)
 
     try:
@@ -391,8 +482,6 @@ def main():
                 time.sleep(0.05)
             print("Hexapod ready at home (isolated relay process streaming)")
 
-        want_scene = (use_relay and not headless_mode) if args.scene is None else bool(args.scene)
-        scene = start_scene(rx, relay_view) if want_scene else None
         session = Session(
             rx,
             cmd,
@@ -420,46 +509,115 @@ def main():
             while not session.finished and time.perf_counter() - t0 < args.timeout:
                 tick()
                 time.sleep(0.05)
-        else:
+        elif args.headless:
             import matplotlib
-            if args.headless:
-                matplotlib.use("Agg")
+            matplotlib.use("Agg")
             import matplotlib.pyplot as plt
             fig, ax, lines, circles, title = build_figure()
-            if args.headless:
-                t0 = time.perf_counter()
-                while not session.finished and time.perf_counter() - t0 < args.timeout:
-                    tick()
-                    time.sleep(0.05)
-                update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
-                       pose=relay_view, cop_center=cop_est.center_mm)
-                fig.savefig(args.headless, dpi=90)
-                print(f"Saved {args.headless}")
+            t0 = time.perf_counter()
+            while not session.finished and time.perf_counter() - t0 < args.timeout:
+                tick()
+                time.sleep(0.05)
+            update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
+                   pose=relay_view, cop_center=cop_est.center_mm)
+            fig.savefig(args.headless, dpi=90)
+            plt.close(fig)
+            print(f"Saved {args.headless}")
+        elif args.ui == "web":
+            import importlib.util
+
+            cmd_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+            dash_srv = dashboard.DashboardServer(
+                rx,
+                relay_view,
+                window_s=args.window,
+                port=args.dashboard_port,
+                controls_enabled=True,
+                protocol_name=name,
+                on_command=cmd_queue.put,
+                open_window=False,
+            ).start()
+            tick()
+            dash_srv.set_state(**session.ui_state())
+            win_title = f"Hexapod — {name}"
+            print(f"Dashboard: {dash_srv.url}  (press Quit in the dashboard or Ctrl+C here to stop and park)")
+
+            use_pywebview = (
+                not args.no_browser
+                and args.window_mode == "pywebview"
+                and importlib.util.find_spec("webview") is not None
+            )
+            if not args.no_browser and args.window_mode == "pywebview" and not use_pywebview:
+                print("pywebview is not installed; falling back to browser app window")
+
+            if use_pywebview:
+                def _poll_loop():
+                    while not session.finished and not dash_srv.close_requested.is_set():
+                        if drain_commands(cmd_queue, session):
+                            dash_srv.close_requested.set()
+                            break
+                        tick()
+                        dash_srv.set_state(**session.ui_state())
+                        time.sleep(0.05)
+                    if session.finished and not dash_srv.close_requested.is_set():
+                        dash_srv.close_requested.set()
+                        try:
+                            import webview
+                            for w in list(webview.windows):
+                                w.destroy()
+                        except Exception:
+                            pass
+
+                poll_thread = threading.Thread(target=_poll_loop, daemon=True, name="session-poll")
+                poll_thread.start()
+                dashboard.run_pywebview_window(
+                    dash_srv.url,
+                    title=win_title,
+                    on_closed=dash_srv.close_requested.set,
+                )
+                dash_srv.close_requested.set()
+                poll_thread.join(timeout=2.0)
             else:
-                position_window_left_half(fig)
-                ctrl_bar = attach_control_bar(fig, session.measure_cop, session.start, session.stop)
-
-                def frame():
+                if not args.no_browser:
+                    dash_srv.window_info = dashboard.open_dashboard_window(dash_srv.url, title=win_title)
+                while not session.finished and not dash_srv.close_requested.is_set():
+                    if drain_commands(cmd_queue, session):
+                        dash_srv.close_requested.set()
+                        break
                     tick()
-                    full = update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
-                                  pose=relay_view, cop_center=cop_est.center_mm)
-                    if session.finished:
-                        timer.stop()
-                        plt.close(fig)
-                        return False
-                    return full
+                    dash_srv.set_state(**session.ui_state())
+                    time.sleep(0.05)
+        else:
+            want_scene = use_relay if args.scene is None else bool(args.scene)
+            scene = start_scene(rx, relay_view) if want_scene else None
+            import matplotlib.pyplot as plt
+            fig, ax, lines, circles, title = build_figure()
+            position_window_left_half(fig)
+            ctrl_bar = attach_control_bar(fig, session.measure_cop, session.start, session.stop)
 
-                timer = animate(fig, lines, circles, title, frame)
-                focus_window(fig)
-                if scene is not None:
-                    # Browser opening for the 3D scene can steal focus asynchronously; reclaim it cleanly
-                    focus_window(fig, delay_ms=800)
-                plt.show()
-                timer.stop()
+            def frame():
+                tick()
+                full = update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
+                              pose=relay_view, cop_center=cop_est.center_mm)
+                if session.finished:
+                    timer.stop()
+                    plt.close(fig)
+                    return False
+                return full
+
+            timer = animate(fig, lines, circles, title, frame)
+            focus_window(fig)
+            if scene is not None:
+                # Browser opening for the 3D scene can steal focus asynchronously; reclaim it cleanly
+                focus_window(fig, delay_ms=800)
+            plt.show()
+            timer.stop()
     except KeyboardInterrupt:
         pass
     finally:
         print("Shutting down: Start = 0, waiting for the Speedgoat to idle")
+        if dash_srv is not None:
+            dash_srv.close()
         stop_scene(scene)
         if io_proc is not None:
             _wait_speedgoat_idle(bus, io_proc)

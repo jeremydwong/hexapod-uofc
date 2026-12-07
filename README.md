@@ -113,9 +113,15 @@ uv run hexapod-expt-builder
 uv run hexapod-expt-protocol show quick_pilot.json
 ```
 
-### 3. Multi-process 1 kHz dry run (emulator + mock hexapod, no hardware)
+### 3. Unified live dashboard & 1 kHz dry run (emulator + mock hexapod, no hardware)
 
-Verifies the isolated 3-process realtime stack (1 kHz IO/logger process + relay process + matplotlib/3D UI process) with zero hardware risk:
+Both `hexapod-expt-run` and `hexapod-live` now default to a **unified single-window web dashboard** (`--ui web`, served locally on `http://127.0.0.1:7070/` in a frameless Edge/Chrome `--app` window) combining the top-down CoP plot, live Three.js 3D hexapod view, plate forces/moments, FSM/setpoint/SD/stability plots, a prominent `0xB2` KNEEL yellow-button banner, and single-click experiment controls in one 60 fps window:
+
+- **Keyboard shortcuts** (in `hexapod-expt-run`): `M` = **Measure CoP**, `Space` = **Start** (when idle) / **Stop** (when running or measuring). Click **Quit** (or press `Ctrl+C` in the terminal) to finish cleanly and park.
+- **Read-only monitor:** `uv run hexapod-live` (or `uv run hexapod-live --pose`) opens the same unified dashboard in read-only mode (`--snapshot out.png` remains headless).
+- **Options & fallback:** pass `--ui matplotlib` (or `--matplotlib`) to use the legacy Matplotlib window + optional separate `--scene` 3D view; pass `--dashboard-port <port>`, `--no-browser`, or `--window-mode pywebview` (when `pywebview` is installed) to customize the web dashboard window.
+
+Verifies the isolated 3-process realtime stack (1 kHz IO/logger process + relay process + unified dashboard process) with zero hardware risk:
 
 ```bash
 # Terminal 1 — 1 kHz Speedgoat emulator (empty plates):
@@ -125,7 +131,7 @@ uv run hexapod-expt-emulator --fz 0
 uv run hexapod-expt-run --target 127.0.0.1 --mock-hexapod --protocol experiments/demo_surge.json --export-csv
 ```
 
-- Click **Start** in the live window while the 3D view is also open.
+- Click **Start** (or press `Space`) in the unified dashboard window.
 - **What to look for:** at exit, the printed `Session integrity report` shows `lost 0`, `seq gaps 0`, `effective ~1000 Hz`, and `relay stalls 0`, and writes `output/expt/<name>_<timestamp>.npz` + `.csv`.
 
 ### 4. Real Speedgoat + Hexapod tests (area clear, E-stop in hand)
@@ -135,7 +141,7 @@ uv run hexapod-expt-run --target 127.0.0.1 --mock-hexapod --protocol experiments
    uv run hexapod-expt-run --hexapod --protocol experiments/demo_idle.json
    uv run hexapod-expt-run --hexapod --accel-profile rapid --protocol experiments/demo_idle.json
    ```
-   Verify the relay does **not** stall when the matplotlib + 3D windows open, and check whether `--accel-profile rapid` eliminates the >20 s idle lag.
+   Verify the relay does **not** stall when the unified dashboard window opens, and check whether `--accel-profile rapid` eliminates the >20 s idle lag.
 2. **Pilot protocol from `<Documents>/hexapod/`** (replace with the filename you exported from the builder; pass `--read-every 1` for 100 Hz readback if Step 1 passed cleanly with 0 errors):
    ```bash
    uv run hexapod-expt-run --hexapod --protocol quick_pilot.json --export-csv

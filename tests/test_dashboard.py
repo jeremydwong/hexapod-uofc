@@ -1,0 +1,572 @@
+"""Unit & integration tests for the unified 2D + 3D + Controls web dashboard."""
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import errno
+import json
+import math
+import queue
+import subprocess
+import sys
+import threading
+from types import SimpleNamespace
+import unittest
+import urllib.error
+import urllib.request
+
+import numpy as np
+from tornado.httputil import HTTPServerRequest
+
+from uofc_hexa.expt import audio, command, dashboard, forces, live_view, packet, run_expt
+from uofc_hexa.expt.fsm import S_DONE, S_IDLE, S_MOVETGT
+from uofc_hexa.expt.shm_bus import ShmBus, ShmReceiverView
+from uofc_hexa.hexapod import level_move as lm
+
+
+class _MockConnection:
+    """Minimal Tornado HTTPConnection stub for in-process handler dispatch (zero sockets)."""
+
+    def __init__(self):
+        self.status_code: int | None = None
+        self.headers: dict[str, str] = {}
+        self.body = bytearray()
+        self.context = SimpleNamespace(remote_ip="127.0.0.1", protocol="http")
+        self.done = asyncio.Event()
+
+    def write_headers(self, start_line, headers, chunk=None):
+        self.status_code = start_line.code
+        self.headers = {k.lower(): v for k, v in headers.get_all()}
+        if chunk:
+            self.body.extend(chunk)
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(None)
+        return fut
+
+    def write(self, chunk):
+        self.body.extend(chunk)
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(None)
+        return fut
+
+    def finish(self):
+        self.done.set()
+
+    def set_close_callback(self, _cb):
+        pass
+
+
+def _dispatch_tornado_get(app, path: str) -> tuple[int, dict[str, str], bytes]:
+    """Run a Tornado Application GET request completely in-process without opening sockets."""
+
+    async def _run():
+        conn = _MockConnection()
+        req = HTTPServerRequest(
+            method="GET",
+            uri=path,
+            version="HTTP/1.1",
+            host="127.0.0.1:7070",
+            connection=conn,
+        )
+        delegate = app.find_handler(req)
+        res = delegate.execute()
+        if res is not None:
+            await res
+        await asyncio.wait_for(conn.done.wait(), timeout=2.0)
+        return conn.status_code, conn.headers, bytes(conn.body)
+
+    return asyncio.run(_run())
+
+
+def _populate_shm_1khz(bus: ShmBus, n_rows: int = 1500, *, state: float = 1.0) -> None:
+    """Push n_rows synthetic 1 kHz loaded-plate packets into a ShmBus."""
+    for i in range(n_rows):
+        t = i * 0.001
+        raw = packet.pack({
+            "magic": packet.MAGIC,
+            "version": packet.VERSION,
+            "seq": float(i + 1),
+            "t": t,
+            "state": state,
+            "trial": 2.0,
+            "n_trials": 10.0,
+            "n_loaded": 10.0,
+            "n_rejected": 0.0,
+            "host_ok": 1.0,
+            "sp_sway": 15.0 * math.sin(2.0 * math.pi * 0.5 * t),
+            "sp_surge": 40.0 * math.cos(2.0 * math.pi * 0.5 * t),
+            "sp_heave": 0.0,
+            "cop_sd": 3.2,
+            "sd_thr": 5.0,
+            "stable_s": 1.4,
+            "stable_need": 3.0,
+            "t_state": 0.75,
+            "center_x": 1.5,
+            "center_y": -2.0,
+            "radius": 25.0,
+            # Right plate: Fz = 360 N, Fx = 10 N, Fy = -5 N, small Mx/My
+            "ai1": 10.0 / forces.GAINS[0],
+            "ai2": -5.0 / forces.GAINS[1],
+            "ai3": 360.0 / forces.GAINS[2],
+            "ai4": 3.6 / forces.GAINS[3],
+            "ai5": -3.6 / forces.GAINS[4],
+            "ai6": 1.5 / forces.GAINS[5],
+            # Left plate: Fz = 340 N
+            "ai7": -8.0 / forces.GAINS[0],
+            "ai8": 6.0 / forces.GAINS[1],
+            "ai9": 340.0 / forces.GAINS[2],
+            "ai10": -3.4 / forces.GAINS[3],
+            "ai11": 3.4 / forces.GAINS[4],
+            "ai12": -1.2 / forces.GAINS[5],
+        })
+        bus.push_ring_bytes(raw)
+        bus.write_state(
+            raw,
+            host_mono_s=100.0 + t,
+            received=i + 1,
+            lost=0,
+            bad=0,
+            rate_hz=1000.0,
+            max_gap_ms=1.1,
+            seq_gaps=0,
+            cmd_sent=10,
+            io_alive=1,
+        )
+
+
+class TestDashboardPayload(unittest.TestCase):
+    def test_build_payload_empty_stream(self):
+        empty_rx = SimpleNamespace(last=None, rate=0.0, lost=0, bad=0, snapshot=lambda _n=None: None)
+        payload = dashboard.build_payload(
+            empty_rx,
+            pose_src=None,
+            status="waiting for Speedgoat",
+            cop_baseline_mm=(3.5, -1.2),
+            cop_measuring=False,
+            running=False,
+            can_start=False,
+            include_history=True,
+        )
+        encoded = json.dumps(payload, allow_nan=False)
+        decoded = json.loads(encoded)
+
+        self.assertIsNone(decoded["history"])
+        s = decoded["summary"]
+        self.assertFalse(s["has_data"])
+        self.assertEqual(s["status"], "waiting for Speedgoat")
+        self.assertEqual(s["cop_baseline_mm"], [3.5, -1.2])
+        self.assertIsNone(s["cop_now_mm"])
+        self.assertEqual(s["plate_cops_mm"], [None, None])
+        self.assertFalse(s["kneel_pressed"])
+        self.assertIn("T", decoded["scene"])
+        self.assertEqual(len(decoded["scene"]["T"]), 16)
+
+    def test_build_payload_populated_1khz_decimation_and_forces(self):
+        bus = ShmBus.create(window_s=10.0, ring_capacity=5000)
+        try:
+            _populate_shm_1khz(bus, n_rows=1500, state=float(S_MOVETGT))
+            rx = ShmReceiverView(bus, 25000)
+            pose_src = SimpleNamespace(
+                pose=(np.array([12.5, -30.0, 2.0]), np.radians([0.2, -0.1, 0.05]), lm.STATE_REF_RUN_DONE)
+            )
+
+            payload = dashboard.build_payload(
+                rx,
+                pose_src,
+                window_s=10.0,
+                trail_s=0.5,
+                status="running",
+                cop_baseline_mm=(2.25, -4.75),
+                cop_measuring=False,
+                running=True,
+                can_start=False,
+                include_history=True,
+            )
+            encoded = json.dumps(payload, allow_nan=False)
+            decoded = json.loads(encoded)
+
+            s = decoded["summary"]
+            self.assertTrue(s["has_data"])
+            self.assertEqual(s["trial"], 2)
+            self.assertEqual(s["n_trials"], 10)
+            self.assertEqual(s["state"], int(S_MOVETGT))
+            self.assertEqual(s["state_name"], "MOVETGT")
+            self.assertAlmostEqual(s["fz_total_N"], 700.0, delta=1.0)
+            self.assertIsNotNone(s["cop_now_mm"])
+            self.assertIsNotNone(s["plate_cops_mm"][0])
+            self.assertIsNotNone(s["plate_cops_mm"][1])
+            self.assertEqual(s["cop_baseline_mm"], [2.2, -4.8])
+            self.assertTrue(s["host_ok"])
+            self.assertTrue(s["running"])
+            self.assertFalse(s["can_start"])
+            self.assertFalse(s["kneel_pressed"])
+
+            h = decoded["history"]
+            self.assertIsNotNone(h)
+            self.assertLessEqual(len(h["t"]), dashboard.MAX_HISTORY_POINTS)
+            self.assertGreater(len(h["t"]), 50)
+            # Newest sample must be preserved at t == 0.0
+            self.assertEqual(h["t"][-1], 0.0)
+            self.assertAlmostEqual(h["fz_sum"][-1], 700.0, delta=1.0)
+            self.assertLessEqual(len(h["cop_trail_x"]), dashboard.MAX_HISTORY_POINTS)
+            self.assertEqual(len(h["cop_trail_x"]), len(h["cop_trail_y"]))
+
+            # include_history=False omits history cleanly
+            payload_no_hist = dashboard.build_payload(rx, pose_src, include_history=False)
+            self.assertIsNone(payload_no_hist["history"])
+        finally:
+            bus.close()
+            bus.unlink()
+
+    def test_kneel_0xb2_detection(self):
+        empty_rx = SimpleNamespace(last=None, rate=0.0, lost=0, bad=0, snapshot=lambda _n=None: None)
+        kneel_pose = SimpleNamespace(pose=(np.zeros(3), np.zeros(3), lm.STATE_KNEEL_BUTTON))
+        park_pose = SimpleNamespace(pose=(np.zeros(3), np.zeros(3), 0x52))
+
+        p_kneel = dashboard.build_payload(empty_rx, kneel_pose)
+        self.assertTrue(p_kneel["summary"]["kneel_pressed"])
+        self.assertEqual(p_kneel["scene"]["state"], 0xB2)
+
+        p_park = dashboard.build_payload(empty_rx, park_pose)
+        self.assertFalse(p_park["summary"]["kneel_pressed"])
+        self.assertEqual(p_park["scene"]["state"], 0x52)
+
+    def test_nan_and_inf_sanitization_json_safety(self):
+        # Construct a packet and snapshot containing NaN, +inf, -inf across fields
+        nan = float("nan")
+        inf = float("inf")
+        vals = {f: 0.0 for f in packet.FIELDS}
+        vals.update({
+            "magic": packet.MAGIC,
+            "version": packet.VERSION,
+            "t": nan,
+            "state": nan,
+            "sp_sway": nan,
+            "sp_surge": inf,
+            "sp_heave": -inf,
+            "cop_sd": nan,
+            "sd_thr": inf,
+            "stable_s": nan,
+            "stable_need": -inf,
+            "center_x": nan,
+            "center_y": inf,
+            "radius": nan,
+            "ai1": nan,
+            "ai3": 0.0,  # unloaded -> NaN CoP
+            "ai9": nan,
+        })
+        st = packet.State(*[vals[f] for f in packet.FIELDS])
+        row = np.array([[vals[f] for f in packet.FIELDS]], dtype="<f8")
+        fake_rx = SimpleNamespace(last=st, rate=nan, lost=0, bad=1, snapshot=lambda _n=None: row)
+        bad_pose = SimpleNamespace(pose=(np.array([nan, 0.0, 0.0]), np.array([0.0, inf, 0.0]), 0xB2))
+
+        payload = dashboard.build_payload(
+            fake_rx,
+            bad_pose,
+            cop_baseline_mm=(nan, inf),
+            include_history=True,
+        )
+        encoded = json.dumps(payload, allow_nan=False)
+        decoded = json.loads(encoded)
+        self.assertIsNone(decoded["summary"]["cop_now_mm"])
+        self.assertIsNone(decoded["summary"]["cop_baseline_mm"])
+        self.assertTrue(decoded["summary"]["kneel_pressed"])
+        self.assertEqual(decoded["scene"]["state"], 0xB2)
+        self.assertIsNone(decoded["scene"]["pose"])
+        self.assertIsNone(decoded["scene"]["sp"])
+        self.assertIsNone(decoded["history"]["cop_x"][0])
+        self.assertIsNone(decoded["history"]["sp_surge"][0])
+
+
+class TestDashboardServerRoutesAndWS(unittest.TestCase):
+    def test_tornado_http_routes_direct(self):
+        empty_rx = SimpleNamespace(last=None, rate=0.0, lost=0, bad=0, snapshot=lambda _n=None: None)
+        srv = dashboard.DashboardServer(
+            empty_rx,
+            controls_enabled=True,
+            protocol_name="demo_surge",
+            window_s=15.0,
+            open_window=False,
+            bind=False,
+        )
+        app = srv.make_app()
+
+        # GET /
+        code, headers, body = _dispatch_tornado_get(app, "/")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers.get("cache-control"), "no-store")
+        html = body.decode("utf-8")
+        for marker in ("cv-cop", "scene3d-wrap", "kneel-banner", "btn-start", "/web/dashboard.js", "/web/three.min.js"):
+            self.assertIn(marker, html)
+
+        # GET /api/geometry
+        code, headers, body = _dispatch_tornado_get(app, "/api/geometry")
+        self.assertEqual(code, 200)
+        geom = json.loads(body.decode("utf-8"))
+        self.assertTrue(geom["controls_enabled"])
+        self.assertEqual(geom["protocol_name"], "demo_surge")
+        self.assertEqual(geom["window_s"], 15.0)
+        self.assertEqual(geom["plate_side_mm"], 200.0)
+        self.assertEqual(geom["plate_names"], ["right", "left"])
+        self.assertIn("scene", geom)
+        self.assertIn("force_ylim", geom)
+        self.assertIn("state_colors", geom)
+
+        # GET /favicon.ico
+        code, _, _ = _dispatch_tornado_get(app, "/favicon.ico")
+        self.assertEqual(code, 204)
+
+        # GET /web/*
+        for asset in ("/web/dashboard.js", "/web/dashboard.css", "/web/three.min.js", "/web/OrbitControls.js"):
+            code, headers, body = _dispatch_tornado_get(app, asset)
+            self.assertEqual(code, 200, f"asset {asset} failed")
+            self.assertGreater(len(body), 100, f"asset {asset} empty")
+            self.assertEqual(headers.get("cache-control"), "no-store")
+
+    def test_loopback_http_server_live(self):
+        empty_rx = SimpleNamespace(last=None, rate=0.0, lost=0, bad=0, snapshot=lambda _n=None: None)
+        try:
+            srv = dashboard.DashboardServer(
+                empty_rx,
+                controls_enabled=False,
+                protocol_name="LIVE",
+                port=7090,
+                open_window=False,
+                bind=True,
+            ).start()
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES):
+                self.skipTest(f"Loopback bind blocked by sandbox ({exc})")
+            raise
+
+        try:
+            self.assertTrue(srv.url.startswith("http://127.0.0.1:"))
+            for path, expected_sub in (
+                ("/", b"Hexapod"),
+                ("/api/geometry", b"plate_centers_mm"),
+                ("/web/dashboard.js", b"connectWS"),
+                ("/web/dashboard.css", b"kneel-banner"),
+                ("/web/three.min.js", b"THREE"),
+            ):
+                try:
+                    with urllib.request.urlopen(srv.url.rstrip("/") + path, timeout=3.0) as resp:
+                        self.assertEqual(resp.status, 200)
+                        data = resp.read()
+                        self.assertIn(expected_sub, data)
+                except urllib.error.URLError as exc:
+                    reason = exc.reason
+                    if isinstance(reason, PermissionError) or getattr(reason, "errno", None) in (errno.EPERM, errno.EACCES):
+                        self.skipTest(f"Loopback connect blocked by sandbox ({exc})")
+                    raise
+                except OSError as exc:
+                    if getattr(exc, "errno", None) in (errno.EPERM, errno.EACCES):
+                        self.skipTest(f"Loopback connect blocked by sandbox ({exc})")
+                    raise
+        finally:
+            srv.close()
+
+    def test_ws_command_routing_and_backpressure(self):
+        received_cmds: list[str] = []
+        empty_rx = SimpleNamespace(last=None, rate=0.0, lost=0, bad=0, snapshot=lambda _n=None: None)
+        srv = dashboard.DashboardServer(
+            empty_rx,
+            history_every=2,
+            on_command=received_cmds.append,
+            open_window=False,
+            bind=False,
+        )
+
+        # Commands
+        self.assertTrue(srv.handle_command("measure_cop"))
+        self.assertTrue(srv.handle_command("start"))
+        self.assertTrue(srv.handle_command("stop"))
+        self.assertFalse(srv.close_requested.is_set())
+        self.assertTrue(srv.handle_command("close"))
+        self.assertTrue(srv.close_requested.is_set())
+        self.assertFalse(srv.handle_command("unknown_cmd"))
+        self.assertFalse(srv.handle_command(None))
+        self.assertEqual(received_cmds, ["measure_cop", "start", "stop", "close"])
+
+        # Step + backpressure + guaranteed first history to new client
+        srv.set_state(status="ready", running=False, can_start=True)
+        first_msg = srv.step()
+        first_data = json.loads(first_msg)
+        self.assertEqual(first_data["summary"]["status"], "ready")
+        self.assertTrue(first_data["summary"]["can_start"])
+
+        class _FakeWSClient:
+            def __init__(self, hold: bool = False):
+                self.msgs: list[str] = []
+                self.hold = hold
+                self.futs: list[concurrent.futures.Future] = []
+
+            def write_message(self, msg: str):
+                self.msgs.append(msg)
+                f: concurrent.futures.Future = concurrent.futures.Future()
+                if not self.hold:
+                    f.set_result(None)
+                else:
+                    self.futs.append(f)
+                return f
+
+        fast_client = _FakeWSClient(hold=False)
+        slow_client = _FakeWSClient(hold=True)
+        srv._on_client_open(fast_client)
+        srv._on_client_open(slow_client)
+        self.assertTrue(srv.client_ever_connected)
+        self.assertEqual(srv.client_count, 2)
+        # Opening immediately delivered cached _last_full_msg to both
+        self.assertEqual(len(fast_client.msgs), 1)
+        self.assertEqual(len(slow_client.msgs), 1)
+        # Slow client is still pending -> next broadcast is skipped for slow, delivered to fast
+        srv._broadcast('{"frame":2}', has_history=False)
+        self.assertEqual(len(fast_client.msgs), 2)
+        self.assertEqual(len(slow_client.msgs), 1)
+        # Complete slow client's future -> now receives next frame
+        slow_client.futs[0].set_result(None)
+        srv._broadcast('{"frame":3}', has_history=False)
+        self.assertEqual(len(slow_client.msgs), 2)
+        srv._on_client_close(fast_client)
+        srv._on_client_close(slow_client)
+        self.assertEqual(srv.client_count, 0)
+
+
+class TestRunExptAndLiveViewIntegration(unittest.TestCase):
+    def test_cli_help_and_ui_arg_parsing(self):
+        # run_expt parser defaults and flags
+        args_default = run_expt.parse_args([])
+        self.assertEqual(args_default.ui, "web")
+        self.assertEqual(args_default.dashboard_port, 7070)
+        self.assertEqual(args_default.window, 20.0)
+        self.assertEqual(args_default.window_mode, "app")
+        self.assertFalse(args_default.no_browser)
+
+        args_mpl = run_expt.parse_args(["--ui", "matplotlib"])
+        self.assertEqual(args_mpl.ui, "matplotlib")
+
+        args_mpl_alias = run_expt.parse_args(["--matplotlib"])
+        self.assertEqual(args_mpl_alias.ui, "matplotlib")
+
+        args_custom = run_expt.parse_args([
+            "--ui", "web", "--dashboard-port", "7088", "--no-browser", "--window", "15.5", "--window-mode", "pywebview"
+        ])
+        self.assertEqual(args_custom.dashboard_port, 7088)
+        self.assertTrue(args_custom.no_browser)
+        self.assertEqual(args_custom.window, 15.5)
+        self.assertEqual(args_custom.window_mode, "pywebview")
+
+        # Literal `--window pywebview` also supported cleanly without breaking float `--window`
+        args_win_pyw = run_expt.parse_args(["--window", "pywebview"])
+        self.assertEqual(args_win_pyw.window, 20.0)
+        self.assertEqual(args_win_pyw.window_mode, "pywebview")
+
+        # live_view parser defaults and flags
+        lv_default = live_view.parse_args([])
+        self.assertEqual(lv_default.ui, "web")
+        self.assertEqual(lv_default.dashboard_port, 7070)
+        self.assertEqual(lv_default.window, 20.0)
+        self.assertEqual(lv_default.window_mode, "app")
+
+        lv_mpl = live_view.parse_args(["--ui", "matplotlib", "--window", "30"])
+        self.assertEqual(lv_mpl.ui, "matplotlib")
+        self.assertEqual(lv_mpl.window, 30.0)
+
+        lv_alias = live_view.parse_args(["--matplotlib", "--no-browser", "--dashboard-port", "7091"])
+        self.assertEqual(lv_alias.ui, "matplotlib")
+        self.assertTrue(lv_alias.no_browser)
+        self.assertEqual(lv_alias.dashboard_port, 7091)
+
+        # Subprocess --help sanity check for both entrypoints
+        for mod in ("uofc_hexa.expt.run_expt", "uofc_hexa.expt.live_view"):
+            res = subprocess.run([sys.executable, "-m", mod, "--help"], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("--ui", res.stdout)
+            self.assertIn("--dashboard-port", res.stdout)
+            self.assertIn("--no-browser", res.stdout)
+
+    def test_threadsafe_command_queue_dispatch_and_session_ui_state(self):
+        trials = [{
+            "axis": 1,
+            "distance_mm": 40.0,
+            "peak_speed_mm_s": 200.0,
+            "random_s": 0.5,
+            "thresh_seconds_cop_stable": 1.0,
+            "cop_radius_mm": 30.0,
+            "cop_sd_mm": 10.0,
+            "max_wait_s": 5.0,
+        }]
+        expected_sum = command.table_sum(trials)
+        vals = {f: 0.0 for f in packet.FIELDS}
+        vals.update({
+            "magic": packet.MAGIC,
+            "version": packet.VERSION,
+            "t": 1.0,
+            "state": float(S_IDLE),
+            "n_trials": 1.0,
+            "n_loaded": 1.0,
+            "n_rejected": 0.0,
+            "table_sum": expected_sum,
+            "host_ok": 1.0,
+            "ai3": 0.35,
+            "ai9": 0.35,
+        })
+        st = packet.State(*[vals[f] for f in packet.FIELDS])
+        rx = SimpleNamespace(
+            last=st,
+            bad=0,
+            sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)),
+            snapshot=lambda _n=None: np.array([[vals[f] for f in packet.FIELDS]], dtype="<f8"),
+        )
+        cmd = SimpleNamespace(start_flag=False)
+        cop_est = audio.CoPBaselineEstimator(countdown_s=1, measure_s=1.0, audio=False)
+        session = run_expt.Session(rx, cmd, trials, auto_start=False, exit_when_done=False, cop_est=cop_est)
+
+        session.poll()
+        ui0 = session.ui_state()
+        self.assertTrue(ui0["can_start"])
+        self.assertFalse(ui0["running"])
+        self.assertFalse(ui0["cop_measuring"])
+
+        cmd_q: queue.SimpleQueue[str] = queue.SimpleQueue()
+
+        # Enqueue from a worker thread (simulating Tornado IOLoop WebSocket on_message)
+        def push_from_thread(name: str):
+            t = threading.Thread(target=cmd_q.put, args=(name,))
+            t.start()
+            t.join()
+
+        # 1. measure_cop
+        push_from_thread("measure_cop")
+        self.assertFalse(run_expt.drain_commands(cmd_q, session))
+        self.assertTrue(cop_est.active)
+        ui_cop = session.ui_state()
+        self.assertTrue(ui_cop["cop_measuring"])
+        self.assertFalse(ui_cop["can_start"])
+
+        # 2. stop cancels CoP measurement
+        push_from_thread("stop")
+        self.assertFalse(run_expt.drain_commands(cmd_q, session))
+        self.assertFalse(cop_est.active)
+        self.assertTrue(session.ui_state()["can_start"])
+
+        # 3. start sets start_flag
+        push_from_thread("start")
+        self.assertFalse(run_expt.drain_commands(cmd_q, session))
+        self.assertTrue(cmd.start_flag)
+        self.assertTrue(session.started)
+        ui_run = session.ui_state()
+        self.assertTrue(ui_run["running"])
+        self.assertFalse(ui_run["can_start"])
+
+        # 4. stop clears start_flag
+        push_from_thread("stop")
+        self.assertFalse(run_expt.drain_commands(cmd_q, session))
+        self.assertFalse(cmd.start_flag)
+
+        # 5. close returns True from drain_commands
+        push_from_thread("close")
+        self.assertTrue(run_expt.drain_commands(cmd_q, session))
+
+
+if __name__ == "__main__":
+    unittest.main()

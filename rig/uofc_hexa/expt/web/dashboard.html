@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hexapod Balance Rig — Live Dashboard</title>
+  <link rel="stylesheet" href="/web/dashboard.css">
+</head>
+<body>
+  <!-- Compact Top Control & Telemetry Bar -->
+  <header id="topbar">
+    <div class="topbar-left">
+      <div class="brand" title="PS-6TL-350 Hexapod Balance Rig">
+        <svg class="brand-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" fill="none" stroke="#38bdf8" stroke-width="2"/>
+          <circle cx="12" cy="12" r="3" fill="#38bdf8"/>
+        </svg>
+        <span class="brand-title">HEXAPOD</span>
+      </div>
+      <span id="protocol-badge" class="badge badge-proto" title="Active protocol">LIVE</span>
+
+      <div id="expt-controls" class="btn-group hidden">
+        <button id="btn-cop" class="btn btn-cop" type="button" title="Measure quiet-standing CoP baseline (Shortcut: M)">
+          <span class="btn-dot"></span>Measure CoP <kbd>M</kbd>
+        </button>
+        <button id="btn-start" class="btn btn-start" type="button" title="Start experiment trials (Shortcut: Space when idle)">
+          Start <kbd>Space</kbd>
+        </button>
+        <button id="btn-stop" class="btn btn-stop" type="button" title="Stop after current trial / cancel CoP (Shortcut: Space when running)">
+          Stop <kbd>Space</kbd>
+        </button>
+      </div>
+
+      <button id="btn-quit" class="btn btn-quit" type="button" title="Close dashboard and end session">
+        Quit
+      </button>
+    </div>
+
+    <div class="topbar-right">
+      <span id="pill-state" class="pill pill-state" title="Speedgoat FSM State">WAIT</span>
+
+      <div class="telem-strip">
+        <div class="telem-item">
+          <span class="telem-lbl">t</span>
+          <span id="val-t" class="telem-val">--.- s</span>
+        </div>
+        <div class="telem-item">
+          <span class="telem-lbl">Trial</span>
+          <span id="val-trial" class="telem-val">0/0</span>
+        </div>
+        <div class="telem-item">
+          <span class="telem-lbl">Fz</span>
+          <span id="val-fz" class="telem-val">--- N</span>
+        </div>
+        <div class="telem-item">
+          <span class="telem-lbl">CoP</span>
+          <span id="val-cop" class="telem-val">-- mm</span>
+        </div>
+        <div class="telem-item">
+          <span class="telem-lbl">RX</span>
+          <span id="val-rx" class="telem-val">0 Hz</span>
+        </div>
+        <div class="telem-item" id="item-lost">
+          <span class="telem-lbl">Lost</span>
+          <span id="val-lost" class="telem-val">0</span>
+        </div>
+      </div>
+
+      <span id="pill-host" class="pill pill-host-bad" title="Host heartbeat / Speedgoat link status">NO HOST</span>
+      <span id="status-text" class="status-text" title="Waiting for packets...">connecting...</span>
+      <span id="pill-conn" class="pill pill-conn connecting" title="Render FPS / WebSocket status">connecting</span>
+    </div>
+  </header>
+
+  <!-- Prominent KNEEL Alert Banner (shown when summary.kneel_pressed or scene.state === 0xB2) -->
+  <div id="kneel-banner" class="kneel-banner hidden" role="alert">
+    <span class="kneel-icon">&#9888;</span>
+    <span>KNEEL YELLOW BUTTON PRESSED (0xB2) &mdash; Release the yellow button on the PS-SBR remote</span>
+  </div>
+
+  <!-- Main 3-Column Dashboard Grid -->
+  <main id="main-grid">
+    <!-- Column 1 (~28%): Top-down CoP (top) + Live 3D Hexapod (bottom) -->
+    <section id="col-left" class="col">
+      <div class="panel" id="panel-cop">
+        <div class="panel-hdr">
+          <span class="panel-title">Centre of Pressure (Top-Down)</span>
+          <span id="cop-hdr-meta" class="panel-meta">SD -- / -- mm</span>
+        </div>
+        <div class="canvas-wrap" id="wrap-cop">
+          <canvas id="cv-cop"></canvas>
+          <div class="cop-legend">
+            <span class="leg-item"><i class="sw sw-dot-red"></i>CoP</span>
+            <span class="leg-item"><i class="sw sw-line-sky"></i>5s trail</span>
+            <span class="leg-item"><i class="sw sw-cross"></i>plate</span>
+            <span class="leg-item"><i class="sw sw-plus"></i>centre</span>
+            <span class="leg-item"><i class="sw sw-star"></i>baseline</span>
+            <span class="leg-item"><i class="sw sw-dash-green"></i>radius</span>
+            <span class="leg-item"><i class="sw sw-fill-purple"></i>SD</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel" id="panel-3d">
+        <div class="panel-hdr">
+          <span class="panel-title">Live 3D Hexapod</span>
+          <div class="panel-actions">
+            <button id="btn-reset-cam" class="btn-mini" type="button" title="Reset 3D camera view">Reset</button>
+            <button id="btn-toggle-key" class="btn-mini" type="button" title="Toggle 3D legend">Key</button>
+          </div>
+        </div>
+        <div class="scene3d-wrap" id="scene3d-wrap">
+          <div id="scene-hud" class="scene-overlay scene-hud">waiting for pose...</div>
+          <div id="scene-key" class="scene-overlay scene-key hidden"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Column 2 (~36%): 3 equal-height Plate Force / Moment Charts -->
+    <section id="col-mid" class="col">
+      <div class="panel">
+        <div class="panel-hdr">
+          <span class="panel-title">Fz (N)</span>
+          <div class="legend-inline">
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#3b9eff"></i>R Fz</span>
+            <span class="leg-item"><i class="sw sw-dashed" style="border-color:#3b9eff"></i>L Fz</span>
+            <span class="leg-item"><i class="sw sw-solid sw-bold" style="border-color:#f1f5f9"></i>R+L</span>
+          </div>
+          <span id="meta-fz" class="panel-meta"></span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-fz"></canvas></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-hdr">
+          <span class="panel-title">Fx, Fy (N)</span>
+          <div class="legend-inline">
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#f25c54"></i>R Fx</span>
+            <span class="leg-item"><i class="sw sw-dashed" style="border-color:#f25c54"></i>L Fx</span>
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#2ecc71"></i>R Fy</span>
+            <span class="leg-item"><i class="sw sw-dashed" style="border-color:#2ecc71"></i>L Fy</span>
+          </div>
+          <span id="meta-fxy" class="panel-meta"></span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-fxy"></canvas></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-hdr">
+          <span class="panel-title">Moments Mx, My, Mz (N&middot;m)</span>
+          <div class="legend-inline">
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#f59e0b"></i>Mx</span>
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#a855f7"></i>My</span>
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#14b8a6"></i>Mz</span>
+            <span class="leg-note">(R solid / L dash)</span>
+          </div>
+          <span id="meta-mom" class="panel-meta"></span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-mom"></canvas></div>
+      </div>
+    </section>
+
+    <!-- Column 3 (~36%): 5 stacked Experiment / FSM / CoP Charts -->
+    <section id="col-right" class="col">
+      <div class="panel">
+        <div class="panel-hdr">
+          <span class="panel-title">FSM State</span>
+          <span id="meta-state" class="panel-meta"></span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-state"></canvas></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-hdr">
+          <span class="panel-title">Setpoint (mm)</span>
+          <div class="legend-inline">
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#38bdf8"></i>surge</span>
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#fb923c"></i>sway</span>
+          </div>
+          <span id="meta-sp" class="panel-meta"></span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-sp"></canvas></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-hdr">
+          <span class="panel-title">CoP Host (mm)</span>
+          <div class="legend-inline">
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#38bdf8"></i>x</span>
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#fb923c"></i>y</span>
+          </div>
+          <span id="meta-copt" class="panel-meta"></span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-copt"></canvas></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-hdr">
+          <span class="panel-title">CoP SD (mm)</span>
+          <div class="legend-inline">
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#c084fc"></i>SD</span>
+            <span class="leg-item"><i class="sw sw-dashed" style="border-color:#c084fc"></i>SD thr</span>
+          </div>
+          <span id="meta-sd" class="panel-meta"></span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-sd"></canvas></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-hdr">
+          <span class="panel-title">Stable Time (s)</span>
+          <div class="legend-inline">
+            <span class="leg-item"><i class="sw sw-solid" style="border-color:#2dd4bf"></i>stable</span>
+            <span class="leg-item"><i class="sw sw-dashed" style="border-color:#2dd4bf"></i>needed</span>
+          </div>
+          <span id="meta-stable" class="panel-meta"></span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-stable"></canvas></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Vendored Three.js r128 + OrbitControls (zero external CDNs) -->
+  <script src="/web/three.min.js"></script>
+  <script src="/web/OrbitControls.js"></script>
+  <script src="/web/dashboard.js"></script>
+</body>
+</html>
