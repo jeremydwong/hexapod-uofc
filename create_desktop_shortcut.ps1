@@ -9,6 +9,7 @@ param(
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $TargetBat = Join-Path $RepoRoot "launch_hexapod_expt.bat"
+$IconPath = Join-Path $RepoRoot "rig\uofc_hexa\expt\web\hexapod.ico"
 if (-not (Test-Path $TargetBat)) {
     Write-Error "Launcher not found at $TargetBat"
     exit 1
@@ -22,6 +23,9 @@ $Shortcut = $WshShell.CreateShortcut($LinkPath)
 $Shortcut.TargetPath = $TargetBat
 $Shortcut.Arguments = $ExtraArgs
 $Shortcut.WorkingDirectory = $RepoRoot
+if (Test-Path $IconPath) {
+    $Shortcut.IconLocation = "$IconPath,0"
+}
 $Shortcut.Description = "Launch Hexapod Balance Experiment (stops Motion Systems USB services in background + logs to file)"
 $Shortcut.Save()
 

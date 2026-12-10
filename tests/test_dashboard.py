@@ -313,9 +313,11 @@ class TestDashboardServerRoutesAndWS(unittest.TestCase):
         self.assertIn("force_ylim", geom)
         self.assertIn("state_colors", geom)
 
-        # GET /favicon.ico
-        code, _, _ = _dispatch_tornado_get(app, "/favicon.ico")
-        self.assertEqual(code, 204)
+        # GET /favicon.ico -> serves hexapod.ico
+        code, headers, body = _dispatch_tornado_get(app, "/favicon.ico")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers.get("content-type"), "image/x-icon")
+        self.assertTrue(body.startswith(b"\x00\x00\x01\x00"))
 
         # GET /web/*
         for asset in ("/web/dashboard.js", "/web/dashboard.css", "/web/three.min.js", "/web/OrbitControls.js"):

@@ -831,9 +831,15 @@ class DashboardServer:
                     "selected": sel,
                 }))
 
-        class NoIconHandler(tornado.web.RequestHandler):
+        class IconHandler(tornado.web.RequestHandler):
             def get(self):
-                self.set_status(204)
+                ico = web_dir / "hexapod.ico"
+                if ico.is_file():
+                    self.set_header("Cache-Control", "no-store")
+                    self.set_header("Content-Type", "image/x-icon")
+                    self.write(ico.read_bytes())
+                else:
+                    self.set_status(204)
 
         class NoCacheStaticHandler(tornado.web.StaticFileHandler):
             def set_extra_headers(self, path):
@@ -869,7 +875,7 @@ class DashboardServer:
             (r"/api/geometry", GeometryHandler),
             (r"/api/protocols", ProtocolsHandler),
             (r"/api/scope", ScopeCatalogHandler),
-            (r"/favicon\.ico", NoIconHandler),
+            (r"/favicon\.ico", IconHandler),
             (r"/web/(.*)", NoCacheStaticHandler, {"path": str(web_dir)}),
             (r"/ws", SocketHandler),
         ])
