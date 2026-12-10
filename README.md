@@ -136,7 +136,7 @@ uv run hexapod-expt-run --target 127.0.0.1 --mock-hexapod --protocol experiments
 ```
 
 - Click **Start** (or press `Space`) in the unified dashboard window.
-- **What to look for:** at exit, the printed `Session integrity report` shows `lost 0`, `seq gaps 0`, `effective ~1000 Hz`, and `relay stalls 0`, and writes `output/expt/<name>_<timestamp>.npz` + `.csv`.
+- **What to look for:** at exit, the printed `Session integrity report` shows `lost 0`, `seq gaps 0`, `effective ~1000 Hz`, and `relay stalls 0`, and writes `<Documents>/hexapod-data-shortterm/expt/<name>_<timestamp>.npz` (+ `.log`, and `.csv` when `--export-csv` is passed).
 
 ### 4. Real Speedgoat + Hexapod tests (area clear, E-stop in hand)
 
@@ -150,9 +150,9 @@ uv run hexapod-expt-run --target 127.0.0.1 --mock-hexapod --protocol experiments
    ```bash
    uv run hexapod-expt-run --hexapod --protocol quick_pilot.json --export-csv
    ```
-3. **Inspect / recover any recording** (raw crash-safe streams are saved continuously in `output/expt/<name>_<timestamp>_raw/`):
+3. **Inspect / recover any recording** (raw crash-safe streams are preserved in `<name>_<timestamp>_raw/` if a run ever crashes before export, or when `--keep-raw` is passed; on clean exit they are auto-cleaned after the `.npz` is verified):
    ```bash
-   uv run hexapod-expt-export output/expt/<name>_<timestamp>_raw --csv
+   uv run hexapod-expt-export <path/to/session_raw_or_file.npz> --csv
    ```
 4. **If a fault ever leaves the platform paused up in the air:**
    ```bash
@@ -179,6 +179,99 @@ Next steps on the lab PC (see `LABLOG.md`, 2026-12-07 for full details):
 
 ```bash
 uv run python -m unittest discover -s tests -v
+```
+
+---
+
+## Parsing recorded session files (`.npz`)
+
+Every `hexapod-expt-run` session saves two files under `<User Documents>/hexapod-data-shortterm/expt/` (override with `--out`):
+
+- `<protocol>_<YYYYMMDD_HHMMSS>.npz` — compact, compressed 1 kHz aligned session bundle (**format v2**, ~3 MB for a 5-trial block). Leading/trailing `IDLE` padding is automatically trimmed to **5 s before Start → 2 s after Done** (quiet-stance all-`IDLE` sessions are kept intact; pass `--keep-idle` to disable trimming).
+- `<protocol>_<YYYYMMDD_HHMMSS>.log` — full live copy of terminal stdout, stderr, and any crash tracebacks.
+
+### Arrays inside the `.npz`
+
+| Key | Shape | Dtype | Description / Units |
+| --- | --- | --- | --- |
+| `t` | `(N,)` | `float64` | Authoritative 1 kHz Speedgoat clock (`s`). Use this (not `data[:, col["t"]]`) for full double precision. |
+| `seq` | `(N,)` | `float64` | Monotonic Speedgoat 1 kHz packet counter (`0, 1, 2, ...`). Check `np.diff(seq) == 1` for zero drops. |
+| `host_t` | `(N,)` | `float64` | Host monotonic receive timestamp (`s`) for arrival-jitter diagnostics. |
+| `data` | `(N, K)` | `float32` | 1 kHz Speedgoat state packets (`K = 45` for v3, `K = 39` for legacy v2). Index by `fields`! |
+| `fields` | `(K,)` | `str` | Column names for `data` (see below). |
+| `cop_mm` | `(N, 2)` | `float32` | Combined force-plate CoP `[x, y]` in `mm` (`+x` right/sway, `+y` front/surge); `NaN` when unloaded. |
+| `pose_1khz_mm` | `(N, 3)` | `float32` | Actual hexapod platform pose `[sway, surge, heave]` (`mm`), interpolated from 100 Hz relay onto `t` (`NaN` across read errors/gaps). |
+| `cmd_1khz_mm` | `(N, 3)` | `float32` | Commanded hexapod setpoint `[sway, surge, heave]` (`mm`), aligned onto `t`. |
+| `rpy_1khz_rad` | `(N, 3)` | `float32` | Actual hexapod `[roll, pitch, yaw]` (`rad`), aligned onto `t`. |
+| `dev_state_1khz` | `(N,)` | `int32` | ForceSeatDI device state bitmask (zero-order hold; `0xB2` = KNEEL yellow button pressed, `-1` = no relay). |
+| `read_err_1khz` | `(N,)` | `int16` | ForceSeatDI pose readback error code (`0` = OK, `2` = USB read error, `-1` = no relay). |
+| `relay` | `(M, 17)` | `float32` | Raw ~100 Hz hexapod relay rows (columns listed in `relay_fields`; Speedgoat sequence in `relay_sg_seq`). |
+| `meta_json` | scalar | JSON str | Session metadata: `subject`, `protocol`, `protocol_history`, `stats`, `rt_info` (incl. `cop_baseline`), `log_file`. |
+
+### Columns in `data` (`fields`)
+
+Always index `data` by name (`col = {f: i for i, f in enumerate(z["fields"])}`) so analysis scripts work identically on both **v3 (45 cols)** and older **v2 (39 cols)** files:
+
+- **Timing & FSM:** `seq`, `t` (use top-level `float64` `z["t"]`/`z["seq"]`), `state` (`0=IDLE, 1=HOMED, 2=MOVETGT, 3=WAIT_COP, 4=RETURN, 5=DONE, 9=FAULT`), `trial` (1-based), `t_state` (`s`), `events` bitmask (`1=perturbation start`, `2=arrived`, `4=return start`, `8=trial done`, `16=fault`).
+- **Setpoints & Speedgoat CoP:** `sp_sway`, `sp_surge`, `sp_heave` (`mm`), `cop_x`, `cop_y`, `cop_sd`, `center_x`, `center_y`, `radius`, `sd_thr` (`mm`), `stable_s`, `stable_need` (`s`), `fz_total` (`N`).
+- **Force-plate analog inputs (zeroed V):** `ai1`–`ai6` = **Right plate** `[Fx, Fy, Fz, Mx, My, Mz]`; `ai7`–`ai12` = **Left plate** `[Fx, Fy, Fz, Mx, My, Mz]`. Convert to `N` / `N·m` with `uofc_hexa.expt.forces.plate_loads(ai12)` (or multiply each 6-ch block by Bertec gains `[500, 500, 1000, 150, 100, 75]`).
+- **Aux / Accelerometer raw inputs (v3, un-tared V):** `ai13`–`ai16` (raw IO324 AI 13–16 volts, e.g., ADXL354 X/Y/Z).
+- **Hardware TTL DAC outputs (v3, V):** `ao1` = Delsys Start/Stop gate (`0 / +5 V`), `ao2` = 50 ms per-trial onset pulse (`0 / +5 V`).
+
+### Python loading & trial-slicing example
+
+```python
+import json
+import numpy as np
+from uofc_hexa.expt import forces  # optional: converts ai1..ai12 -> (N, 2, 6) forces/moments
+
+with np.load("predictability_2x2_20261210_130041.npz", allow_pickle=False) as z:
+    t = z["t"]                                 # (N,) float64, seconds (1 kHz)
+    seq = z["seq"]                             # (N,) float64, packet sequence
+    data = z["data"]                           # (N, K) float32
+    col = {str(f): i for i, f in enumerate(z["fields"])}
+    cop_mm = z["cop_mm"]                       # (N, 2) float32 [x, y] mm
+    pose_mm = z["pose_1khz_mm"]                # (N, 3) float32 [sway, surge, heave] mm
+    cmd_mm = z["cmd_1khz_mm"]                  # (N, 3) float32 [sway, surge, heave] mm
+    meta = json.loads(str(z["meta_json"]))
+
+# 1. Subject & session metadata
+subject = meta.get("subject", {})              # {"name": ..., "height_cm": ..., "leg_length_cm": ...}
+stats = meta["stats"]                          # packets_received, packets_lost, effective_hz, relay_stalls, ...
+cop_baseline = (meta.get("rt_info") or {}).get("cop_baseline")
+
+# 2. Plate forces & moments: shape (N, 2, 6) -> plate 0 = Right, plate 1 = Left; [Fx, Fy, Fz, Mx, My, Mz]
+ai12 = data[:, col["ai1"]:col["ai1"] + 12].astype(np.float64)
+loads = forces.plate_loads(ai12)               # or: ai12.reshape(-1, 2, 6) * [500, 500, 1000, 150, 100, 75]
+fz_total_N = loads[:, :, 2].sum(axis=1)
+fy_total_N = loads[:, :, 1].sum(axis=1)        # AP shear force (+ front)
+
+# 3. Optional v3 channels: Delsys TTL outputs & raw accelerometer voltages
+ao1_gate_v = data[:, col["ao1"]] if "ao1" in col else None
+ao2_pulse_v = data[:, col["ao2"]] if "ao2" in col else None
+accel_raw_v = data[:, col["ai13"]:col["ai16"] + 1] if "ai13" in col else None
+
+# 4. Slice each perturbation trial around onset (events bit 1 = MOVETGT start)
+events = np.rint(data[:, col["events"]]).astype(np.int64)
+onset_idx = np.flatnonzero((events & 1) != 0)
+pre, post = 500, 2000  # -0.5 s to +2.0 s at 1 kHz
+for k, idx in enumerate(onset_idx, start=1):
+    sl = slice(max(0, idx - pre), min(len(t), idx + post))
+    t_rel = t[sl] - t[idx]                     # 0.0 s = Speedgoat perturbation command onset
+    surge_cmd = cmd_mm[sl, 1]
+    surge_act = pose_mm[sl, 1]
+    trial_fy = fy_total_N[sl]
+    print(f"Trial {k}: peak actual surge = {np.nanmax(np.abs(surge_act)):.1f} mm, peak |Fy| = {np.nanmax(np.abs(trial_fy)):.1f} N")
+```
+
+### Exporting to flat CSV (for MATLAB / R / Excel)
+
+```bash
+# Convert any .npz (or crash-recovered _raw/ folder) to a flat 1 kHz .csv and print integrity stats:
+uv run hexapod-expt-export path/to/session.npz --csv
+
+# Re-export an older uncompressed/untrimmed .npz into the compact format:
+uv run hexapod-expt-export path/to/old_session.npz --out path/to/compact.npz
 ```
 
 # Architecture notes (Jeremy, 2026-09-23)
