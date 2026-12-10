@@ -457,6 +457,140 @@ def _struct_to_2d(arr: np.ndarray, field_names: list[str]) -> np.ndarray:
     return out
 
 
+def _trim_idle_window(
+    data: np.ndarray,
+    host_t: np.ndarray | None,
+    relay_data: np.ndarray,
+    relay_sg_seq: np.ndarray,
+    *,
+    pre_pad_s: float = 5.0,
+    post_pad_s: float = 2.0,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Trim leading/trailing S_IDLE padding while keeping pre_pad_s before first active state
+    and post_pad_s after last active state. Leaves quiet-stance (all-IDLE) runs untouched."""
+    n = len(data)
+    info: dict[str, Any] = {
+        "trimmed": False,
+        "trimmed_from_samples": int(n),
+        "trimmed_to_samples": int(n),
+        "trim_window_sg_t": None,
+    }
+    if n == 0:
+        return data, host_t, relay_data, relay_sg_seq, info
+
+    st = np.rint(data[:, _COL["state"]]).astype(int)
+    active = np.flatnonzero(st != 0)
+    if len(active) == 0:
+        # Quiet-stance or record-only session with no Start: keep everything intact.
+        return data, host_t, relay_data, relay_sg_seq, info
+
+    sg_t = data[:, _COL["t"]]
+    t_lo = float(sg_t[active[0]]) - max(0.0, float(pre_pad_s))
+    t_hi = float(sg_t[active[-1]]) + max(0.0, float(post_pad_s))
+    mask = (sg_t >= t_lo) & (sg_t <= t_hi)
+    if not np.any(mask):
+        return data, host_t, relay_data, relay_sg_seq, info
+
+    idx = np.flatnonzero(mask)
+    i0, i1 = int(idx[0]), int(idx[-1]) + 1
+    data_t = data[i0:i1]
+    host_t_out = host_t[i0:i1] if (host_t is not None and len(host_t) == n) else host_t
+
+    if len(relay_data) > 0:
+        r_sgt = relay_data[:, _RCOL["sg_t"]]
+        rmask = np.isfinite(r_sgt) & (r_sgt >= t_lo - 0.5) & (r_sgt <= t_hi + 0.5)
+        relay_out = relay_data[rmask]
+        relay_seq_out = relay_sg_seq[rmask] if len(relay_sg_seq) == len(relay_data) else relay_sg_seq
+    else:
+        relay_out, relay_seq_out = relay_data, relay_sg_seq
+
+    info = {
+        "trimmed": (i0 > 0 or i1 < n),
+        "trimmed_from_samples": int(n),
+        "trimmed_to_samples": int(len(data_t)),
+        "trim_window_sg_t": [round(float(data_t[0, _COL["t"]]), 6), round(float(data_t[-1, _COL["t"]]), 6)],
+    }
+    return data_t, host_t_out, relay_out, relay_seq_out, info
+
+
+def cleanup_raw_dir(raw_dir: str | Path) -> bool:
+    """Remove bulky raw .bin streams after a verified .npz export.
+
+    If no relay_fault.txt exists in raw_dir, removes the entire raw_dir (all JSON metadata is
+    already embedded inside meta_json of the .npz). Returns True if raw_dir itself was removed.
+    """
+    rdir = Path(raw_dir)
+    if not rdir.is_dir():
+        return False
+    for bin_name in ("state_stream.bin", "relay_stream.bin"):
+        bp = rdir / bin_name
+        if bp.is_file():
+            try:
+                bp.unlink()
+            except OSError:
+                pass
+    if (rdir / "relay_fault.txt").is_file():
+        return False
+    for meta_name in ("io_rt.json", "relay_rt.json", "cop_baseline.json"):
+        mp = rdir / meta_name
+        if mp.is_file():
+            try:
+                mp.unlink()
+            except OSError:
+                pass
+    try:
+        rdir.rmdir()
+        return True
+    except OSError:
+        return False
+
+
+def _save_compact_npz(
+    out_path: Path,
+    *,
+    data: np.ndarray,
+    host_t: np.ndarray,
+    relay_data: np.ndarray,
+    relay_sg_seq: np.ndarray,
+    cop_mm: np.ndarray,
+    aligned: dict[str, np.ndarray],
+    meta: dict[str, Any],
+) -> None:
+    """Write compact compressed .npz: float64 for t/seq/host_t, float32 for analog/pose/CoP."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    t_f64 = data[:, _COL["t"]].astype(np.float64, copy=True) if len(data) else np.zeros(0, dtype=np.float64)
+    seq_f64 = data[:, _COL["seq"]].astype(np.float64, copy=True) if len(data) else np.zeros(0, dtype=np.float64)
+    dev_state_i32 = np.where(
+        np.isfinite(aligned["dev_state_1khz"]),
+        np.rint(np.nan_to_num(aligned["dev_state_1khz"], nan=0.0)),
+        -1,
+    ).astype(np.int32)
+    read_err_i16 = np.where(
+        np.isfinite(aligned["read_err_1khz"]),
+        np.rint(np.nan_to_num(aligned["read_err_1khz"], nan=0.0)),
+        -1,
+    ).astype(np.int16)
+
+    np.savez_compressed(
+        out_path,
+        t=t_f64,
+        seq=seq_f64,
+        host_t=np.asarray(host_t, dtype=np.float64),
+        data=np.asarray(data, dtype=np.float32),
+        fields=np.array(packet.FIELDS),
+        cop_mm=np.asarray(cop_mm, dtype=np.float32),
+        relay=np.asarray(relay_data, dtype=np.float32),
+        relay_fields=np.array(relay.FIELDS),
+        relay_sg_seq=np.asarray(relay_sg_seq, dtype=np.float64),
+        cmd_1khz_mm=np.asarray(aligned["cmd_1khz_mm"], dtype=np.float32),
+        pose_1khz_mm=np.asarray(aligned["pose_1khz_mm"], dtype=np.float32),
+        rpy_1khz_rad=np.asarray(aligned["rpy_1khz_rad"], dtype=np.float32),
+        dev_state_1khz=dev_state_i32,
+        read_err_1khz=read_err_i16,
+        meta_json=np.array(json.dumps(meta, indent=2)),
+    )
+
+
 def export_session(
     state_bin: str | Path,
     out_npz: str | Path,
@@ -465,8 +599,11 @@ def export_session(
     protocol_spec: dict[str, Any] | None = None,
     rt_info: dict[str, Any] | None = None,
     export_csv: bool = False,
+    trim_idle: bool = True,
+    pre_pad_s: float = 5.0,
+    post_pad_s: float = 2.0,
 ) -> dict[str, Any]:
-    """Load binary stream(s), align to 1 kHz Speedgoat grid, save .npz (and optional .csv)."""
+    """Load binary stream(s), align to 1 kHz Speedgoat grid, save compact .npz (and optional .csv)."""
     state_path = Path(state_bin)
     state_hdr, state_rec = read_binary_stream(state_path)
     host_t = state_rec["host_t"].astype(float, copy=True) if len(state_rec) else np.zeros(0, dtype=float)
@@ -482,25 +619,34 @@ def export_session(
         relay_data = np.zeros((0, len(relay.FIELDS)), dtype=float)
         relay_sg_seq = np.zeros(0, dtype=float)
 
+    # Full-session integrity stats computed BEFORE any IDLE trimming.
     stats = compute_integrity_stats(data, host_t=host_t, relay_data=relay_data)
     stats["state_truncated_bytes"] = int(state_hdr.get("truncated_bytes", 0))
     stats["relay_truncated_bytes"] = int(relay_hdr.get("truncated_bytes", 0)) if relay_hdr else 0
 
+    if trim_idle:
+        data, host_t_trimmed, relay_data, relay_sg_seq, trim_info = _trim_idle_window(
+            data, host_t, relay_data, relay_sg_seq, pre_pad_s=pre_pad_s, post_pad_s=post_pad_s
+        )
+        host_t = host_t_trimmed if host_t_trimmed is not None else np.zeros(len(data), dtype=float)
+        stats.update(trim_info)
+    else:
+        stats.update({
+            "trimmed": False,
+            "trimmed_from_samples": int(len(data)),
+            "trimmed_to_samples": int(len(data)),
+            "trim_window_sg_t": None,
+        })
+
     ai = data[:, _AI0:_AI0 + 12] if len(data) else np.zeros((0, 12), dtype=float)
-    forces_N = forces.plate_loads(ai)
     _, cop_mm = forces.combined_many(ai)
-    sp_1khz_mm = (
-        data[:, [_COL["sp_sway"], _COL["sp_surge"], _COL["sp_heave"]]].copy()
-        if len(data)
-        else np.zeros((0, 3), dtype=float)
-    )
     sg_t_grid = data[:, _COL["t"]] if len(data) else np.zeros(0, dtype=float)
     aligned = _align_relay_to_1khz(sg_t_grid, relay_data)
 
     out_path = Path(out_npz)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     meta = {
         "name": name,
+        "format_version": 2,
         "exported_utc": datetime.now(timezone.utc).isoformat(),
         "stats": stats,
         "protocol": protocol_spec,
@@ -508,29 +654,21 @@ def export_session(
         "state_bin": str(state_path),
         "relay_bin": str(relay_path) if relay_path is not None else None,
     }
-    meta_json = json.dumps(meta, indent=2)
-
-    np.savez_compressed(
+    _save_compact_npz(
         out_path,
         data=data,
-        fields=np.array(packet.FIELDS),
-        relay=relay_data,
-        relay_fields=np.array(relay.FIELDS),
-        relay_sg_seq=relay_sg_seq,
         host_t=host_t,
-        forces_N=forces_N,
+        relay_data=relay_data,
+        relay_sg_seq=relay_sg_seq,
         cop_mm=cop_mm,
-        sp_1khz_mm=sp_1khz_mm,
-        cmd_1khz_mm=aligned["cmd_1khz_mm"],
-        pose_1khz_mm=aligned["pose_1khz_mm"],
-        rpy_1khz_rad=aligned["rpy_1khz_rad"],
-        dev_state_1khz=aligned["dev_state_1khz"],
-        read_err_1khz=aligned["read_err_1khz"],
-        meta_json=np.array(meta_json),
+        aligned=aligned,
+        meta=meta,
     )
 
     stats["out_npz"] = str(out_path)
+    stats["out_npz_mb"] = round(out_path.stat().st_size / 1e6, 3)
     if export_csv:
+        forces_N = forces.plate_loads(ai)
         csv_path = out_path.with_suffix(".csv")
         _write_flat_csv(
             csv_path,
@@ -549,54 +687,57 @@ def _export_from_npz(
     src_npz: Path,
     out_npz: Path | None,
     export_csv: bool,
+    trim_idle: bool = True,
+    pre_pad_s: float = 5.0,
+    post_pad_s: float = 2.0,
 ) -> dict[str, Any]:
-    """Inspect an existing .npz session, compute integrity report, and optionally write CSV / enriched .npz."""
+    """Inspect an existing .npz session, compute integrity report, and optionally write CSV / compact .npz."""
     with np.load(src_npz, allow_pickle=False) as z:
         data = np.asarray(z["data"], dtype=float)
+        if "t" in z and len(z["t"]) == len(data):
+            data[:, _COL["t"]] = np.asarray(z["t"], dtype=float)
+        if "seq" in z and len(z["seq"]) == len(data):
+            data[:, _COL["seq"]] = np.asarray(z["seq"], dtype=float)
         host_t = np.asarray(z["host_t"], dtype=float) if "host_t" in z else None
         relay_data = np.asarray(z["relay"], dtype=float) if "relay" in z else np.zeros((0, len(relay.FIELDS)))
+        relay_sg_seq = np.asarray(z["relay_sg_seq"], dtype=float) if "relay_sg_seq" in z else np.zeros(len(relay_data))
         meta_existing = json.loads(str(z["meta_json"])) if "meta_json" in z else {}
 
     stats = compute_integrity_stats(data, host_t=host_t, relay_data=relay_data)
+    if trim_idle and (out_npz is not None or export_csv):
+        data, host_t, relay_data, relay_sg_seq, trim_info = _trim_idle_window(
+            data, host_t, relay_data, relay_sg_seq, pre_pad_s=pre_pad_s, post_pad_s=post_pad_s
+        )
+        stats.update(trim_info)
+
     ai = data[:, _AI0:_AI0 + 12] if len(data) else np.zeros((0, 12), dtype=float)
-    forces_N = forces.plate_loads(ai)
     _, cop_mm = forces.combined_many(ai)
-    sp_1khz_mm = (
-        data[:, [_COL["sp_sway"], _COL["sp_surge"], _COL["sp_heave"]]].copy()
-        if len(data)
-        else np.zeros((0, 3), dtype=float)
-    )
     sg_t_grid = data[:, _COL["t"]] if len(data) else np.zeros(0, dtype=float)
     aligned = _align_relay_to_1khz(sg_t_grid, relay_data)
 
     if out_npz is not None:
-        out_npz.parent.mkdir(parents=True, exist_ok=True)
         meta = {
             **meta_existing,
             "name": meta_existing.get("name", src_npz.stem),
+            "format_version": 2,
             "exported_utc": datetime.now(timezone.utc).isoformat(),
             "stats": stats,
         }
-        np.savez_compressed(
+        _save_compact_npz(
             out_npz,
             data=data,
-            fields=np.array(packet.FIELDS),
-            relay=relay_data,
-            relay_fields=np.array(relay.FIELDS),
             host_t=host_t if host_t is not None else np.zeros(len(data), dtype=float),
-            forces_N=forces_N,
+            relay_data=relay_data,
+            relay_sg_seq=relay_sg_seq,
             cop_mm=cop_mm,
-            sp_1khz_mm=sp_1khz_mm,
-            cmd_1khz_mm=aligned["cmd_1khz_mm"],
-            pose_1khz_mm=aligned["pose_1khz_mm"],
-            rpy_1khz_rad=aligned["rpy_1khz_rad"],
-            dev_state_1khz=aligned["dev_state_1khz"],
-            read_err_1khz=aligned["read_err_1khz"],
-            meta_json=np.array(json.dumps(meta, indent=2)),
+            aligned=aligned,
+            meta=meta,
         )
         stats["out_npz"] = str(out_npz)
+        stats["out_npz_mb"] = round(out_npz.stat().st_size / 1e6, 3)
 
     if export_csv:
+        forces_N = forces.plate_loads(ai)
         csv_path = (out_npz or src_npz).with_suffix(".csv")
         _write_flat_csv(
             csv_path,
@@ -620,6 +761,11 @@ def format_integrity_report(stats: dict[str, Any]) -> str:
         f"  timing (1 kHz)   : effective {stats['effective_hz']:.2f} Hz, "
         f"mean dt {stats['mean_dt_ms']:.3f} ms, max dt {stats['max_dt_ms']:.2f} ms",
     ]
+    if stats.get("trimmed"):
+        lines.append(
+            f"  idle trimmed     : kept {stats['trimmed_to_samples']} of {stats['trimmed_from_samples']} samples "
+            f"({stats['trimmed_to_samples'] / 1000.0:.1f} s active window)"
+        )
     if stats.get("relay_rows", 0) > 0:
         lines.append(
             f"  hexapod relay    : {stats['relay_rows']} rows, stalls {stats['relay_stalls']}, "
@@ -632,7 +778,8 @@ def format_integrity_report(stats: dict[str, Any]) -> str:
             f"(state={stats.get('state_truncated_bytes', 0)}, relay={stats.get('relay_truncated_bytes', 0)})"
         )
     if stats.get("out_npz"):
-        lines.append(f"  saved npz        : {stats['out_npz']}")
+        sz = f" ({stats['out_npz_mb']:.2f} MB)" if "out_npz_mb" in stats else ""
+        lines.append(f"  saved npz        : {stats['out_npz']}{sz}")
     if stats.get("out_csv"):
         lines.append(f"  saved csv        : {stats['out_csv']}")
     return "\n".join(lines)
@@ -647,6 +794,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--name", help="Session name stored in meta_json (default: derived from source)")
     parser.add_argument("--relay", type=Path, help="Explicit relay_stream.bin path (auto-detected if omitted)")
     parser.add_argument("--csv", action="store_true", help="Also write a flat 1 kHz .csv file")
+    parser.add_argument("--keep-idle", action="store_true", help="Do not trim leading/trailing IDLE padding")
     args = parser.parse_args(argv)
 
     src: Path = args.source
@@ -654,7 +802,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(f"Source path not found: {src}")
 
     if src.is_file() and src.suffix.lower() == ".npz":
-        stats = _export_from_npz(src, args.out, export_csv=args.csv)
+        stats = _export_from_npz(src, args.out, export_csv=args.csv, trim_idle=not args.keep_idle)
         print(format_integrity_report(stats))
         return
 
@@ -688,6 +836,7 @@ def main(argv: list[str] | None = None) -> None:
         protocol_spec=protocol_spec,
         rt_info=rt_info,
         export_csv=args.csv,
+        trim_idle=not args.keep_idle,
     )
     print(format_integrity_report(stats))
 

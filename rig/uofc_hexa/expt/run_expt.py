@@ -325,6 +325,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", default=str(protocol.default_data_dir() / "expt"),
                         help="where the recorded session bundle is saved (default: %(default)s)")
     parser.add_argument("--export-csv", action="store_true", help="also export a flat 1 kHz aligned CSV on exit")
+    parser.add_argument("--keep-idle", action="store_true",
+                        help="do not trim leading/trailing IDLE padding before Start / after Done")
+    parser.add_argument("--keep-raw", action="store_true",
+                        help="keep bulky _raw/*.bin files after clean .npz export (default: remove after export)")
     parser.add_argument("--cop-countdown", type=int, default=3, help="audio countdown seconds before CoP measurement")
     parser.add_argument("--cop-measure-s", type=float, default=3.0, help="seconds to average for Measure CoP baseline")
     parser.add_argument("--no-audio", action="store_true", help="disable audio beeps during Measure CoP countdown")
@@ -649,9 +653,12 @@ def main(argv: list[str] | None = None):
                     protocol_spec=spec,
                     rt_info=rt_info,
                     export_csv=bool(args.export_csv),
+                    trim_idle=not args.keep_idle,
                 )
-                print(f"Saved session bundle to {out_npz}")
+                print(f"Saved session bundle to {out_npz} ({stats.get('out_npz_mb', 0.0):.2f} MB)")
                 print(recorder.format_integrity_report(stats))
+                if not args.keep_raw and out_npz.is_file() and out_npz.stat().st_size > 0:
+                    recorder.cleanup_raw_dir(raw_dir)
             except Exception as error:
                 print(f"Export failed ({error}); raw binary streams preserved in {raw_dir} "
                       f"(recover with: uv run hexapod-expt-export {raw_dir})", file=sys.stderr)

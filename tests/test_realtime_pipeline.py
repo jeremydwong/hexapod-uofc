@@ -327,25 +327,78 @@ class TestRealtimeStack(unittest.TestCase):
             self.assertEqual(len(csv_files), 1, f"Expected 1 csv, got {csv_files}")
 
             with np.load(npz_files[0], allow_pickle=False) as z:
-                for key in ("data", "fields", "relay", "relay_fields", "forces_N", "cop_mm",
-                            "sp_1khz_mm", "pose_1khz_mm", "rpy_1khz_rad", "meta_json"):
+                for key in ("t", "seq", "host_t", "data", "fields", "cop_mm", "relay", "relay_fields",
+                            "pose_1khz_mm", "rpy_1khz_rad", "meta_json"):
                     self.assertIn(key, z, f"Missing key {key}")
+                self.assertNotIn("forces_N", z)
+                self.assertNotIn("sp_1khz_mm", z)
+                self.assertEqual(z["t"].dtype, np.float64)
+                self.assertEqual(z["seq"].dtype, np.float64)
+                self.assertEqual(z["data"].dtype, np.float32)
+                self.assertEqual(z["cop_mm"].dtype, np.float32)
+                self.assertEqual(z["cop_mm"].shape[1], 2)
                 meta = json.loads(str(z["meta_json"]))
                 stats = meta["stats"]
                 data = z["data"]
                 pose_1khz = z["pose_1khz_mm"]
 
-                # Zero dropped packets at 1 kHz, zero relay stalls!
+                # Zero dropped packets at 1 kHz, zero relay stalls, raw .bin cleaned up!
                 self.assertGreater(stats["packets_received"], 4000)
                 self.assertEqual(stats["packets_lost"], 0, f"Dropped packets! {stats}")
                 self.assertEqual(stats["seq_gap_count"], 0, f"Seq gaps! {stats}")
                 self.assertGreater(stats["relay_rows"], 200)
                 self.assertEqual(stats["relay_stalls"], 0, f"Relay stalls! {stats}")
                 self.assertEqual(pose_1khz.shape, (len(data), 3))
+                self.assertEqual(list(out_dir.glob("*_raw")), [])
                 # Verify peak platform motion tracked the +/-50 mm surge and +40 mm sway targets
                 self.assertGreater(np.nanmax(pose_1khz[:, 1]), 45.0)
                 self.assertLess(np.nanmin(pose_1khz[:, 1]), -45.0)
                 self.assertGreater(np.nanmax(pose_1khz[:, 0]), 35.0)
+
+    def test_recorder_trim_idle_float32_and_cleanup(self):
+        import struct
+
+        p8 = struct.Struct("<d").pack
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "sess_raw"
+            raw_dir.mkdir()
+            sb = raw_dir / "state_stream.bin"
+            w = recorder.BinaryStreamWriter(sb, recorder.STATE_REC_DTYPE)
+            # 10 s IDLE, 5 s active (state=1..4), 10 s IDLE = 25,000 samples
+            for i in range(25000):
+                st = 2.0 if 10000 <= i < 15000 else 0.0
+                w.write_parts(
+                    p8(i * 0.001),
+                    packet.pack({
+                        "magic": packet.MAGIC,
+                        "version": packet.VERSION,
+                        "seq": float(i),
+                        "t": i * 0.001,
+                        "state": st,
+                        "ai3": 0.35,
+                        "ai9": 0.35,
+                    }),
+                )
+            w.close()
+
+            out_npz = Path(td) / "sess.npz"
+            stats = recorder.export_session(sb, out_npz, "sess", trim_idle=True, pre_pad_s=2.0, post_pad_s=1.0)
+            self.assertTrue(stats["trimmed"])
+            self.assertEqual(stats["packets_received"], 25000)
+            self.assertEqual(stats["trimmed_from_samples"], 25000)
+            # 2 s pre + 5 s active + 1 s post ~= 8000 samples
+            self.assertGreaterEqual(stats["trimmed_to_samples"], 7995)
+            self.assertLessEqual(stats["trimmed_to_samples"], 8005)
+
+            with np.load(out_npz, allow_pickle=False) as z:
+                self.assertEqual(z["t"].dtype, np.float64)
+                self.assertEqual(z["data"].dtype, np.float32)
+                self.assertEqual(z["cop_mm"].dtype, np.float32)
+                self.assertEqual(z["cop_mm"].shape, (stats["trimmed_to_samples"], 2))
+                self.assertNotIn("forces_N", z)
+
+            self.assertTrue(recorder.cleanup_raw_dir(raw_dir))
+            self.assertFalse(raw_dir.exists())
 
 
 if __name__ == "__main__":
