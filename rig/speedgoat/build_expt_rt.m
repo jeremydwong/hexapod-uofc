@@ -17,7 +17,7 @@ function build_expt_rt()
 %     CAL_MIN_FZ_N, CAL_NOISE_FLOOR_N --> fsm_expt
 %     Digital Clock --t--> host_rx, fsm_expt, pack_state
 %     fsm_expt (state, events) --> sync_ttl --> IO324 Analog output (DAC 1: run gate 0/5 V, DAC 2: 50 ms onset pulse)
-%     fsm_expt + host_rx echo + zeroed volts --> pack_state --312 bytes--> UDP Send (net.host_ip:net.state_port)
+%     fsm_expt + host_rx echo + zeroed/raw volts + sync_ttl --> pack_state --360 bytes--> UDP Send (net.host_ip:net.state_port)
 %   Logged to the target's file log: raw and zeroed volts, CoP, Fz, setpoint, state, trial, events, start, host_ok,
 %   sync_gate_v, sync_pulse_v.
 
@@ -131,11 +131,11 @@ add_line(mdl, 'host_rx/4', 'fsm_expt/7', 'autorouting', 'on');
 
 % pack_state(t, state, trial, sp, cop_xy, cop_sd, stable_s, fz_total, events, t_state, center,
 %            radius, sd_thr, stable_need, n_trials, n_loaded, table_sum, host_ok, cmd_seq,
-%            n_rejected, volts, P)
+%            n_rejected, volts_zeroed, volts_raw, sync_gate_v, sync_pulse_v, P)
 src = {'Clock/1', 'fsm_expt/2', 'fsm_expt/3', 'fsm_expt/1', 'cop_from_plates/1', 'fsm_expt/6', ...
        'fsm_expt/5', 'cop_from_plates/2', 'fsm_expt/8', 'fsm_expt/4', 'fsm_expt/7', 'fsm_expt/9', ...
        'fsm_expt/10', 'fsm_expt/11', 'host_rx/4', 'host_rx/5', 'host_rx/6', 'host_rx/2', 'host_rx/7', ...
-       'host_rx/8', 'cop_from_plates/3'};
+       'host_rx/8', 'cop_from_plates/3', 'AiMux/1', 'sync_ttl/1', 'sync_ttl/2'};
 for k = 1:numel(src)
     add_line(mdl, src{k}, sprintf('pack_state/%d', k), 'autorouting', 'on');
 end
@@ -151,7 +151,7 @@ add_line(mdl, 'pack_state/1', 'UDP Tx/1', 'autorouting', 'on');
 ph = get_param(tx, 'PortHandles');
 if numel(ph.Inport) > 1
     % R2025b UDP Send: input 2 is Length (bytes to send, double).
-    add_block('simulink/Sources/Constant', [mdl '/TxLen'], 'Value', '312', 'SampleTime', num2str(P.dt), ...
+    add_block('simulink/Sources/Constant', [mdl '/TxLen'], 'Value', '360', 'SampleTime', num2str(P.dt), ...
         'Position', [1160 400 1200 420]);
     add_line(mdl, 'TxLen/1', 'UDP Tx/2', 'autorouting', 'on');
 end

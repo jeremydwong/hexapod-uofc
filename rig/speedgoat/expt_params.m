@@ -26,9 +26,10 @@ P.cop_center_auto = true;        % true: centre = running mean CoP at the moment
 P.cop_center_mm = [0 0];         % used when cop_center_auto is false (plate frame, mm)
 
 % Analog inputs on the IO324-200k (module 1). ReadForcePlates (Aug 31 autosave) reads AI 1-12 as two
-% groups of 6; order within a group assumed Bertec Fx Fy Fz Mx My Mz. P.plate_channels rows index into THIS list
-% (position in the block's output vector), not the module's channel numbers.
-P.ai_channels = 1:12;            % IO324 channels to read, at most 12 are sent to the host
+% groups of 6; order within a group assumed Bertec Fx Fy Fz Mx My Mz. Channels 13-16 are aux/accelerometer
+% inputs (passed through raw, un-tared to the host packet as ai13..ai16). P.plate_channels rows index into
+% THIS list (position in the block's output vector), not the module's channel numbers.
+P.ai_channels = 1:16;            % IO324 channels to read: 1-12 force plates (zeroed), 13-16 aux/accel (raw V)
 
 % Force plates: gains, centres and depths are tunable (expt_cal.m, no rebuild). Channels are build-time.
 P.plate_channels = [1:6; 7:12];  % row k = plate k's [Fx Fy Fz Mx My Mz] positions: 1 RIGHT (AI 1-6), 2 LEFT (AI 7-12)
@@ -43,7 +44,7 @@ P.ttl_pulse_s = 0.050;
 
 % Packets (rig/uofc_hexa/expt/packet.py and command.py)
 P.magic = 1212504129;            % 'HEXA' as a big-endian uint32: Speedgoat -> host state
-P.version = 2;
+P.version = 3;                   % v3: 45 doubles (360 B): adds raw ai13..ai16 + ao1 (gate) + ao2 (pulse)
 P.cmd_magic = 1213157204;        % 'HOST': host -> Speedgoat command
 P.cmd_version = 1;
 

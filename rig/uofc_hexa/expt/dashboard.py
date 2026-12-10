@@ -35,7 +35,7 @@ import webbrowser
 
 import numpy as np
 
-from uofc_hexa.expt import forces, packet, scene3d
+from uofc_hexa.expt import forces, packet, protocol, scene3d, scope
 from uofc_hexa.hexapod import level_move as lm
 
 DEFAULT_PORT = 7070
@@ -171,6 +171,11 @@ def build_geometry(
     controls_enabled: bool = True,
     protocol_name: str = "",
     window_s: float = 20.0,
+    *,
+    protocol_path: str = "",
+    protocols: list[dict] | None = None,
+    subject: dict | None = None,
+    scope_catalog: list[dict] | None = None,
 ) -> dict:
     """Build the static geometry & metadata payload served at GET /api/geometry."""
     return {
@@ -184,6 +189,10 @@ def build_geometry(
         "state_colors": {str(k): v for k, v in STATE_COLORS.items()},
         "controls_enabled": bool(controls_enabled),
         "protocol_name": str(protocol_name or ""),
+        "protocol_path": str(protocol_path or ""),
+        "protocols": list(protocols) if protocols is not None else [],
+        "subject": dict(subject) if isinstance(subject, dict) else {"name": "", "height_cm": None, "leg_length_cm": None},
+        "scope_catalog": list(scope_catalog) if scope_catalog is not None else [],
         "window_s": float(window_s),
     }
 
@@ -198,6 +207,12 @@ def build_payload(
     cop_measuring: bool = False,
     running: bool = False,
     can_start: bool = False,
+    can_load_protocol: bool = False,
+    protocol_name: str = "",
+    protocol_path: str = "",
+    subject: dict | None = None,
+    scope_registry: scope.ScopeRegistry | None = None,
+    scope_channels: list[str] | tuple[str, ...] | None = None,
     include_history: bool = True,
     max_points: int = MAX_HISTORY_POINTS,
 ) -> dict:
@@ -214,12 +229,19 @@ def build_payload(
     rx_rate = _clean_float(getattr(rx, "rate", 0.0), 1, 0.0) if rx is not None else 0.0
     rx_lost = int(getattr(rx, "lost", 0) or 0) if rx is not None else 0
     rx_bad = int(getattr(rx, "bad", 0) or 0) if rx is not None else 0
+    clean_subject = dict(subject) if isinstance(subject, dict) else {"name": "", "height_cm": None, "leg_length_cm": None}
+    scope_cat_ver = len(scope_registry.catalog()) if scope_registry is not None else 0
 
     s = getattr(rx, "last", None) if rx is not None else None
     if s is None:
         scene_frame = scene3d.frame(clean_pose, None, None)
         if clean_pose is None and dev_state is not None:
             scene_frame["state"] = int(dev_state)
+        scope_frame = (
+            scope_registry.build_frame(rx, scope_channels, window_s=window_s, max_points=max_points)
+            if (include_history and scope_registry is not None and scope_channels)
+            else None
+        )
         return {
             "scene": scene_frame,
             "summary": {
@@ -251,8 +273,14 @@ def build_payload(
                 "cop_measuring": bool(cop_measuring),
                 "running": bool(running),
                 "can_start": bool(can_start),
+                "can_load_protocol": bool(can_load_protocol),
+                "protocol_name": str(protocol_name or ""),
+                "protocol_path": str(protocol_path or ""),
+                "subject": clean_subject,
+                "scope_catalog_ver": scope_cat_ver,
             },
             "history": None,
+            "scope": scope_frame,
         }
 
     ai12 = forces.from_state(s)
@@ -301,12 +329,20 @@ def build_payload(
         "cop_measuring": bool(cop_measuring),
         "running": bool(running),
         "can_start": bool(can_start),
+        "can_load_protocol": bool(can_load_protocol),
+        "protocol_name": str(protocol_name or ""),
+        "protocol_path": str(protocol_path or ""),
+        "subject": clean_subject,
+        "scope_catalog_ver": scope_cat_ver,
     }
 
     history = None
+    scope_frame = None
+    raw_snap = None
     if include_history:
         snap_fn = getattr(rx, "snapshot", None)
         d = snap_fn(int(max(window_s, 1.0) * 1000 * 1.1)) if callable(snap_fn) else None
+        raw_snap = d
         if d is not None and len(d) >= 1:
             t_col = d[:, _COL["t"]]
             if math.isfinite(float(t_col[-1])):
@@ -370,11 +406,20 @@ def build_payload(
                 "cop_trail_x": _clean_array(cop_tr[:, 0], 1),
                 "cop_trail_y": _clean_array(cop_tr[:, 1], 1),
             }
+        if scope_registry is not None and scope_channels:
+            scope_frame = scope_registry.build_frame(
+                rx,
+                scope_channels,
+                window_s=window_s,
+                max_points=max_points,
+                sg_snapshot=raw_snap,
+            )
 
     return {
         "scene": scene_frame,
         "summary": summary,
         "history": history,
+        "scope": scope_frame,
     }
 
 
@@ -498,9 +543,15 @@ class DashboardServer:
         port: int = DEFAULT_PORT,
         controls_enabled: bool = True,
         protocol_name: str = "",
+        protocol_path: str = "",
+        protocol_dirs: list[Path | str] | None = None,
+        subject: dict | None = None,
+        scope_registry: scope.ScopeRegistry | None = None,
         status_fn=None,
         tick_fn=None,
         on_command=None,
+        on_protocol_load=None,
+        on_metadata=None,
         open_window: bool = True,
         window_title: str | None = None,
         web_dir: Path | None = None,
@@ -515,9 +566,14 @@ class DashboardServer:
         self.history_every = max(1, int(history_every))
         self.controls_enabled = bool(controls_enabled)
         self.protocol_name = str(protocol_name or "")
+        self.protocol_path = str(protocol_path or "")
+        self.protocol_dirs = list(protocol_dirs) if protocol_dirs is not None else []
+        self.scope_registry = scope_registry if scope_registry is not None else scope.ScopeRegistry()
         self.status_fn = status_fn
         self.tick_fn = tick_fn
         self.on_command = on_command
+        self.on_protocol_load = on_protocol_load
+        self.on_metadata = on_metadata
         self._open_window = bool(open_window)
         self._window_title = window_title or (
             f"Hexapod — {self.protocol_name}" if self.protocol_name else "Hexapod Live"
@@ -539,7 +595,12 @@ class DashboardServer:
             "cop_measuring": False,
             "running": False,
             "can_start": False,
+            "can_load_protocol": bool(controls_enabled),
+            "protocol_name": self.protocol_name,
+            "protocol_path": self.protocol_path,
+            "subject": dict(subject) if isinstance(subject, dict) else {"name": "", "height_cm": None, "leg_length_cm": None},
         }
+        self._scope_channels: list[str] = []
         self._last_full_msg: str | None = None
         self._frame_idx = 0
         self._stop = threading.Event()
@@ -560,11 +621,25 @@ class DashboardServer:
     def client_count(self) -> int:
         return len(self.clients)
 
+    def list_protocols(self) -> list[dict]:
+        extra = list(self.protocol_dirs)
+        if self.protocol_path:
+            extra.append(Path(self.protocol_path).parent)
+        return protocol.list_available_protocols(extra)
+
     def geometry(self) -> dict:
+        with self._state_lock:
+            subj = dict(self._pushed_state.get("subject") or {})
+            pname = str(self._pushed_state.get("protocol_name") or self.protocol_name)
+            ppath = str(self._pushed_state.get("protocol_path") or self.protocol_path)
         return build_geometry(
             controls_enabled=self.controls_enabled,
-            protocol_name=self.protocol_name,
+            protocol_name=pname,
             window_s=self.window_s,
+            protocol_path=ppath,
+            protocols=self.list_protocols() if self.controls_enabled else [],
+            subject=subj,
+            scope_catalog=self.scope_registry.catalog(),
         )
 
     def set_state(
@@ -575,6 +650,10 @@ class DashboardServer:
         cop_measuring: bool | None = None,
         running: bool | None = None,
         can_start: bool | None = None,
+        can_load_protocol: bool | None = None,
+        protocol_name: str | None = None,
+        protocol_path: str | None = None,
+        subject: dict | None = None,
     ) -> None:
         """Optionally push UI status fields thread-safely (alternative to passing `status_fn`)."""
         with self._state_lock:
@@ -588,14 +667,41 @@ class DashboardServer:
                 self._pushed_state["running"] = bool(running)
             if can_start is not None:
                 self._pushed_state["can_start"] = bool(can_start)
+            if can_load_protocol is not None:
+                self._pushed_state["can_load_protocol"] = bool(can_load_protocol)
+            if protocol_name is not None:
+                self._pushed_state["protocol_name"] = str(protocol_name)
+                self.protocol_name = str(protocol_name)
+            if protocol_path is not None:
+                self._pushed_state["protocol_path"] = str(protocol_path)
+                self.protocol_path = str(protocol_path)
+            if subject is not None:
+                self._pushed_state["subject"] = dict(subject)
+
+    def set_scope_channels(self, channels: list[str] | tuple[str, ...]) -> list[str]:
+        cleaned: list[str] = []
+        for ch in channels or ():
+            if isinstance(ch, str) and ch.strip() and ch.strip() not in cleaned:
+                cleaned.append(ch.strip())
+            if len(cleaned) >= scope.MAX_ACTIVE_CHANNELS:
+                break
+        with self._state_lock:
+            self._scope_channels = cleaned
+        for c in list(self.clients):
+            self._need_history.add(c)
+        return list(cleaned)
 
     def _read_status_fields(self) -> dict:
         with self._state_lock:
             state = dict(self._pushed_state)
+            state["scope_channels"] = list(self._scope_channels)
         if callable(self.status_fn):
             res = self.status_fn()
             if isinstance(res, dict):
-                for key in ("status", "cop_baseline_mm", "cop_measuring", "running", "can_start"):
+                for key in (
+                    "status", "cop_baseline_mm", "cop_measuring", "running", "can_start",
+                    "can_load_protocol", "protocol_name", "protocol_path", "subject",
+                ):
                     if key in res:
                         state[key] = res[key]
             elif isinstance(res, str):
@@ -614,6 +720,12 @@ class DashboardServer:
             cop_measuring=bool(st.get("cop_measuring", False)),
             running=bool(st.get("running", False)),
             can_start=bool(st.get("can_start", False)),
+            can_load_protocol=bool(st.get("can_load_protocol", False)),
+            protocol_name=str(st.get("protocol_name") or self.protocol_name),
+            protocol_path=str(st.get("protocol_path") or self.protocol_path),
+            subject=st.get("subject"),
+            scope_registry=self.scope_registry,
+            scope_channels=st.get("scope_channels"),
             include_history=include_history,
         )
 
@@ -629,6 +741,45 @@ class DashboardServer:
             except Exception as e:
                 print(f"dashboard command {cmd!r} error: {type(e).__name__}: {e}", file=sys.stderr)
         return True
+
+    def handle_message(self, data: dict) -> bool:
+        """Dispatch a JSON message dict from WebSocket (basic commands + protocol/metadata/scope)."""
+        if not isinstance(data, dict):
+            return False
+        cmd = data.get("cmd")
+        if cmd in _SUPPORTED_COMMANDS:
+            return self.handle_command(cmd)
+        if cmd == "load_protocol":
+            path = data.get("path")
+            if isinstance(path, str) and path.strip() and callable(self.on_protocol_load):
+                try:
+                    self.on_protocol_load(path.strip())
+                except Exception as e:
+                    print(f"dashboard load_protocol error: {type(e).__name__}: {e}", file=sys.stderr)
+                return True
+            return False
+        if cmd == "set_metadata":
+            subj = data.get("subject")
+            if isinstance(subj, dict):
+                with self._state_lock:
+                    self._pushed_state["subject"] = dict(subj)
+                if callable(self.on_metadata):
+                    try:
+                        self.on_metadata(dict(subj))
+                    except Exception as e:
+                        print(f"dashboard set_metadata error: {type(e).__name__}: {e}", file=sys.stderr)
+                return True
+            return False
+        if cmd == "scope_set":
+            channels = data.get("channels")
+            if isinstance(channels, list):
+                self.set_scope_channels(channels)
+                return True
+            return False
+        if cmd == "scope_clear":
+            self.scope_registry.clear()
+            return True
+        return False
 
     def make_app(self):
         """Construct and return the Tornado Application (also usable directly in unit tests)."""
@@ -655,6 +806,30 @@ class DashboardServer:
                 self.set_header("Cache-Control", "no-store")
                 self.set_header("Content-Type", "application/json; charset=utf-8")
                 self.write(_dumps_json(srv.geometry()))
+
+        class ProtocolsHandler(tornado.web.RequestHandler):
+            def get(self):
+                self.set_header("Cache-Control", "no-store")
+                self.set_header("Content-Type", "application/json; charset=utf-8")
+                with srv._state_lock:
+                    pname = str(srv._pushed_state.get("protocol_name") or srv.protocol_name)
+                    ppath = str(srv._pushed_state.get("protocol_path") or srv.protocol_path)
+                self.write(_dumps_json({
+                    "protocols": srv.list_protocols() if srv.controls_enabled else [],
+                    "protocol_name": pname,
+                    "protocol_path": ppath,
+                }))
+
+        class ScopeCatalogHandler(tornado.web.RequestHandler):
+            def get(self):
+                self.set_header("Cache-Control", "no-store")
+                self.set_header("Content-Type", "application/json; charset=utf-8")
+                with srv._state_lock:
+                    sel = list(srv._scope_channels)
+                self.write(_dumps_json({
+                    "catalog": srv.scope_registry.catalog(),
+                    "selected": sel,
+                }))
 
         class NoIconHandler(tornado.web.RequestHandler):
             def get(self):
@@ -683,7 +858,7 @@ class DashboardServer:
                 except ValueError:
                     return
                 if isinstance(data, dict):
-                    srv.handle_command(data.get("cmd"))
+                    srv.handle_message(data)
 
             def on_close(self):
                 srv._on_client_close(self)
@@ -692,6 +867,8 @@ class DashboardServer:
         return tornado.web.Application([
             (r"/", IndexHandler),
             (r"/api/geometry", GeometryHandler),
+            (r"/api/protocols", ProtocolsHandler),
+            (r"/api/scope", ScopeCatalogHandler),
             (r"/favicon\.ico", NoIconHandler),
             (r"/web/(.*)", NoCacheStaticHandler, {"path": str(web_dir)}),
             (r"/ws", SocketHandler),
@@ -941,6 +1118,12 @@ class _SyntheticReceiver:
                 "ai10": mx_l / forces.GAINS[3],
                 "ai11": my_l / forces.GAINS[4],
                 "ai12": mz_l / forces.GAINS[5],
+                "ai13": 0.9 + 0.15 * math.sin(1.8 * t),
+                "ai14": 0.9 + 0.12 * math.cos(1.3 * t),
+                "ai15": 1.3 + 0.02 * math.sin(3.0 * t),
+                "ai16": 0.0,
+                "ao1": 5.0 if state in (1, 2, 3, 4) else 0.0,
+                "ao2": 5.0 if (state == 2 and t_state < 0.05) else 0.0,
             }
             for col_i, fname in enumerate(packet.FIELDS):
                 rows[i, col_i] = vals.get(fname, 0.0)

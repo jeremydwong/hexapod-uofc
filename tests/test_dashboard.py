@@ -6,6 +6,7 @@ import concurrent.futures
 import errno
 import json
 import math
+from pathlib import Path
 import queue
 import subprocess
 import sys
@@ -566,6 +567,153 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         # 5. close returns True from drain_commands
         push_from_thread("close")
         self.assertTrue(run_expt.drain_commands(cmd_q, session))
+
+    def test_scope_registry_and_dashboard_api_endpoints(self):
+        from uofc_hexa.expt import scope as scope_mod
+
+        # 1. Circular buffer wraparound & monotonic pointer
+        reg = scope_mod.ScopeRegistry(default_capacity=32)
+        reg.register("my_metric", unit="N", label="Inertial Correction")
+        for i in range(60):
+            reg.push("my_metric", i * 0.05, float(i) * 0.5)
+        buf = reg.get("my_metric")
+        self.assertIsNotNone(buf)
+        self.assertEqual(buf.written, 60)
+        self.assertEqual(buf.count, 32)
+        t_arr, v_arr = buf.snapshot()
+        self.assertEqual(len(t_arr), 32)
+        self.assertAlmostEqual(float(v_arr[0]), 28 * 0.5, places=6)
+        self.assertAlmostEqual(float(v_arr[-1]), 59 * 0.5, places=6)
+
+        # 2. Zero-overhead None when no channels selected; slices only requested channels when active
+        rx = dashboard._SyntheticReceiver(window_s=10.0)
+        rx.advance()
+        self.assertIsNone(reg.build_frame(rx, []))
+        frame = reg.build_frame(rx, ["sg:ao1", "sg:ai13", "py:my_metric"], window_s=10.0)
+        self.assertIsNotNone(frame)
+        self.assertEqual([tr["id"] for tr in frame["traces"]], ["sg:ao1", "sg:ai13", "py:my_metric"])
+        self.assertGreater(len(frame["traces"][2]["v"]), 5)
+
+        # 3. DashboardServer routes (/api/protocols, /api/scope) & WS message routing
+        loaded_paths: list[str] = []
+        meta_updates: list[dict] = []
+        srv = dashboard.DashboardServer(
+            rx,
+            controls_enabled=True,
+            protocol_name="demo_surge",
+            scope_registry=reg,
+            on_protocol_load=loaded_paths.append,
+            on_metadata=meta_updates.append,
+            open_window=False,
+            bind=False,
+        )
+        self.assertTrue(srv.handle_message({"cmd": "scope_set", "channels": ["sg:ao1", "py:my_metric"]}))
+        payload = srv.build_current_payload(include_history=True)
+        self.assertIsNotNone(payload["scope"])
+        self.assertEqual([t["id"] for t in payload["scope"]["traces"]], ["sg:ao1", "py:my_metric"])
+
+        self.assertTrue(srv.handle_message({"cmd": "scope_set", "channels": []}))
+        self.assertIsNone(srv.build_current_payload(include_history=True)["scope"])
+
+        self.assertTrue(srv.handle_message({
+            "cmd": "set_metadata",
+            "subject": {"name": "S01", "height_cm": 180.0, "leg_length_cm": 94.5},
+        }))
+        self.assertEqual(meta_updates[-1]["name"], "S01")
+
+        self.assertTrue(srv.handle_message({"cmd": "load_protocol", "path": "/tmp/foo.json"}))
+        self.assertEqual(loaded_paths, ["/tmp/foo.json"])
+
+        self.assertTrue(srv.handle_message({"cmd": "scope_clear"}))
+        self.assertEqual(buf.count, 0)
+
+        # Verify /api/protocols and /api/scope HTTP handlers directly (zero sockets)
+        app = srv.make_app()
+        code_p, _hdr_p, body_p = _dispatch_tornado_get(app, "/api/protocols")
+        self.assertEqual(code_p, 200)
+        j_proto = json.loads(body_p.decode("utf-8"))
+        self.assertIn("protocols", j_proto)
+        self.assertGreater(len(j_proto["protocols"]), 0)
+
+        code_s, _hdr_s, body_s = _dispatch_tornado_get(app, "/api/scope")
+        self.assertEqual(code_s, 200)
+        j_scope = json.loads(body_s.decode("utf-8"))
+        ids = {c["id"] for c in j_scope["catalog"]}
+        self.assertIn("sg:ao1", ids)
+        self.assertIn("sg:ao2", ids)
+        self.assertIn("sg:ai13", ids)
+        self.assertIn("py:my_metric", ids)
+
+    def test_protocol_reload_gating_subject_metadata_and_5s_countdown(self):
+        import tempfile
+        from uofc_hexa.expt.fsm import S_MOVETGT
+
+        # Default CoP countdown is now 5 s for solo testing
+        self.assertEqual(audio.CoPBaselineEstimator(audio=False).countdown_s, 5)
+        self.assertEqual(run_expt.parse_args([]).cop_countdown, 5)
+
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "proto_a.json"
+            p2 = Path(td) / "proto_b.json"
+            spec_a = {
+                "name": "proto_a",
+                "defaults": {"random_s": 0.5, "peak_speed_mm_s": 150, "thresh_seconds_cop_stable": 1.0,
+                             "cop_radius_mm": 30, "cop_sd_mm": 10, "max_wait_s": 3.0},
+                "trials": [{"axis": "surge", "distance_mm": 40}],
+            }
+            spec_b = {
+                "name": "proto_b",
+                "defaults": spec_a["defaults"],
+                "trials": [{"axis": "sway", "distance_mm": 30}, {"axis": "sway", "distance_mm": -30}],
+            }
+            p1.write_text(json.dumps(spec_a), encoding="utf-8")
+            p2.write_text(json.dumps(spec_b), encoding="utf-8")
+
+            _, trials_a, loaded_a = run_expt.protocol.load_full(p1)
+            vals = {f: 0.0 for f in packet.FIELDS}
+            vals.update({"magic": packet.MAGIC, "version": packet.VERSION, "state": float(S_IDLE)})
+            rx = SimpleNamespace(
+                last=packet.State(*[vals[f] for f in packet.FIELDS]),
+                bad=0,
+                sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)),
+            )
+            cmd = SimpleNamespace(start_flag=False)
+            tq: queue.SimpleQueue = queue.SimpleQueue()
+            subj_path = Path(td) / "subject.json"
+            session = run_expt.Session(
+                rx, cmd, trials_a, False, False,
+                protocol_name="proto_a", protocol_path=p1, protocol_spec=loaded_a,
+                trial_queue=tq, subject_out_path=subj_path,
+            )
+
+            # Allowed when IDLE: reload to proto_b
+            self.assertTrue(session.can_load_protocol())
+            ok, _ = session.reload_protocol(p2)
+            self.assertTrue(ok)
+            self.assertEqual(session.protocol_name, "proto_b")
+            self.assertEqual(len(session.trials), 2)
+            pushed = tq.get_nowait()
+            self.assertEqual(len(pushed), 2)
+
+            # Force-reload same file after editing on disk
+            spec_b["trials"].append({"axis": "surge", "distance_mm": -40})
+            p2.write_text(json.dumps(spec_b), encoding="utf-8")
+            ok_force, _ = session.reload_protocol(p2)
+            self.assertTrue(ok_force)
+            self.assertEqual(len(session.trials), 3)
+
+            # Blocked while running!
+            vals["state"] = float(S_MOVETGT)
+            rx.last = packet.State(*[vals[f] for f in packet.FIELDS])
+            self.assertFalse(session.can_load_protocol())
+            ok_blocked, _ = session.reload_protocol(p1)
+            self.assertFalse(ok_blocked)
+            self.assertEqual(session.protocol_name, "proto_b")
+
+            # Subject metadata normalization & persistence
+            saved = session.set_subject({"name": "  Jane Doe ", "height_cm": "172.4", "leg_length_cm": "89.5"})
+            self.assertEqual(saved, {"name": "Jane Doe", "height_cm": 172.4, "leg_length_cm": 89.5})
+            self.assertEqual(json.loads(subj_path.read_text(encoding="utf-8")), saved)
 
 
 if __name__ == "__main__":

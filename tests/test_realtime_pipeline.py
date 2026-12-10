@@ -400,6 +400,254 @@ class TestRealtimeStack(unittest.TestCase):
             self.assertTrue(recorder.cleanup_raw_dir(raw_dir))
             self.assertFalse(raw_dir.exists())
 
+    def test_packet_v2_backward_compat_and_v3_aux_dac_fields(self):
+        # v3 roundtrip with ai13..ai16 + ao1 + ao2
+        raw_v3 = packet.pack({
+            "magic": packet.MAGIC,
+            "version": packet.VERSION,
+            "seq": 42.0,
+            "t": 0.042,
+            "state": 2.0,
+            "ai13": 0.91,
+            "ai14": 0.89,
+            "ai15": 1.30,
+            "ai16": 0.02,
+            "ao1": 5.0,
+            "ao2": 5.0,
+        })
+        self.assertEqual(len(raw_v3), packet.SIZE)
+        st3 = packet.unpack(raw_v3)
+        self.assertIsNotNone(st3)
+        self.assertAlmostEqual(st3.ai13, 0.91, places=6)
+        self.assertAlmostEqual(st3.ai15, 1.30, places=6)
+        self.assertAlmostEqual(st3.ao1, 5.0, places=6)
+        self.assertAlmostEqual(st3.ao2, 5.0, places=6)
+
+        # Legacy v2 (312 B) unpack + in-place promote_raw
+        raw_v2 = packet.pack_v2({"seq": 7.0, "t": 0.007, "state": 1.0, "ai3": 0.4})
+        self.assertEqual(len(raw_v2), packet.SIZE_V2)
+        st2 = packet.unpack(raw_v2)
+        self.assertIsNotNone(st2)
+        self.assertAlmostEqual(st2.seq, 7.0)
+        self.assertAlmostEqual(st2.ai3, 0.4)
+        self.assertEqual(st2.ao1, 0.0)
+        self.assertEqual(st2.ai13, 0.0)
+
+        buf = bytearray(4096)
+        buf[:len(raw_v2)] = raw_v2
+        self.assertTrue(packet.promote_raw(buf, len(raw_v2)))
+        st2p = packet.unpack(bytes(buf[:packet.SIZE]))
+        self.assertIsNotNone(st2p)
+        self.assertEqual(int(st2p.version), packet.VERSION)
+        self.assertAlmostEqual(st2p.ai3, 0.4)
+        self.assertEqual(st2p.ao1, 0.0)
+
+    def test_session_log_tee_captures_stdout_stderr(self):
+        from uofc_hexa.expt import run_expt
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "test_run.log"
+            with run_expt._SessionLogTee(log_path):
+                print("hello stdout line")
+                print("hello stderr line", file=sys.stderr)
+            text = log_path.read_text(encoding="utf-8")
+            self.assertIn("hello stdout line", text)
+            self.assertIn("hello stderr line", text)
+            self.assertIn("log started", text)
+            self.assertIn("log closed", text)
+
+    def test_live_web_dashboard_reload_metadata_and_scope_smoke(self):
+        """Full live smoke test: emulator + run_expt --ui web + HTTP/WS reload, metadata, scope, export."""
+        import asyncio
+        import urllib.request
+        from tornado.websocket import websocket_connect
+
+        try:
+            state_port = _free_udp_port()
+            cmd_port = _free_udp_port()
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.sendto(b"x", ("127.0.0.1", state_port))
+            finally:
+                probe.close()
+        except PermissionError:
+            self.skipTest("Loopback UDP send blocked by sandbox environment")
+
+        # Pick an unused TCP port for dashboard
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tsock:
+            tsock.bind(("127.0.0.1", 0))
+            dash_port = tsock.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            proto_a = td_path / "smoke_a.json"
+            proto_b = td_path / "smoke_b.json"
+            out_dir = td_path / "out"
+            proto_a.write_text(json.dumps({
+                "name": "smoke_a",
+                "defaults": {"random_s": 0.4, "peak_speed_mm_s": 250, "thresh_seconds_cop_stable": 0.4,
+                             "cop_radius_mm": 60, "cop_sd_mm": 25, "max_wait_s": 1.0},
+                "trials": [{"axis": "surge", "distance_mm": 40}],
+            }), encoding="utf-8")
+            proto_b.write_text(json.dumps({
+                "name": "smoke_b",
+                "defaults": {"random_s": 0.3, "peak_speed_mm_s": 250, "thresh_seconds_cop_stable": 0.3,
+                             "cop_radius_mm": 60, "cop_sd_mm": 25, "max_wait_s": 1.0},
+                "trials": [{"axis": "sway", "distance_mm": 35}, {"axis": "surge", "distance_mm": -35}],
+            }), encoding="utf-8")
+
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "rig")
+            emu = subprocess.Popen(
+                [sys.executable, "-m", "uofc_hexa.expt.emulator",
+                 "--host", "127.0.0.1", "--port", str(state_port), "--cmd-port", str(cmd_port),
+                 "--fz", "700", "--speed", "1.0"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            runner = subprocess.Popen(
+                [sys.executable, "-m", "uofc_hexa.expt.run_expt",
+                 "--protocol", str(proto_a),
+                 "--target", "127.0.0.1",
+                 "--port", str(state_port),
+                 "--cmd-port", str(cmd_port),
+                 "--dashboard-port", str(dash_port),
+                 "--ui", "web",
+                 "--no-browser",
+                 "--mock-hexapod",
+                 "--out", str(out_dir)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            async def _exercise_dashboard():
+                base = f"http://127.0.0.1:{dash_port}"
+                # Wait for HTTP dashboard to come up
+                deadline = time.perf_counter() + 20.0
+                geom_data = None
+                while time.perf_counter() < deadline:
+                    try:
+                        with urllib.request.urlopen(f"{base}/api/geometry", timeout=1.0) as r:
+                            geom_data = json.loads(r.read().decode("utf-8"))
+                            break
+                    except Exception:
+                        await asyncio.sleep(0.15)
+                self.assertIsNotNone(geom_data, "Dashboard HTTP server did not start")
+                self.assertEqual(geom_data["protocol_name"], "smoke_a")
+
+                with urllib.request.urlopen(f"{base}/api/protocols", timeout=2.0) as r:
+                    pinfo = json.loads(r.read().decode("utf-8"))
+                pnames = {p["name"] for p in pinfo["protocols"]}
+                self.assertIn("smoke_a", pnames)
+                self.assertIn("smoke_b", pnames)
+
+                ws = await websocket_connect(f"ws://127.0.0.1:{dash_port}/ws")
+                try:
+                    # 1. Set subject metadata
+                    await ws.write_message(json.dumps({
+                        "cmd": "set_metadata",
+                        "subject": {"name": "P01_smoke", "height_cm": 176.5, "leg_length_cm": 91.2},
+                    }))
+                    # 2. Enable Scope for DAC 1, DAC 2, Aux AI 13, and Python custom variable
+                    await ws.write_message(json.dumps({
+                        "cmd": "scope_set",
+                        "channels": ["sg:ao1", "sg:ao2", "sg:ai13", "py:dac1_expected_v"],
+                    }))
+                    # 3. Hot-reload protocol from smoke_a -> smoke_b while IDLE
+                    await ws.write_message(json.dumps({
+                        "cmd": "load_protocol",
+                        "path": str(proto_b),
+                    }))
+
+                    reloaded_ok = False
+                    scope_seen = False
+                    t_wait = time.perf_counter()
+                    while time.perf_counter() - t_wait < 12.0:
+                        raw_msg = await asyncio.wait_for(ws.read_message(), timeout=3.0)
+                        frame = json.loads(raw_msg)
+                        summ = frame.get("summary") or {}
+                        if (summ.get("protocol_name") == "smoke_b"
+                                and summ.get("n_trials") == 2
+                                and summ.get("n_loaded") == 2
+                                and summ.get("can_start")):
+                            reloaded_ok = True
+                        sc = frame.get("scope")
+                        if sc and len(sc.get("traces", [])) == 4:
+                            by_id = {tr["id"]: tr for tr in sc["traces"]}
+                            if by_id["sg:ai13"]["last"] is not None and by_id["py:dac1_expected_v"]["last"] is not None:
+                                scope_seen = True
+                        if reloaded_ok and scope_seen:
+                            break
+                    self.assertTrue(reloaded_ok, "Protocol hot-reload to smoke_b did not complete")
+                    self.assertTrue(scope_seen, "Live Scope did not stream Speedgoat + Python channels")
+
+                    # 4. Start run -> verify can_load_protocol locks False AND ao1 rises to 5.0 V in Scope!
+                    await ws.write_message(json.dumps({"cmd": "start"}))
+                    saw_running_lock = False
+                    saw_ao1_high = False
+                    t_wait = time.perf_counter()
+                    while time.perf_counter() - t_wait < 10.0:
+                        raw_msg = await asyncio.wait_for(ws.read_message(), timeout=3.0)
+                        frame = json.loads(raw_msg)
+                        summ = frame.get("summary") or {}
+                        if summ.get("running") and not summ.get("can_load_protocol"):
+                            saw_running_lock = True
+                        sc = frame.get("scope")
+                        if sc:
+                            for tr in sc.get("traces", []):
+                                if tr["id"] == "sg:ao1" and tr["max"] is not None and tr["max"] >= 4.5:
+                                    saw_ao1_high = True
+                        if saw_running_lock and saw_ao1_high:
+                            break
+                    self.assertTrue(saw_running_lock, "Protocol dropdown was not locked while running")
+                    self.assertTrue(saw_ao1_high, "DAC 1 (sg:ao1) did not rise to +5 V during run")
+
+                    # 5. Stop & close cleanly
+                    await ws.write_message(json.dumps({"cmd": "stop"}))
+                    await asyncio.sleep(0.3)
+                    await ws.write_message(json.dumps({"cmd": "close"}))
+                finally:
+                    ws.close()
+
+            try:
+                asyncio.run(_exercise_dashboard())
+                runner_out, runner_err = runner.communicate(timeout=30.0)
+            finally:
+                if runner.poll() is None:
+                    runner.terminate()
+                    runner.wait(timeout=5.0)
+                emu.terminate()
+                try:
+                    emu.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    emu.kill()
+                    emu.wait(timeout=2.0)
+
+            self.assertEqual(runner.returncode, 0, f"run_expt failed:\n{runner_out}\n{runner_err}")
+
+            # Verify .log file + .npz metadata & v3 fields
+            log_files = list(out_dir.glob("*.log"))
+            self.assertEqual(len(log_files), 1, f"Expected 1 log file, got {log_files}")
+            log_txt = log_files[0].read_text(encoding="utf-8")
+            self.assertIn("Protocol reloaded: smoke_b", log_txt)
+
+            npz_files = list(out_dir.glob("smoke_b_*.npz"))
+            self.assertEqual(len(npz_files), 1, f"Expected smoke_b_*.npz, got {list(out_dir.glob('*'))}")
+            with np.load(npz_files[0], allow_pickle=False) as z:
+                meta = json.loads(str(z["meta_json"]))
+                self.assertEqual(meta["subject"], {"name": "P01_smoke", "height_cm": 176.5, "leg_length_cm": 91.2})
+                self.assertEqual([p["name"] for p in meta["protocol_history"]], ["smoke_a", "smoke_b"])
+                fields = list(z["fields"])
+                self.assertIn("ao1", fields)
+                self.assertIn("ao2", fields)
+                self.assertIn("ai13", fields)
+                ao1_col = z["data"][:, fields.index("ao1")]
+                self.assertGreaterEqual(float(np.max(ao1_col)), 4.9)
+
 
 if __name__ == "__main__":
     unittest.main()

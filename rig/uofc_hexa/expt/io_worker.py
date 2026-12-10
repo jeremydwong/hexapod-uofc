@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 from pathlib import Path
+import queue
 import socket
 import struct
 import threading
@@ -48,23 +49,52 @@ def _commander_loop(
     shutdown_timeout_s: float,
     shared: dict[str, Any],
     abort_event: threading.Event,
+    trial_queue: Any = None,
 ) -> None:
-    """100 Hz UDP commander: heartbeat + trial table upload + safe shutdown."""
+    """100 Hz UDP commander: heartbeat + trial table upload + hot-reload + safe shutdown."""
     addr = (target_ip, int(cmd_port))
     period = 1.0 / max(1.0, float(cmd_rate_hz))
-    n_trials = len(trials)
+    cur_trials = list(trials)
+    n_trials = len(cur_trials)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     seq = 0
     row = 0
+    reset_ticks = 0  # briefly send n_trials=0 on hot-reload so Speedgoat clears old rows cleanly
     next_t = time.perf_counter()
 
+    def _poll_trial_reload() -> None:
+        nonlocal cur_trials, n_trials, row, reset_ticks
+        if trial_queue is None:
+            return
+        latest = None
+        while True:
+            try:
+                latest = trial_queue.get_nowait()
+            except queue.Empty:
+                break
+            except Exception:
+                break
+        if latest is not None and len(latest) > 0:
+            cur_trials = list(latest)
+            n_trials = len(cur_trials)
+            bus.n_trials = n_trials
+            row = 0
+            reset_ticks = 3  # 30 ms of n_trials=0 forces host_rx.m to zero its table even if n is unchanged
+
     def _send_one(start_flag: bool) -> None:
-        nonlocal seq, row
+        nonlocal seq, row, reset_ticks
+        if not start_flag:
+            _poll_trial_reload()
         if start_flag:
             data = command.pack(seq, True, n_trials)
-        else:
-            data = command.pack(seq, False, n_trials, row + 1, trials[row])
+        elif reset_ticks > 0:
+            reset_ticks -= 1
+            data = command.pack(seq, False, 0)
+        elif n_trials > 0:
+            data = command.pack(seq, False, n_trials, row + 1, cur_trials[row])
             row = (row + 1) % n_trials
+        else:
+            data = command.pack(seq, False, 0)
         try:
             sock.sendto(data, addr)
             seq += 1
@@ -123,6 +153,7 @@ def run_io_worker(
     shutdown_timeout_s: float = 20.0,
     rt_info_path: str | None = None,
     disable_gc: bool = True,
+    trial_queue: Any = None,
 ) -> None:
     """Target function for the isolated IO process (safe under multiprocessing 'spawn')."""
     bus = ShmBus.attach(shm_name, ring_capacity=ring_capacity)
@@ -172,6 +203,7 @@ def run_io_worker(
                         shutdown_timeout_s,
                         shared,
                         abort_cmd,
+                        trial_queue,
                     ),
                     name="io-commander",
                     daemon=True,
@@ -226,7 +258,7 @@ def run_io_worker(
                         break
                     continue
 
-                if n != packet.SIZE:
+                if not packet.promote_raw(buf, n):
                     bad += 1
                     bus.write_state(
                         None,
@@ -242,22 +274,7 @@ def run_io_worker(
                     )
                     continue
 
-                magic, version, seq, _sg_t, sg_state = _PKT_HDR_UNPACK(buf, 0)
-                if magic != packet.MAGIC or int(version) != packet.VERSION:
-                    bad += 1
-                    bus.write_state(
-                        None,
-                        host_mono_s=time.monotonic(),
-                        received=received,
-                        lost=lost,
-                        bad=bad,
-                        rate_hz=rate_hz,
-                        max_gap_ms=max_gap_ms,
-                        seq_gaps=seq_gaps,
-                        cmd_sent=shared["cmd_sent"],
-                        io_alive=1,
-                    )
-                    continue
+                _magic, _version, seq, _sg_t, sg_state = _PKT_HDR_UNPACK(buf, 0)
 
                 now_mono = time.monotonic()
                 if last_pkt_mono is not None:
@@ -336,6 +353,7 @@ def start_io_worker(
     shutdown_timeout_s: float = 20.0,
     rt_info_path: str | Path | None = None,
     disable_gc: bool = True,
+    trial_queue: Any = None,
 ) -> mp.Process:
     """Spawn the isolated IO worker process using the cross-platform 'spawn' context."""
     ctx = mp.get_context("spawn")
@@ -355,6 +373,7 @@ def start_io_worker(
             "shutdown_timeout_s": float(shutdown_timeout_s),
             "rt_info_path": None if rt_info_path is None else str(rt_info_path),
             "disable_gc": bool(disable_gc),
+            "trial_queue": trial_queue,
         },
     )
     proc.start()

@@ -110,12 +110,12 @@ def play_chime(notes: list[tuple[float, int, float]] | None = None) -> None:
 
 
 class CoPBaselineEstimator:
-    """Non-blocking GUI state machine: audio countdown (3..2..1..GO) -> 1 kHz CoP baseline estimate.
+    """Non-blocking GUI state machine: audio countdown (5..4..3..2..1..GO) -> 1 kHz CoP baseline estimate.
 
     Polled from the GUI frame timer (`poll(rx)`) so it never blocks plotting or worker processes.
     """
 
-    def __init__(self, countdown_s: int = 3, measure_s: float = 3.0, audio: bool = True):
+    def __init__(self, countdown_s: int = 5, measure_s: float = 3.0, audio: bool = True):
         self.countdown_s = max(0, int(countdown_s))
         self.measure_s = max(0.5, float(measure_s))
         self.audio = bool(audio)

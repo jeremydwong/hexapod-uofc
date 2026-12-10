@@ -672,6 +672,227 @@ body {
   color: #cbd5e1;
 }
 
+/* ==================== Session Metadata & Scope Bar ==================== */
+
+#session-bar {
+  flex: 0 0 34px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 10px;
+  background: #0f1722;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.session-bar-left,
+.session-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.session-bar-left {
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.session-bar-right {
+  flex: 0 0 auto;
+}
+
+.meta-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.meta-lbl {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.meta-unit {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.meta-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.meta-select,
+.meta-input,
+.scope-select {
+  height: 23px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: #141e2b;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  user-select: text;
+  outline: none;
+}
+
+.meta-select:focus,
+.meta-input:focus,
+.scope-select:focus {
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.30);
+}
+
+.meta-select:disabled,
+.btn-mini:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.meta-select {
+  max-width: 310px;
+  min-width: 170px;
+}
+
+.meta-input-name {
+  width: 120px;
+}
+
+.meta-input-num {
+  width: 68px;
+  text-align: right;
+}
+
+.btn-reload {
+  height: 23px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+
+.btn-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: rgba(56, 189, 248, 0.10);
+  color: #cbd5e1;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-scope:hover {
+  border-color: var(--accent-blue);
+  background: rgba(56, 189, 248, 0.22);
+  color: #ffffff;
+}
+
+.btn-scope.active {
+  border-color: var(--accent-blue);
+  background: rgba(56, 189, 248, 0.28);
+  color: #ffffff;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.22);
+}
+
+.scope-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #64748b;
+}
+
+.btn-scope.active .scope-dot {
+  background: #38bdf8;
+}
+
+/* ==================== Optional Live Scope Drawer ==================== */
+
+.scope-panel {
+  flex: 0 0 215px;
+  height: 215px;
+  margin: 0 6px 6px 6px;
+}
+
+.scope-hdr {
+  flex: 0 0 28px;
+  height: 28px;
+  gap: 8px;
+}
+
+.scope-selectors {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.scope-ch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.scope-select {
+  height: 20px;
+  font-size: 10.5px;
+  max-width: 210px;
+}
+
+.scope-ylim {
+  max-width: 150px;
+}
+
+.scope-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.scope-readouts {
+  flex: 0 0 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 10px;
+  background: #0e151e;
+  border-bottom: 1px solid rgba(36, 51, 68, 0.7);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.scope-ro-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.scope-canvas-wrap {
+  flex: 1 1 auto;
+}
+
 /* ==================== Responsive Breakpoints ==================== */
 
 @media (max-width: 1440px) {

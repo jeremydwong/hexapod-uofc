@@ -34,7 +34,7 @@ if nargin < 1
 end
 
 n_steps = size(cmds, 2) * 10;
-out = zeros(312, n_steps, 'uint8');
+out = zeros(360, n_steps, 'uint8');
 log = zeros(n_steps, 8);                  % t state trial n_loaded n_rejected start sync_gate sync_pulse
 rejected_seen = false;
 for i = 1:n_steps
@@ -46,21 +46,23 @@ for i = 1:n_steps
     end
     [start, host_ok, TTt, n_trials, n_loaded, table_sum, cmd_seq, n_rejected] = host_rx(t, data, len, P);
     rejected_seen = rejected_seen || n_rejected > 0;
-    volts = zeros(12, 1);
-    cop_from_plates(volts, cal.C1, cal.C2, cal.origin_mm, cal.dz_mm, 0, P);   % unloaded: no CoP,
+    volts = [zeros(12, 1); 0.9; 0.9; 1.3; 0.0];
+    [~, ~, volts_z] = cop_from_plates(volts, cal.C1, cal.C2, cal.origin_mm, cal.dz_mm, 0, P);   % unloaded: no CoP,
     cop_xy = [0 20]; fz = 700;             % use a synthetic, steady participant instead
     [sp, state, trial, t_state, stable_s, cop_sd, center, events, radius, sd_thr, stable_need] = ...
         fsm_expt(t, start, host_ok, cop_xy, fz, TTt, n_trials, cal.min_fz_N, cal.noise_floor_N, P);
     [sync_gate_v, sync_pulse_v] = sync_ttl(state, events, P);
     out(:, i) = pack_state(t, state, trial, sp, cop_xy, cop_sd, stable_s, fz, events, t_state, center, ...
-        radius, sd_thr, stable_need, n_trials, n_loaded, table_sum, host_ok, cmd_seq, n_rejected, volts, P);
+        radius, sd_thr, stable_need, n_trials, n_loaded, table_sum, host_ok, cmd_seq, n_rejected, ...
+        volts_z, volts, sync_gate_v, sync_pulse_v, P);
     log(i, :) = [t state trial n_loaded n_rejected start sync_gate_v sync_pulse_v];
 end
 
 v = typecast(out(:, end), 'double');
 fprintf('Final: state %d, trial %d, table %d/%d, rejected %d, table_sum %.10g, host_ok %d\n', ...
     v(5), v(6), v(23), v(22), v(27), v(24), v(25));
-assert(numel(v) == 39 && v(1) == P.magic && v(2) == P.version, 'bad state packet');
+assert(numel(v) == 45 && v(1) == P.magic && v(2) == P.version, 'bad state packet');
+assert(abs(v(40) - 0.9) < 1e-9 && abs(v(42) - 1.3) < 1e-9, 'raw aux ai13..ai16 not preserved');
 if nargin < 1
     assert(rejected_seen, 'the bad row was not rejected');
     assert(v(5) == 5, 'trial list did not finish (state %d)', v(5));

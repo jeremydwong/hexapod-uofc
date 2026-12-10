@@ -63,7 +63,7 @@ git pull
 uv sync
 ```
 
-- **Windows:** open an **Administrator PowerShell** and run `.\stop_ms_processes.bat` first so `ForceSeatPM.exe` / `MotionSystems Com64` / `AppWatcher64` do not hold ownership of USB (our tools also warn immediately if any of them are running). `ForceSeatDI64.dll` is auto-discovered under `~/Documents/MotionSystems/ForceSeatDI_*` (or set `$env:FORCESEATDI_LIBRARY`).
+- **Windows one-click launcher:** double-click `launch_hexapod_expt.bat` (repo root) — or run `.\create_desktop_shortcut.ps1` once in PowerShell to create a **Hexapod Experiment** Desktop shortcut. It checks for `ForceSeatPM.exe` / `MotionSystems Com64` / `AppWatcher64` and stops them in the background without delaying startup (no UAC prompt if already stopped), keeps a live console open for stdout/errors, and `hexapod-expt-run` automatically duplicates all terminal logs + crash tracebacks to `<out_dir>\<run>.log`. (You can still run `.\stop_ms_processes.bat` manually at any time.) `ForceSeatDI64.dll` is auto-discovered under `~/Documents/MotionSystems/ForceSeatDI_*` (or set `$env:FORCESEATDI_LIBRARY`).
 - **Linux:** copy `ForceSeatDI64.LinuxPC.so` (or `ForceSeatDI64.so`) to the repo root or `/usr/local/lib`, or export `FORCESEATDI_LIBRARY=/path/to/ForceSeatDI64.LinuxPC.so`.
 - **Speedgoat auto-boot (skip `--start-target`):** in MATLAB on the Speedgoat PC, run `cd rig/speedgoat; install_startup_expt` once (plates empty). Simply running `setStartupApp(tg, 'expt_rt')` without `install(tg, 'expt_rt.mldatx')` does not persist across reboots; `install_startup_expt` installs to the Speedgoat SSD, sets the startup app, and verifies `getStartupApp(tg)`.
 
@@ -117,7 +117,11 @@ uv run hexapod-expt-protocol show quick_pilot.json
 
 Both `hexapod-expt-run` and `hexapod-live` now default to a **unified single-window web dashboard** (`--ui web`, served locally on `http://127.0.0.1:7070/` in a frameless Edge/Chrome `--app` window) combining the top-down CoP plot, live Three.js 3D hexapod view, plate forces/moments, FSM/setpoint/SD/stability plots, a prominent `0xB2` KNEEL yellow-button banner, and single-click experiment controls in one 60 fps window:
 
-- **Keyboard shortcuts** (in `hexapod-expt-run`): `M` = **Measure CoP**, `Space` = **Start** (when idle) / **Stop** (when running or measuring). Click **Quit** (or press `Ctrl+C` in the terminal) to finish cleanly and park.
+- **Keyboard shortcuts** (in `hexapod-expt-run`): `M` = **Measure CoP** (5 s audio countdown by default for solo testing, override with `--cop-countdown`), `Space` = **Start** (when idle) / **Stop** (when running or measuring). Click **Quit** (or press `Ctrl+C` in the terminal) to finish cleanly and park.
+- **Session bar (Protocol dropdown, Subject metadata, Live Scope):**
+  - **Protocol dropdown + Reload:** switch or force-reload any protocol JSON from `<Documents>/hexapod` or `experiments/` without restarting the app or re-lifting the platform (automatically locked while a protocol is running; unlocked when idle or done).
+  - **Subject metadata:** enter **Subject name**, **Height (cm)**, and **Leg length (cm)** live in the UI — saved automatically into `meta_json["subject"]` of the exported `.npz`.
+  - **Optional Live Scope (`Scope` button):** toggle a lightweight 4-trace live oscilloscope (zero overhead when closed) to plot Speedgoat DAC outputs (`sg:ao1` Delsys trigger gate, `sg:ao2` onset pulse), raw aux/accelerometer inputs (`sg:ai13`–`sg:ai16`), force-plate AI/FSM variables, or custom Python intermediate variables pushed via `ScopeRegistry.push(name, t, value)` (`rig/uofc_hexa/expt/scope.py`). Note: `sg:ao1`/`sg:ao2`/`sg:ai13..ai16` require rebuilding `expt_rt` on the Speedgoat (v3 packet, 360 B); legacy v2 Speedgoat packets (312 B) remain seamlessly supported.
 - **Read-only monitor:** `uv run hexapod-live` (or `uv run hexapod-live --pose`) opens the same unified dashboard in read-only mode (`--snapshot out.png` remains headless).
 - **Options & fallback:** pass `--ui matplotlib` (or `--matplotlib`) to use the legacy Matplotlib window + optional separate `--scene` 3D view; pass `--dashboard-port <port>`, `--no-browser`, or `--window-mode pywebview` (when `pywebview` is installed) to customize the web dashboard window.
 

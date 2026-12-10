@@ -127,23 +127,78 @@ def default_data_dir() -> Path:
     return _resolve_documents_dir() / "hexapod-data-shortterm"
 
 
+def builtin_protocol_dir() -> Path:
+    """Return the repo's bundled experiments directory (`<repo>/experiments`)."""
+    return Path(__file__).resolve().parents[3] / "experiments"
+
+
 def resolve_protocol_path(path: str | Path) -> Path:
-    """Resolve a protocol path directly or relative to <User Documents>/hexapod."""
+    """Resolve a protocol path directly, in <User Documents>/hexapod, or in rig/experiments."""
     p = Path(path)
     if p.exists():
         return p
     p_exp = p.expanduser()
     if p_exp.exists():
         return p_exp
-    base = default_protocol_dir(create=False)
-    cand = base / p
-    if cand.exists():
-        return cand
-    if not p.suffix:
-        cand_json = base / f"{p}.json"
-        if cand_json.exists():
-            return cand_json
+    for base in (default_protocol_dir(create=False), builtin_protocol_dir(), builtin_protocol_dir().parent):
+        cand = base / p
+        if cand.exists():
+            return cand
+        if not p.suffix:
+            cand_json = base / f"{p}.json"
+            if cand_json.exists():
+                return cand_json
     return p
+
+
+def list_available_protocols(extra_dirs: list[Path | str] | None = None) -> list[dict]:
+    """Discover valid protocol JSON files across <Documents>/hexapod, rig/experiments, and extra dirs.
+
+    Returns a sorted, deduplicated list of dicts:
+        {"path": str, "filename": str, "name": str, "n_trials": int, "source": "user"|"builtin"|"local", "label": str}
+    """
+    dirs: list[tuple[Path, str]] = []
+    user_dir = default_protocol_dir(create=False)
+    builtin_dir = builtin_protocol_dir()
+    dirs.append((user_dir, "user"))
+    dirs.append((builtin_dir, "builtin"))
+    for d in extra_dirs or ():
+        dp = Path(d)
+        if dp.is_file():
+            dp = dp.parent
+        dirs.append((dp, "local"))
+
+    seen: set[Path] = set()
+    items: list[dict] = []
+    for folder, source in dirs:
+        if not folder.is_dir():
+            continue
+        try:
+            files = sorted(folder.glob("*.json"), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for fpath in files:
+            try:
+                resolved = fpath.resolve()
+            except OSError:
+                resolved = fpath
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            try:
+                name, trials, _ = load_full(resolved)
+            except Exception:
+                continue
+            tag = "Documents/hexapod" if source == "user" else ("experiments" if source == "builtin" else folder.name)
+            items.append({
+                "path": str(resolved),
+                "filename": resolved.name,
+                "name": name,
+                "n_trials": len(trials),
+                "source": source,
+                "label": f"{resolved.name} ({len(trials)} trials) [{tag}]",
+            })
+    return items
 
 
 def sanitize_filename(text: str, fallback: str = "protocol") -> str:

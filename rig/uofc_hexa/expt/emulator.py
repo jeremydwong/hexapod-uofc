@@ -23,9 +23,11 @@ import time
 import numpy as np
 
 from uofc_hexa.expt import command, packet
-from uofc_hexa.expt.fsm import FsmExpt, load_trials
+from uofc_hexa.expt.fsm import FsmExpt, S_HOMED, S_MOVETGT, S_RETURN, S_WAIT_COP, load_trials
 
 DT = 0.001
+TTL_HIGH_V = 5.0
+TTL_PULSE_STEPS = 50  # 50 ms at 1 kHz (matches sync_ttl.m)
 
 
 def main():
@@ -54,6 +56,9 @@ def main():
     stance = np.array([0.0, 20.0])  # where this participant stands, mm (plate frame)
     sway, settled = np.zeros(2), np.zeros(2)
     tau_sway = 0.8
+    prev_sp = np.zeros(2)
+    prev_vel = np.zeros(2)
+    pulse_rem = 0
     seq, t, wall0 = 0, 0.0, time.perf_counter()
     mode = f"standalone, {len(standalone)} trials" if standalone else f"waiting for host commands on UDP {args.cmd_port}"
     print(f"Emulating the Speedgoat ({mode}) -> {args.host}:{args.port} at 1 kHz. Ctrl-C to stop.")
@@ -80,6 +85,10 @@ def main():
                 # quiet stance sway (OU process), then the response to platform displacement
                 sway += -sway * DT / tau_sway + args.sway_sd * np.sqrt(2 * DT / tau_sway) * rng.standard_normal(2)
                 platform = fsm.sp_last[:2]  # [sway, surge]
+                vel = (platform - prev_sp) / DT  # mm/s
+                acc_m_s2 = ((vel - prev_vel) / DT) / 1000.0
+                prev_sp = platform.copy()
+                prev_vel = vel.copy()
                 settled += (platform - settled) * DT / args.recover_s
                 cop = stance + sway - args.gain * (platform - settled)
                 out = fsm.step(t, start=h["start"], host_ok=h["host_ok"], cop_xy=cop, fz_total=args.fz,
@@ -90,6 +99,21 @@ def main():
                 ai[2] += 0.35 + 0.002 * (cop[1] - stance[1])  # Fz-ish channels, as if plates were wired
                 ai[8] += 0.35 - 0.002 * (cop[1] - stance[1])
                 out.update({f"ai{i + 1}": v for i, v in enumerate(ai)})
+                # Aux analog inputs ai13..ai16 (e.g. ADXL354: 0.9 V mid-scale, 0.4 V/g, Z = +1 g)
+                out["ai13"] = 0.9 + 0.4 * (acc_m_s2[0] / 9.80665) + 0.001 * float(rng.standard_normal())
+                out["ai14"] = 0.9 + 0.4 * (acc_m_s2[1] / 9.80665) + 0.001 * float(rng.standard_normal())
+                out["ai15"] = 0.9 + 0.4 * 1.0 + 0.001 * float(rng.standard_normal())
+                out["ai16"] = 0.001 * float(rng.standard_normal())
+                # Hardware TTL DAC outputs (mirrors rig/speedgoat/sync_ttl.m)
+                st_code = int(out["state"])
+                out["ao1"] = TTL_HIGH_V if st_code in (S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN) else 0.0
+                if int(out["events"]) & 1:
+                    pulse_rem = TTL_PULSE_STEPS
+                if pulse_rem > 0:
+                    out["ao2"] = TTL_HIGH_V
+                    pulse_rem -= 1
+                else:
+                    out["ao2"] = 0.0
                 sock.sendto(packet.pack(out), (args.host, args.port))
                 if out["events"]:
                     names = [n for bit, n in packet.EVENTS.items() if int(out["events"]) & bit]

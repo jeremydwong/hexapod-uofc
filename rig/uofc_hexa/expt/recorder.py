@@ -28,9 +28,9 @@ STREAM_MAGIC = b"HXSTRM01"
 STREAM_VERSION = 1
 _HDR_LEN_STRUCT = struct.Struct("<I")
 
-STATE_REC_FIELDS = ["host_t"] + list(packet.FIELDS)  # 40 float64 = 320 B
+STATE_REC_FIELDS = ["host_t"] + list(packet.FIELDS)  # 46 float64 = 368 B (v3)
 STATE_REC_DTYPE = np.dtype([(f, "<f8") for f in STATE_REC_FIELDS])
-assert STATE_REC_DTYPE.itemsize == 320
+assert STATE_REC_DTYPE.itemsize == 8 + packet.SIZE
 
 RELAY_REC_FIELDS = ["sg_seq"] + list(relay.FIELDS)  # 18 float64 = 144 B
 RELAY_REC_DTYPE = np.dtype([(f, "<f8") for f in RELAY_REC_FIELDS])
@@ -451,9 +451,11 @@ def _struct_to_2d(arr: np.ndarray, field_names: list[str]) -> np.ndarray:
     n = len(arr)
     if n == 0:
         return np.zeros((0, len(field_names)), dtype=float)
-    out = np.empty((n, len(field_names)), dtype=float)
+    present = set(arr.dtype.names or ())
+    out = np.zeros((n, len(field_names)), dtype=float)
     for j, name in enumerate(field_names):
-        out[:, j] = arr[name]
+        if name in present:
+            out[:, j] = arr[name]
     return out
 
 
@@ -571,13 +573,14 @@ def _save_compact_npz(
         -1,
     ).astype(np.int16)
 
+    fields_out = list(packet.FIELDS[:data.shape[1]]) if (data.ndim == 2 and data.shape[1] <= len(packet.FIELDS)) else list(packet.FIELDS)
     np.savez_compressed(
         out_path,
         t=t_f64,
         seq=seq_f64,
         host_t=np.asarray(host_t, dtype=np.float64),
         data=np.asarray(data, dtype=np.float32),
-        fields=np.array(packet.FIELDS),
+        fields=np.array(fields_out),
         cop_mm=np.asarray(cop_mm, dtype=np.float32),
         relay=np.asarray(relay_data, dtype=np.float32),
         relay_fields=np.array(relay.FIELDS),
@@ -598,6 +601,8 @@ def export_session(
     relay_bin: str | Path | None = None,
     protocol_spec: dict[str, Any] | None = None,
     rt_info: dict[str, Any] | None = None,
+    subject: dict[str, Any] | None = None,
+    extra_meta: dict[str, Any] | None = None,
     export_csv: bool = False,
     trim_idle: bool = True,
     pre_pad_s: float = 5.0,
@@ -644,16 +649,19 @@ def export_session(
     aligned = _align_relay_to_1khz(sg_t_grid, relay_data)
 
     out_path = Path(out_npz)
-    meta = {
+    meta: dict[str, Any] = {
         "name": name,
         "format_version": 2,
         "exported_utc": datetime.now(timezone.utc).isoformat(),
         "stats": stats,
         "protocol": protocol_spec,
+        "subject": subject or {},
         "rt_info": rt_info,
         "state_bin": str(state_path),
         "relay_bin": str(relay_path) if relay_path is not None else None,
     }
+    if extra_meta:
+        meta.update(extra_meta)
     _save_compact_npz(
         out_path,
         data=data,

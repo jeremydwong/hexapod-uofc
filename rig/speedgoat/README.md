@@ -11,9 +11,9 @@ hexapod-expt-run --- UDP 25001, 100 Hz ---------->  host_rx: heartbeat, Start, t
   protocol JSON      112 B: seq, start, row k            | table + start + host_ok
                                                          v
   live plot  <------ UDP 25000, 1 kHz ------------  fsm_expt <-- cop_from_plates <-- IO324 AI
-  + .npz record      312 B: state, CoP, table echo,      |
-                     12 analog volts                 pack_state --> UDP Send
-                                                     file log (authoritative record)
+  + .npz record      360 B (v3): state, CoP, echo,       |
+                     12 zeroed AI + 4 raw aux AI +   pack_state --> UDP Send
+                     2 DAC TTL outputs (ao1, ao2)    file log (authoritative record)
 ```
 
 **Status:** block functions tested in plain MATLAB (`test_host_rx.m`, `test_fsm_expt.m`),
@@ -92,7 +92,7 @@ which means a rebuild (minutes) for every protocol change.
 | `fsm_expt.m` | MATLAB Function block: the trial state machine and open-loop setpoints |
 | `cop_from_plates.m` | MATLAB Function block: tare, then analog inputs → combined CoP and total Fz |
 | `sync_ttl.m` | MATLAB Function block: hardware 0/5 V TTL sync on IO324 DAC 1 (run gate) & DAC 2 (50 ms onset pulse) |
-| `pack_state.m` | MATLAB Function block: the 39-double state packet, as bytes |
+| `pack_state.m` | MATLAB Function block: the 45-double (v3, 360 B) state packet (+ raw `ai13..ai16`, `ao1`, `ao2`) |
 | `install_startup_expt.m` | Build if needed, `install` to Speedgoat SSD, `setStartupApp`, verify `getStartupApp`, start |
 | `expt_params.m` | Build-time parameters `P` (limits, CoP filter, AI channels, plate channels) and `net` |
 | `expt_cal.m` | Tunable calibration: plate gains, centres, dz, `min_fz_N`, `noise_floor_N` (no rebuild) |

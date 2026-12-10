@@ -26,18 +26,23 @@ Run: uv run hexapod-expt-run --protocol demo_surge.json
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from contextlib import nullcontext
+from datetime import datetime, timezone
 import json
+import math
+import multiprocessing as mp
 from pathlib import Path
 import queue
 import subprocess
 import sys
 import threading
 import time
+import traceback
+from typing import Any
 
 from uofc_hexa import vendor
-from uofc_hexa.expt import audio, command, dashboard, io_worker, packet, protocol, recorder, relay_worker
-from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_IDLE
+from uofc_hexa.expt import audio, command, dashboard, io_worker, packet, protocol, recorder, relay_worker, scope
+from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_HOMED, S_IDLE, S_MOVETGT, S_RETURN, S_WAIT_COP
 from uofc_hexa.expt.live_view import (
     animate,
     attach_control_bar,
@@ -54,21 +59,254 @@ from uofc_hexa.hexapod import test_from_park as tfp
 
 SPEEDGOAT_DIR = Path(__file__).resolve().parents[2] / "speedgoat"
 _TERMINAL_STATES = (S_IDLE, S_DONE, S_FAULT)
+_ACTIVE_TTL_STATES = (S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN)
+
+
+class _TeeStream:
+    """Duplicate writes to the original console stream AND a line-flushed crash-safe log file."""
+
+    def __init__(self, orig, log_file, lock: threading.Lock):
+        self._orig = orig
+        self._log_file = log_file
+        self._lock = lock
+
+    def write(self, data: str) -> int:
+        with self._lock:
+            n = 0
+            try:
+                n = self._orig.write(data)
+            except Exception:
+                pass
+            try:
+                if not self._log_file.closed:
+                    self._log_file.write(data)
+                    if "\n" in data:
+                        self._log_file.flush()
+            except Exception:
+                pass
+            return n
+
+    def flush(self) -> None:
+        with self._lock:
+            try:
+                self._orig.flush()
+            except Exception:
+                pass
+            try:
+                if not self._log_file.closed:
+                    self._log_file.flush()
+            except Exception:
+                pass
+
+    def isatty(self) -> bool:
+        try:
+            return bool(self._orig.isatty())
+        except Exception:
+            return False
+
+    def __getattr__(self, name: str):
+        return getattr(self._orig, name)
+
+
+class _SessionLogTee:
+    """Context manager duplicating stdout/stderr (and unhandled tracebacks) to a session .log file."""
+
+    def __init__(self, log_path: Path):
+        self.log_path = Path(log_path)
+        self._orig_stdout = None
+        self._orig_stderr = None
+        self._orig_excepthook = None
+        self._fh = None
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> _SessionLogTee:
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = self.log_path.open("a", encoding="utf-8", buffering=1)
+        self._fh.write(f"=== hexapod-expt-run log started {datetime.now(timezone.utc).isoformat()} ===\n")
+        self._fh.flush()
+        self._orig_stdout = sys.stdout
+        self._orig_stderr = sys.stderr
+        self._orig_excepthook = sys.excepthook
+        sys.stdout = _TeeStream(self._orig_stdout, self._fh, self._lock)
+        sys.stderr = _TeeStream(self._orig_stderr, self._fh, self._lock)
+
+        def _hook(exc_type, exc_val, exc_tb):
+            try:
+                msg = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+                with self._lock:
+                    if self._fh is not None and not self._fh.closed:
+                        self._fh.write("\n[UNHANDLED EXCEPTION]\n" + msg + "\n")
+                        self._fh.flush()
+            except Exception:
+                pass
+            if self._orig_excepthook is not None:
+                self._orig_excepthook(exc_type, exc_val, exc_tb)
+
+        sys.excepthook = _hook
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if exc_type is not None and exc_type is not KeyboardInterrupt:
+            try:
+                msg = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+                with self._lock:
+                    if self._fh is not None and not self._fh.closed:
+                        self._fh.write("\n[SESSION EXCEPTION]\n" + msg + "\n")
+                        self._fh.flush()
+            except Exception:
+                pass
+        if self._orig_stdout is not None:
+            sys.stdout = self._orig_stdout
+        if self._orig_stderr is not None:
+            sys.stderr = self._orig_stderr
+        if self._orig_excepthook is not None:
+            sys.excepthook = self._orig_excepthook
+        if self._fh is not None:
+            try:
+                self._fh.write(f"=== hexapod-expt-run log closed {datetime.now(timezone.utc).isoformat()} ===\n")
+                self._fh.flush()
+                self._fh.close()
+            except Exception:
+                pass
+
+
+def normalize_subject_metadata(raw: dict | None) -> dict:
+    """Sanitize subject metadata fields (name, height_cm, leg_length_cm) into clean JSON values."""
+    src = raw if isinstance(raw, dict) else {}
+    name = str(src.get("name") or "").strip()
+
+    def _opt_float(val) -> float | None:
+        if val is None or val == "":
+            return None
+        try:
+            f = float(val)
+            return round(f, 2) if math.isfinite(f) and f > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "name": name,
+        "height_cm": _opt_float(src.get("height_cm")),
+        "leg_length_cm": _opt_float(src.get("leg_length_cm")),
+    }
 
 
 class Session:
     """Host-side steps, polled from the plot timer (or the headless loop)."""
 
-    def __init__(self, rx, cmd, trials, auto_start, exit_when_done, relay=None, cop_est=None, cop_out_path=None):
-        self.rx, self.cmd, self.trials, self.relay = rx, cmd, trials, relay
+    def __init__(
+        self,
+        rx,
+        cmd,
+        trials,
+        auto_start,
+        exit_when_done,
+        relay=None,
+        cop_est=None,
+        cop_out_path=None,
+        *,
+        protocol_name: str = "",
+        protocol_path: Path | str | None = None,
+        protocol_spec: dict | None = None,
+        trial_queue=None,
+        subject: dict | None = None,
+        subject_out_path: Path | str | None = None,
+    ):
+        self.rx, self.cmd, self.trials, self.relay = rx, cmd, list(trials), relay
         self.cop_est = cop_est
         self.cop_out_path = Path(cop_out_path) if cop_out_path is not None else None
         self._last_saved_cop_ts = None
-        self.expected = command.table_sum(trials)
+        self.protocol_name = str(protocol_name or "")
+        self.protocol_path = str(Path(protocol_path).resolve()) if protocol_path is not None and Path(protocol_path).exists() else (str(protocol_path) if protocol_path is not None else "")
+        self.protocol_spec = protocol_spec
+        self.protocol_history: list[dict] = []
+        if self.protocol_name or self.protocol_path:
+            self.protocol_history.append({
+                "loaded_utc": datetime.now(timezone.utc).isoformat(),
+                "name": self.protocol_name,
+                "path": self.protocol_path,
+                "n_trials": len(self.trials),
+            })
+        self.trial_queue = trial_queue
+        self.subject: dict = normalize_subject_metadata(subject)
+        self.subject_out_path = Path(subject_out_path) if subject_out_path is not None else None
+        self.expected = command.table_sum(self.trials)
         self.auto_start, self.exit_when_done = auto_start, exit_when_done
         self.started = self.finished = False
         self.done_at = None
         self.status = "waiting for the Speedgoat"
+
+    def can_load_protocol(self) -> bool:
+        """True only when idle/done and not measuring CoP (never while trials are running)."""
+        if self.cop_est is not None and self.cop_est.active:
+            return False
+        if self.cmd.start_flag:
+            return False
+        s = self.rx.last
+        if s is not None and int(s.state) not in (S_IDLE, S_DONE):
+            return False
+        return True
+
+    def set_subject(self, raw_subject: dict) -> dict:
+        """Update subject metadata (name, height_cm, leg_length_cm) and persist to raw_dir."""
+        self.subject = normalize_subject_metadata(raw_subject)
+        if self.subject_out_path is not None:
+            try:
+                self.subject_out_path.write_text(json.dumps(self.subject, indent=2) + "\n", encoding="utf-8")
+            except OSError:
+                pass
+        return dict(self.subject)
+
+    def reload_protocol(self, path_str: str | Path) -> tuple[bool, str]:
+        """Force-reload a protocol JSON from disk and push its trial table to Speedgoat.
+
+        Only permitted when the experiment is idle or complete (never while running).
+        """
+        if not self.can_load_protocol():
+            msg = "Protocol reload blocked: stop the running protocol first"
+            self.status = msg
+            print(msg)
+            return False, msg
+        resolved = protocol.resolve_protocol_path(path_str)
+        if not resolved.is_file():
+            msg = f"Protocol not found: {resolved}"
+            self.status = msg
+            print(msg)
+            return False, msg
+        try:
+            new_name, new_trials, new_spec = protocol.load_full(resolved)
+        except Exception as exc:
+            msg = f"Protocol reload failed ({resolved.name}): {exc}"
+            self.status = msg
+            print(msg)
+            return False, msg
+        if not new_trials:
+            msg = f"Protocol {resolved.name} has 0 trials"
+            self.status = msg
+            print(msg)
+            return False, msg
+
+        self.cmd.start_flag = False
+        self.trials = list(new_trials)
+        self.expected = command.table_sum(self.trials)
+        self.protocol_name = new_name
+        self.protocol_path = str(resolved.resolve())
+        self.protocol_spec = new_spec
+        self.started = False
+        self.done_at = None
+        self.protocol_history.append({
+            "loaded_utc": datetime.now(timezone.utc).isoformat(),
+            "name": new_name,
+            "path": self.protocol_path,
+            "n_trials": len(new_trials),
+        })
+        if self.trial_queue is not None:
+            self.trial_queue.put(list(new_trials))
+        msg = f"Reloaded {new_name} ({len(new_trials)} trials) — uploading to Speedgoat..."
+        self.status = msg
+        print(f"Protocol reloaded: {new_name} ({resolved}), {len(new_trials)} trials, "
+              f"checksum {self.expected:.6g}")
+        return True, msg
 
     def loaded(self, s):
         return (int(s.n_trials) == len(self.trials) and int(s.n_loaded) == len(self.trials)
@@ -189,24 +427,38 @@ class Session:
             "cop_measuring": cop_measuring,
             "running": running,
             "can_start": can_start,
+            "can_load_protocol": self.can_load_protocol(),
+            "protocol_name": self.protocol_name,
+            "protocol_path": self.protocol_path,
+            "subject": dict(self.subject),
         }
 
 
-def drain_commands(cmd_queue: queue.SimpleQueue[str], session: Session) -> bool:
+def drain_commands(cmd_queue: queue.SimpleQueue[Any], session: Session, dash_srv=None) -> bool:
     """Drain queued web-UI commands on the main thread; return True if 'close' was requested."""
     close_req = False
     while True:
         try:
-            cmd = cmd_queue.get_nowait()
+            item = cmd_queue.get_nowait()
         except queue.Empty:
             break
-        if cmd == "measure_cop":
+        if isinstance(item, tuple):
+            kind = item[0]
+            payload = item[1] if len(item) > 1 else None
+            if kind == "load_protocol" and payload:
+                ok, _ = session.reload_protocol(payload)
+                if ok and dash_srv is not None:
+                    dash_srv.protocol_name = session.protocol_name
+                    dash_srv.protocol_path = session.protocol_path
+            elif kind == "set_metadata" and isinstance(payload, dict):
+                session.set_subject(payload)
+        elif item == "measure_cop":
             session.measure_cop()
-        elif cmd == "start":
+        elif item == "start":
             session.start()
-        elif cmd == "stop":
+        elif item == "stop":
             session.stop()
-        elif cmd == "close":
+        elif item == "close":
             close_req = True
     return close_req
 
@@ -329,9 +581,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="do not trim leading/trailing IDLE padding before Start / after Done")
     parser.add_argument("--keep-raw", action="store_true",
                         help="keep bulky _raw/*.bin files after clean .npz export (default: remove after export)")
-    parser.add_argument("--cop-countdown", type=int, default=3, help="audio countdown seconds before CoP measurement")
+    parser.add_argument("--cop-countdown", type=int, default=5,
+                        help="audio countdown seconds before CoP measurement (default: 5)")
     parser.add_argument("--cop-measure-s", type=float, default=3.0, help="seconds to average for Measure CoP baseline")
     parser.add_argument("--no-audio", action="store_true", help="disable audio beeps during Measure CoP countdown")
+    parser.add_argument("--subject-name", default="", help="optional subject name/ID stored in session metadata")
+    parser.add_argument("--subject-height", type=float, default=None, help="optional subject height (cm) in metadata")
+    parser.add_argument("--subject-leg-length", type=float, default=None, help="optional leg length (cm) in metadata")
+    parser.add_argument("--no-log-file", action="store_true", help="do not duplicate terminal output to a .log file")
     parser.add_argument("--scene", action=argparse.BooleanOptionalAction, default=None,
                         help="legacy --ui matplotlib only: separate three.js 3D scene in the browser "
                              "(default: on with --hexapod unless headless/no-plot)")
@@ -394,280 +651,348 @@ def main(argv: list[str] | None = None):
         spec["trials"] = [spec["trials"][k - 1] for k in picked]
         spec["trial_selection"] = {"arg": args.trials, "n_protocol_trials": n_protocol,
                                    "protocol_trial_numbers": picked}
-        print(f"--trials {args.trials}: running {len(picked)} of {n_protocol} protocol trials "
-              f"(recorded as trials 1-{len(picked)})")
-    print(f"{name} ({proto_path}): {len(trials)} trials -> Speedgoat {args.target}:{args.cmd_port}, "
-          f"state on UDP {args.port}, checksum {command.table_sum(trials):.6g}")
-    if args.start_target:
-        start_target(args.matlab)
-
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = Path(args.out)
-    raw_dir = out_dir / f"{name}_{stamp}_raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    state_bin = raw_dir / "state_stream.bin"
-    relay_bin = (raw_dir / "relay_stream.bin") if use_relay else None
-    io_rt_json = raw_dir / "io_rt.json"
-    relay_rt_json = (raw_dir / "relay_rt.json") if use_relay else None
-    cop_baseline_json = raw_dir / "cop_baseline.json"
-    out_npz = out_dir / f"{name}_{stamp}.npz"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_path = out_dir / f"{name}_{stamp}.log"
+    log_ctx = nullcontext() if args.no_log_file else _SessionLogTee(log_path)
 
-    cop_est = audio.CoPBaselineEstimator(
-        countdown_s=args.cop_countdown,
-        measure_s=args.cop_measure_s,
-        audio=not args.no_audio,
-    )
+    with log_ctx:
+        if not args.no_log_file:
+            print(f"Session log: {log_path}")
+        if args.trials:
+            print(f"--trials {args.trials}: running {len(trials)} protocol trials "
+                  f"(recorded as trials 1-{len(trials)})")
+        print(f"{name} ({proto_path}): {len(trials)} trials -> Speedgoat {args.target}:{args.cmd_port}, "
+              f"state on UDP {args.port}, checksum {command.table_sum(trials):.6g}")
+        if args.start_target:
+            start_target(args.matlab)
 
-    bus = ShmBus.create(window_s=args.window)
-    rx = ShmReceiverView(bus, args.port)
-    cmd = ShmCommanderView(bus)
-    relay_view = ShmPoseView(bus) if use_relay else None
-    io_proc = relay_proc = scene = dash_srv = None
-    headless_mode = bool(args.headless or args.no_plot)
+        raw_dir = out_dir / f"{name}_{stamp}_raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        state_bin = raw_dir / "state_stream.bin"
+        relay_bin = (raw_dir / "relay_stream.bin") if use_relay else None
+        io_rt_json = raw_dir / "io_rt.json"
+        relay_rt_json = (raw_dir / "relay_rt.json") if use_relay else None
+        cop_baseline_json = raw_dir / "cop_baseline.json"
+        subject_json = raw_dir / "subject.json"
+        out_npz = out_dir / f"{name}_{stamp}.npz"
 
-    try:
-        io_proc = io_worker.start_io_worker(
-            bus,
-            rx_port=args.port,
-            target_ip=args.target,
-            cmd_port=args.cmd_port,
-            trials=trials,
-            cmd_rate_hz=args.rate,
-            state_bin_path=state_bin,
-            rt_info_path=io_rt_json,
+        cop_est = audio.CoPBaselineEstimator(
+            countdown_s=args.cop_countdown,
+            measure_s=args.cop_measure_s,
+            audio=not args.no_audio,
         )
 
-        if use_relay:
-            print(f"Waiting for Speedgoat state stream on UDP {args.port} before preparing hexapod...")
-            t0 = time.perf_counter()
-            hinted = False
-            while rx.last is None:
-                if not io_proc.is_alive():
-                    raise SystemExit("IO worker exited unexpectedly before receiving Speedgoat packets")
-                elapsed = time.perf_counter() - t0
-                if elapsed > 5.0 and not hinted:
-                    hinted = True
-                    print("Still waiting for Speedgoat packets: if expt_rt is not running on the target, "
-                          "re-run with --start-target (or run install_startup_expt once in MATLAB).")
-                if elapsed > 30.0:
-                    raise SystemExit(
-                        f"No state packets on UDP {args.port} after 30 s; hexapod not touched. "
-                        "Re-run with --start-target (or run install_startup_expt once in MATLAB)."
-                    )
-                time.sleep(0.05)
+        # Lightweight circular-buffer Scope for live Python intermediate calculations.
+        # Researchers can push any computed signal via `scope_reg.push("my_var", t, val)`.
+        scope_reg = scope.ScopeRegistry()
+        scope_reg.register("dac1_expected_v", unit="V", label="Expected DAC 1 Gate (from FSM)")
+        scope_reg.register("pose_err_surge_mm", unit="mm", label="Hexapod Surge Tracking Error (act - cmd)")
+        scope_reg.register("cop_speed_mm_s", unit="mm/s", label="CoP Speed (2D magnitude)")
 
-            relay_proc = relay_worker.start_relay_worker(
+        init_subject = normalize_subject_metadata({
+            "name": args.subject_name,
+            "height_cm": args.subject_height,
+            "leg_length_cm": args.subject_leg_length,
+        })
+
+        bus = ShmBus.create(window_s=args.window)
+        trial_queue = mp.get_context("spawn").Queue()
+        rx = ShmReceiverView(bus, args.port)
+        cmd = ShmCommanderView(bus)
+        relay_view = ShmPoseView(bus) if use_relay else None
+        io_proc = relay_proc = scene = dash_srv = None
+        session = None
+        headless_mode = bool(args.headless or args.no_plot)
+
+        try:
+            io_proc = io_worker.start_io_worker(
                 bus,
-                trials,
-                library=args.library,
-                ip=args.ip,
-                serial=args.serial,
-                run_byte=args.run_byte,
-                max_speed=args.max_speed,
-                accel_profile=args.accel_profile,
-                lift_rate=args.lift_rate,
-                tilt_limit_deg=args.tilt_limit,
-                rate_hz=args.relay_rate,
-                read_every=max(1, args.read_every),
-                relay_bin_path=relay_bin,
-                mock_device=bool(args.mock_hexapod),
-                lift_hold_s=0.2 if args.mock_hexapod else 2.0,
-                rt_info_path=relay_rt_json,
+                rx_port=args.port,
+                target_ip=args.target,
+                cmd_port=args.cmd_port,
+                trials=trials,
+                cmd_rate_hz=args.rate,
+                state_bin_path=state_bin,
+                rt_info_path=io_rt_json,
+                trial_queue=trial_queue,
             )
-            print("Hexapod relay process started: running path precheck and lift to home...")
-            t_prep = time.perf_counter()
-            while not relay_view.ready:
-                if relay_view.fault:
-                    raise SystemExit(f"Hexapod prepare failed: {relay_view.fault}")
-                if not relay_proc.is_alive():
-                    raise SystemExit("Hexapod relay process exited during prepare")
-                if time.perf_counter() - t_prep > 90.0:
-                    raise SystemExit("Hexapod prepare timed out after 90 s")
-                time.sleep(0.05)
-            print("Hexapod ready at home (isolated relay process streaming)")
 
-        session = Session(
-            rx,
-            cmd,
-            trials,
-            args.auto_start or headless_mode,
-            args.exit_when_done or headless_mode,
-            relay=relay_view,
-            cop_est=cop_est,
-            cop_out_path=cop_baseline_json,
-        )
-        last_status = None
-        ctrl_bar = None
+            if use_relay:
+                print(f"Waiting for Speedgoat state stream on UDP {args.port} before preparing hexapod...")
+                t0 = time.perf_counter()
+                hinted = False
+                while rx.last is None:
+                    if not io_proc.is_alive():
+                        raise SystemExit("IO worker exited unexpectedly before receiving Speedgoat packets")
+                    elapsed = time.perf_counter() - t0
+                    if elapsed > 5.0 and not hinted:
+                        hinted = True
+                        print("Still waiting for Speedgoat packets: if expt_rt is not running on the target, "
+                              "re-run with --start-target (or run install_startup_expt once in MATLAB).")
+                    if elapsed > 30.0:
+                        raise SystemExit(
+                            f"No state packets on UDP {args.port} after 30 s; hexapod not touched. "
+                            "Re-run with --start-target (or run install_startup_expt once in MATLAB)."
+                        )
+                    time.sleep(0.05)
 
-        def tick():
-            nonlocal last_status
-            session.poll()
-            if ctrl_bar is not None:
-                ctrl_bar["set_status"](session.status)
-            if session.status != last_status:
-                print(f"[{datetime.now():%H:%M:%S}] {session.status}")
-                last_status = session.status
+                relay_proc = relay_worker.start_relay_worker(
+                    bus,
+                    trials,
+                    library=args.library,
+                    ip=args.ip,
+                    serial=args.serial,
+                    run_byte=args.run_byte,
+                    max_speed=args.max_speed,
+                    accel_profile=args.accel_profile,
+                    lift_rate=args.lift_rate,
+                    tilt_limit_deg=args.tilt_limit,
+                    rate_hz=args.relay_rate,
+                    read_every=max(1, args.read_every),
+                    relay_bin_path=relay_bin,
+                    mock_device=bool(args.mock_hexapod),
+                    lift_hold_s=0.2 if args.mock_hexapod else 2.0,
+                    rt_info_path=relay_rt_json,
+                )
+                print("Hexapod relay process started: running path precheck and lift to home...")
+                t_prep = time.perf_counter()
+                while not relay_view.ready:
+                    if relay_view.fault:
+                        raise SystemExit(f"Hexapod prepare failed: {relay_view.fault}")
+                    if not relay_proc.is_alive():
+                        raise SystemExit("Hexapod relay process exited during prepare")
+                    if time.perf_counter() - t_prep > 90.0:
+                        raise SystemExit("Hexapod prepare timed out after 90 s")
+                    time.sleep(0.05)
+                print("Hexapod ready at home (isolated relay process streaming)")
 
-        if args.no_plot:
-            t0 = time.perf_counter()
-            while not session.finished and time.perf_counter() - t0 < args.timeout:
-                tick()
-                time.sleep(0.05)
-        elif args.headless:
-            import matplotlib
-            matplotlib.use("Agg")
-            import matplotlib.pyplot as plt
-            fig, ax, lines, circles, title = build_figure()
-            t0 = time.perf_counter()
-            while not session.finished and time.perf_counter() - t0 < args.timeout:
-                tick()
-                time.sleep(0.05)
-            update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
-                   pose=relay_view, cop_center=cop_est.center_mm)
-            fig.savefig(args.headless, dpi=90)
-            plt.close(fig)
-            print(f"Saved {args.headless}")
-        elif args.ui == "web":
-            import importlib.util
-
-            cmd_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
-            dash_srv = dashboard.DashboardServer(
+            session = Session(
                 rx,
-                relay_view,
-                window_s=args.window,
-                port=args.dashboard_port,
-                controls_enabled=True,
+                cmd,
+                trials,
+                args.auto_start or headless_mode,
+                args.exit_when_done or headless_mode,
+                relay=relay_view,
+                cop_est=cop_est,
+                cop_out_path=cop_baseline_json,
                 protocol_name=name,
-                on_command=cmd_queue.put,
-                open_window=False,
-            ).start()
-            tick()
-            dash_srv.set_state(**session.ui_state())
-            win_title = f"Hexapod — {name}"
-            print(f"Dashboard: {dash_srv.url}  (press Quit in the dashboard or Ctrl+C here to stop and park)")
-
-            use_pywebview = (
-                not args.no_browser
-                and args.window_mode == "pywebview"
-                and importlib.util.find_spec("webview") is not None
+                protocol_path=proto_path,
+                protocol_spec=spec,
+                trial_queue=trial_queue,
+                subject=init_subject,
+                subject_out_path=subject_json,
             )
-            if not args.no_browser and args.window_mode == "pywebview" and not use_pywebview:
-                print("pywebview is not installed; falling back to browser app window")
+            last_status = None
+            ctrl_bar = None
+            prev_scope_cop: tuple[float, float, float] | None = None  # (t, x, y)
 
-            if use_pywebview:
-                def _poll_loop():
+            def tick():
+                nonlocal last_status, prev_scope_cop
+                session.poll()
+                s_now = rx.last
+                if s_now is not None and math.isfinite(float(s_now.t)):
+                    t_now = float(s_now.t)
+                    gate_exp = 5.0 if int(s_now.state) in _ACTIVE_TTL_STATES else 0.0
+                    scope_reg.push("dac1_expected_v", t_now, gate_exp)
+                    if relay_view is not None and relay_view.pose is not None:
+                        act_surge = float(relay_view.pose[0][1])
+                        scope_reg.push("pose_err_surge_mm", t_now, act_surge - float(s_now.sp_surge))
+                    cx, cy = float(s_now.cop_x), float(s_now.cop_y)
+                    if math.isfinite(cx) and math.isfinite(cy):
+                        if prev_scope_cop is not None:
+                            dt_c = t_now - prev_scope_cop[0]
+                            if dt_c > 1e-4:
+                                spd = math.hypot(cx - prev_scope_cop[1], cy - prev_scope_cop[2]) / dt_c
+                                scope_reg.push("cop_speed_mm_s", t_now, spd)
+                        prev_scope_cop = (t_now, cx, cy)
+                if ctrl_bar is not None:
+                    ctrl_bar["set_status"](session.status)
+                if session.status != last_status:
+                    print(f"[{datetime.now():%H:%M:%S}] {session.status}")
+                    last_status = session.status
+
+            if args.no_plot:
+                t0 = time.perf_counter()
+                while not session.finished and time.perf_counter() - t0 < args.timeout:
+                    tick()
+                    time.sleep(0.05)
+            elif args.headless:
+                import matplotlib
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+                fig, ax, lines, circles, title = build_figure()
+                t0 = time.perf_counter()
+                while not session.finished and time.perf_counter() - t0 < args.timeout:
+                    tick()
+                    time.sleep(0.05)
+                update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
+                       pose=relay_view, cop_center=cop_est.center_mm)
+                fig.savefig(args.headless, dpi=90)
+                plt.close(fig)
+                print(f"Saved {args.headless}")
+            elif args.ui == "web":
+                import importlib.util
+
+                cmd_queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
+                dash_srv = dashboard.DashboardServer(
+                    rx,
+                    relay_view,
+                    window_s=args.window,
+                    port=args.dashboard_port,
+                    controls_enabled=True,
+                    protocol_name=session.protocol_name,
+                    protocol_path=session.protocol_path,
+                    protocol_dirs=[proto_path.parent],
+                    subject=session.subject,
+                    scope_registry=scope_reg,
+                    on_command=cmd_queue.put,
+                    on_protocol_load=lambda p: cmd_queue.put(("load_protocol", p)),
+                    on_metadata=lambda m: cmd_queue.put(("set_metadata", m)),
+                    open_window=False,
+                ).start()
+                tick()
+                dash_srv.set_state(**session.ui_state())
+                win_title = f"Hexapod — {session.protocol_name}"
+                print(f"Dashboard: {dash_srv.url}  (press Quit in the dashboard or Ctrl+C here to stop and park)")
+
+                use_pywebview = (
+                    not args.no_browser
+                    and args.window_mode == "pywebview"
+                    and importlib.util.find_spec("webview") is not None
+                )
+                if not args.no_browser and args.window_mode == "pywebview" and not use_pywebview:
+                    print("pywebview is not installed; falling back to browser app window")
+
+                if use_pywebview:
+                    def _poll_loop():
+                        while not session.finished and not dash_srv.close_requested.is_set():
+                            if drain_commands(cmd_queue, session, dash_srv):
+                                dash_srv.close_requested.set()
+                                break
+                            tick()
+                            dash_srv.set_state(**session.ui_state())
+                            time.sleep(0.05)
+                        if session.finished and not dash_srv.close_requested.is_set():
+                            dash_srv.close_requested.set()
+                            try:
+                                import webview
+                                for w in list(webview.windows):
+                                    w.destroy()
+                            except Exception:
+                                pass
+
+                    poll_thread = threading.Thread(target=_poll_loop, daemon=True, name="session-poll")
+                    poll_thread.start()
+                    dashboard.run_pywebview_window(
+                        dash_srv.url,
+                        title=win_title,
+                        on_closed=dash_srv.close_requested.set,
+                    )
+                    dash_srv.close_requested.set()
+                    poll_thread.join(timeout=2.0)
+                else:
+                    if not args.no_browser:
+                        dash_srv.window_info = dashboard.open_dashboard_window(dash_srv.url, title=win_title)
                     while not session.finished and not dash_srv.close_requested.is_set():
-                        if drain_commands(cmd_queue, session):
+                        if drain_commands(cmd_queue, session, dash_srv):
                             dash_srv.close_requested.set()
                             break
                         tick()
                         dash_srv.set_state(**session.ui_state())
                         time.sleep(0.05)
-                    if session.finished and not dash_srv.close_requested.is_set():
-                        dash_srv.close_requested.set()
-                        try:
-                            import webview
-                            for w in list(webview.windows):
-                                w.destroy()
-                        except Exception:
-                            pass
-
-                poll_thread = threading.Thread(target=_poll_loop, daemon=True, name="session-poll")
-                poll_thread.start()
-                dashboard.run_pywebview_window(
-                    dash_srv.url,
-                    title=win_title,
-                    on_closed=dash_srv.close_requested.set,
-                )
-                dash_srv.close_requested.set()
-                poll_thread.join(timeout=2.0)
             else:
-                if not args.no_browser:
-                    dash_srv.window_info = dashboard.open_dashboard_window(dash_srv.url, title=win_title)
-                while not session.finished and not dash_srv.close_requested.is_set():
-                    if drain_commands(cmd_queue, session):
-                        dash_srv.close_requested.set()
-                        break
+                want_scene = use_relay if args.scene is None else bool(args.scene)
+                scene = start_scene(rx, relay_view) if want_scene else None
+                import matplotlib.pyplot as plt
+                fig, ax, lines, circles, title = build_figure()
+                position_window_left_half(fig)
+                ctrl_bar = attach_control_bar(fig, session.measure_cop, session.start, session.stop)
+
+                def frame():
                     tick()
-                    dash_srv.set_state(**session.ui_state())
-                    time.sleep(0.05)
-        else:
-            want_scene = use_relay if args.scene is None else bool(args.scene)
-            scene = start_scene(rx, relay_view) if want_scene else None
-            import matplotlib.pyplot as plt
-            fig, ax, lines, circles, title = build_figure()
-            position_window_left_half(fig)
-            ctrl_bar = attach_control_bar(fig, session.measure_cop, session.start, session.stop)
+                    full = update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
+                                  pose=relay_view, cop_center=cop_est.center_mm)
+                    if session.finished:
+                        timer.stop()
+                        plt.close(fig)
+                        return False
+                    return full
 
-            def frame():
-                tick()
-                full = update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
-                              pose=relay_view, cop_center=cop_est.center_mm)
-                if session.finished:
-                    timer.stop()
-                    plt.close(fig)
-                    return False
-                return full
-
-            timer = animate(fig, lines, circles, title, frame)
-            focus_window(fig)
-            if scene is not None:
-                # Browser opening for the 3D scene can steal focus asynchronously; reclaim it cleanly
-                focus_window(fig, delay_ms=800)
-            plt.show()
-            timer.stop()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        print("Shutting down: Start = 0, waiting for the Speedgoat to idle")
-        if dash_srv is not None:
-            dash_srv.close()
-        stop_scene(scene)
-        if io_proc is not None:
-            _wait_speedgoat_idle(bus, io_proc)
-        read_failures = 0
-        relay_fault = None
-        if relay_proc is not None:
-            print("Lowering and parking the hexapod (relay process)")
-            relay_worker.stop_relay_worker(bus, relay_proc)
-            if relay_view is not None:
-                read_failures = relay_view.read_failures
-                relay_fault = relay_view.fault
-        if io_proc is not None:
-            io_worker.stop_io_worker(bus, io_proc)
-
-        if relay_fault:
-            (raw_dir / "relay_fault.txt").write_text(relay_fault + "\n", encoding="utf-8")
-        if state_bin.exists():
+                timer = animate(fig, lines, circles, title, frame)
+                focus_window(fig)
+                if scene is not None:
+                    # Browser opening for the 3D scene can steal focus asynchronously; reclaim it cleanly
+                    focus_window(fig, delay_ms=800)
+                plt.show()
+                timer.stop()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            print("Shutting down: Start = 0, waiting for the Speedgoat to idle")
+            if dash_srv is not None:
+                dash_srv.close()
+            stop_scene(scene)
+            if io_proc is not None:
+                _wait_speedgoat_idle(bus, io_proc)
+            read_failures = 0
+            relay_fault = None
+            if relay_proc is not None:
+                print("Lowering and parking the hexapod (relay process)")
+                relay_worker.stop_relay_worker(bus, relay_proc)
+                if relay_view is not None:
+                    read_failures = relay_view.read_failures
+                    relay_fault = relay_view.fault
+            if io_proc is not None:
+                io_worker.stop_io_worker(bus, io_proc)
             try:
-                rt_info = _read_rt_info(io_rt_json, relay_rt_json)
-                if relay_fault:
-                    rt_info["relay_fault"] = relay_fault
-                if cop_est.result is not None:
-                    rt_info["cop_baseline"] = cop_est.result
-                stats = recorder.export_session(
-                    state_bin=state_bin,
-                    out_npz=out_npz,
-                    name=name,
-                    relay_bin=relay_bin if (relay_bin is not None and relay_bin.exists()) else None,
-                    protocol_spec=spec,
-                    rt_info=rt_info,
-                    export_csv=bool(args.export_csv),
-                    trim_idle=not args.keep_idle,
-                )
-                print(f"Saved session bundle to {out_npz} ({stats.get('out_npz_mb', 0.0):.2f} MB)")
-                print(recorder.format_integrity_report(stats))
-                if not args.keep_raw and out_npz.is_file() and out_npz.stat().st_size > 0:
-                    recorder.cleanup_raw_dir(raw_dir)
-            except Exception as error:
-                print(f"Export failed ({error}); raw binary streams preserved in {raw_dir} "
-                      f"(recover with: uv run hexapod-expt-export {raw_dir})", file=sys.stderr)
-        bus.close()
-        bus.unlink()
+                trial_queue.close()
+                trial_queue.join_thread()
+            except Exception:
+                pass
 
-        if args.hexapod and not args.mock_hexapod and (read_failures > 0 or (relay_fault and "SDK error 2" in relay_fault)):
-            print(f"{read_failures} pose reads failed (fault={relay_fault}): resetting the controller's USB link")
-            vendor.reset_platform_usb()
+            if relay_fault:
+                (raw_dir / "relay_fault.txt").write_text(relay_fault + "\n", encoding="utf-8")
+            if state_bin.exists():
+                try:
+                    rt_info = _read_rt_info(io_rt_json, relay_rt_json)
+                    if relay_fault:
+                        rt_info["relay_fault"] = relay_fault
+                    if cop_est.result is not None:
+                        rt_info["cop_baseline"] = cop_est.result
+                    final_name = session.protocol_name if (session is not None and session.protocol_name) else name
+                    final_spec = session.protocol_spec if (session is not None and session.protocol_spec is not None) else spec
+                    final_subject = session.subject if session is not None else init_subject
+                    final_npz = out_dir / f"{final_name}_{stamp}.npz"
+                    stats = recorder.export_session(
+                        state_bin=state_bin,
+                        out_npz=final_npz,
+                        name=final_name,
+                        relay_bin=relay_bin if (relay_bin is not None and relay_bin.exists()) else None,
+                        protocol_spec=final_spec,
+                        rt_info=rt_info,
+                        subject=final_subject,
+                        extra_meta={
+                            "protocol_history": session.protocol_history if session is not None else [],
+                            "log_file": None if args.no_log_file else str(log_path),
+                        },
+                        export_csv=bool(args.export_csv),
+                        trim_idle=not args.keep_idle,
+                    )
+                    print(f"Saved session bundle to {final_npz} ({stats.get('out_npz_mb', 0.0):.2f} MB)")
+                    print(recorder.format_integrity_report(stats))
+                    if not args.keep_raw and final_npz.is_file() and final_npz.stat().st_size > 0:
+                        recorder.cleanup_raw_dir(raw_dir)
+                except Exception as error:
+                    print(f"Export failed ({error}); raw binary streams preserved in {raw_dir} "
+                          f"(recover with: uv run hexapod-expt-export {raw_dir})", file=sys.stderr)
+            bus.close()
+            bus.unlink()
+
+            if args.hexapod and not args.mock_hexapod and (read_failures > 0 or (relay_fault and "SDK error 2" in relay_fault)):
+                print(f"{read_failures} pose reads failed (fault={relay_fault}): resetting the controller's USB link")
+                vendor.reset_platform_usb()
 
 
 if __name__ == "__main__":

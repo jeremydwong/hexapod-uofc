@@ -20,8 +20,15 @@
     },
     controls_enabled: false,
     protocol_name: "",
+    protocol_path: "",
+    protocols: [],
+    subject: { name: "", height_cm: null, leg_length_cm: null },
+    scope_catalog: [],
     window_s: 20.0,
   };
+
+  const SCOPE_COLORS = ["#38bdf8", "#f59e0b", "#22c55e", "#e879f9"];
+  const SCOPE_DEFAULTS = ["sg:ao1", "sg:ao2", "", ""];
 
   const FONT_MONO = "'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace";
   const FONT_SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
@@ -102,6 +109,25 @@
     metaCopt: document.getElementById("meta-copt"),
     metaSd: document.getElementById("meta-sd"),
     metaStable: document.getElementById("meta-stable"),
+    sessionBarExpt: document.getElementById("session-bar-expt"),
+    selectProtocol: document.getElementById("select-protocol"),
+    btnReloadProto: document.getElementById("btn-reload-proto"),
+    inpSubjName: document.getElementById("inp-subj-name"),
+    inpSubjHeight: document.getElementById("inp-subj-height"),
+    inpSubjLeg: document.getElementById("inp-subj-leg"),
+    btnToggleScope: document.getElementById("btn-toggle-scope"),
+    scopePanel: document.getElementById("scope-panel"),
+    scopeSelects: [
+      document.getElementById("scope-ch-0"),
+      document.getElementById("scope-ch-1"),
+      document.getElementById("scope-ch-2"),
+      document.getElementById("scope-ch-3"),
+    ],
+    scopeYlim: document.getElementById("scope-ylim"),
+    btnScopeClear: document.getElementById("btn-scope-clear"),
+    btnScopeClose: document.getElementById("btn-scope-close"),
+    scopeReadouts: document.getElementById("scope-readouts"),
+    cvScope: document.getElementById("cv-scope"),
   };
 
   // ==================== Global State ====================
@@ -116,7 +142,13 @@
   let lastScene = null;
   let lastSummary = null;
   let lastHistory = null;
+  let lastScope = null;
   let chartsDirty = true;
+
+  let scopeOpen = false;
+  let scopeSelected = SCOPE_DEFAULTS.slice();
+  let scopeCatalogVer = -1;
+  let metaDebounceTimer = null;
 
   let frameCount = 0;
   let msgCount = 0;
@@ -1102,6 +1134,336 @@
     }),
   };
 
+  // ==================== Optional Live Signal Scope Plot ====================
+
+  class ScopePlot {
+    constructor(canvasEl) {
+      this.surface = new HiDPICanvas(canvasEl, () => { chartsDirty = true; });
+    }
+
+    draw(scopeData) {
+      if (!scopeOpen) return;
+      const ctx = this.surface.begin();
+      const w = this.surface.w;
+      const h = this.surface.h;
+      if (w < 30 || h < 20) return;
+
+      const padL = 52;
+      const padR = 12;
+      const padT = 8;
+      const padB = 20;
+      const plotW = Math.max(10, w - padL - padR);
+      const plotH = Math.max(10, h - padT - padB);
+      const winS = (scopeData && isFiniteNum(scopeData.window_s) && scopeData.window_s > 0)
+        ? scopeData.window_s
+        : (geom.window_s || 20.0);
+
+      // Compute Y limits (auto or fixed preset)
+      let yLo = -1.0;
+      let yHi = 5.5;
+      const preset = dom.scopeYlim ? dom.scopeYlim.value : "auto";
+      const traces = (scopeData && Array.isArray(scopeData.traces)) ? scopeData.traces : [];
+      if (preset && preset !== "auto") {
+        const parts = preset.split(",").map(Number);
+        if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > parts[0]) {
+          yLo = parts[0];
+          yHi = parts[1];
+        }
+      } else {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (let k = 0; k < traces.length; k++) {
+          const arr = traces[k].v || [];
+          for (let i = 0; i < arr.length; i++) {
+            const v = arr[i];
+            if (isFiniteNum(v)) {
+              if (v < lo) lo = v;
+              if (v > hi) hi = v;
+            }
+          }
+        }
+        if (Number.isFinite(lo) && Number.isFinite(hi)) {
+          const span = Math.max(hi - lo, 0.2);
+          const pad = span * 0.14;
+          yLo = lo - pad;
+          yHi = hi + pad;
+        }
+      }
+
+      const px = (tRel) => padL + ((tRel + winS) / winS) * plotW;
+      const py = (y) => padT + (1.0 - (y - yLo) / (yHi - yLo)) * plotH;
+
+      ctx.fillStyle = "#0e151e";
+      ctx.fillRect(padL, padT, plotW, plotH);
+
+      // Grid lines
+      const yStep = niceStep(yHi - yLo, 4);
+      const yStart = Math.ceil(yLo / yStep) * yStep;
+      ctx.font = "10px " + FONT_MONO;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.lineWidth = 1;
+      for (let yv = yStart; yv <= yHi + yStep * 0.01; yv += yStep) {
+        const yy = Math.round(py(yv)) + 0.5;
+        if (yy < padT || yy > padT + plotH) continue;
+        ctx.strokeStyle = Math.abs(yv) < yStep * 1e-6 ? "rgba(148, 163, 184, 0.28)" : "rgba(148, 163, 184, 0.11)";
+        ctx.beginPath();
+        ctx.moveTo(padL, yy);
+        ctx.lineTo(padL + plotW, yy);
+        ctx.stroke();
+        ctx.fillStyle = "#64748b";
+        ctx.fillText(fmtTick(yv, yStep), padL - 5, yy);
+      }
+
+      const xStep = niceStep(winS, 5);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      for (let xv = -Math.floor(winS / xStep) * xStep; xv <= 0.001; xv += xStep) {
+        const xx = Math.round(px(xv)) + 0.5;
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.09)";
+        ctx.beginPath();
+        ctx.moveTo(xx, padT);
+        ctx.lineTo(xx, padT + plotH);
+        ctx.stroke();
+        ctx.fillStyle = "#64748b";
+        ctx.fillText(xv === 0 ? "0s" : String(Math.round(xv)) + "s", xx, padT + plotH + 3);
+      }
+
+      ctx.strokeStyle = "#263648";
+      ctx.strokeRect(padL + 0.5, padT + 0.5, plotW - 1, plotH - 1);
+
+      // Clip & draw traces
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, padT, plotW, plotH);
+      ctx.clip();
+
+      if (traces.length === 0) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "11px " + FONT_SANS;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("Select up to 4 Speedgoat or Python scope channels above", padL + plotW * 0.5, padT + plotH * 0.5);
+      } else {
+        for (let k = 0; k < traces.length; k++) {
+          const tr = traces[k];
+          const ts = tr.t || [];
+          const vs = tr.v || [];
+          const n = Math.min(ts.length, vs.length);
+          const slotIdx = scopeSelected.indexOf(tr.id);
+          const col = SCOPE_COLORS[(slotIdx >= 0 ? slotIdx : k) % SCOPE_COLORS.length];
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          let pen = false;
+          for (let i = 0; i < n; i++) {
+            const tv = ts[i];
+            const vv = vs[i];
+            if (isFiniteNum(tv) && isFiniteNum(vv)) {
+              const sx = px(tv);
+              const sy = py(vv);
+              if (!pen) {
+                ctx.moveTo(sx, sy);
+                pen = true;
+              } else {
+                ctx.lineTo(sx, sy);
+              }
+            } else {
+              pen = false;
+            }
+          }
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  const scopePlot = new ScopePlot(dom.cvScope);
+
+  // ==================== Protocol Picker, Subject Metadata & Scope Helpers ====================
+
+  function populateProtocolSelect(list, activePath) {
+    const sel = dom.selectProtocol;
+    if (!sel) return;
+    sel.innerHTML = "";
+    const items = Array.isArray(list) ? list : [];
+    let matched = false;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const opt = document.createElement("option");
+      opt.value = it.path;
+      opt.textContent = it.label || it.filename || it.name;
+      if (activePath && it.path === activePath) {
+        opt.selected = true;
+        matched = true;
+      }
+      sel.appendChild(opt);
+    }
+    if (activePath && !matched) {
+      const opt = document.createElement("option");
+      opt.value = activePath;
+      opt.textContent = geom.protocol_name ? (geom.protocol_name + " (current)") : activePath;
+      opt.selected = true;
+      sel.insertBefore(opt, sel.firstChild);
+    }
+  }
+
+  async function refreshProtocols() {
+    if (!geom.controls_enabled) return;
+    try {
+      const resp = await fetch("/api/protocols", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      geom.protocols = data.protocols || [];
+      if (data.protocol_path) geom.protocol_path = data.protocol_path;
+      if (data.protocol_name) geom.protocol_name = data.protocol_name;
+      populateProtocolSelect(geom.protocols, geom.protocol_path);
+    } catch (_err) {
+      // ignore transient error
+    }
+  }
+
+  function syncSubjectInputs(subj) {
+    if (!subj || typeof subj !== "object") return;
+    if (dom.inpSubjName && document.activeElement !== dom.inpSubjName) {
+      const nv = subj.name || "";
+      if (dom.inpSubjName.value !== nv) dom.inpSubjName.value = nv;
+    }
+    if (dom.inpSubjHeight && document.activeElement !== dom.inpSubjHeight) {
+      const hv = isFiniteNum(subj.height_cm) ? String(subj.height_cm) : "";
+      if (dom.inpSubjHeight.value !== hv) dom.inpSubjHeight.value = hv;
+    }
+    if (dom.inpSubjLeg && document.activeElement !== dom.inpSubjLeg) {
+      const lv = isFiniteNum(subj.leg_length_cm) ? String(subj.leg_length_cm) : "";
+      if (dom.inpSubjLeg.value !== lv) dom.inpSubjLeg.value = lv;
+    }
+  }
+
+  function sendSubjectMetadata() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const hRaw = dom.inpSubjHeight ? dom.inpSubjHeight.value.trim() : "";
+    const lRaw = dom.inpSubjLeg ? dom.inpSubjLeg.value.trim() : "";
+    const hVal = hRaw === "" ? null : Number(hRaw);
+    const lVal = lRaw === "" ? null : Number(lRaw);
+    ws.send(JSON.stringify({
+      cmd: "set_metadata",
+      subject: {
+        name: dom.inpSubjName ? dom.inpSubjName.value.trim() : "",
+        height_cm: Number.isFinite(hVal) && hVal > 0 ? hVal : null,
+        leg_length_cm: Number.isFinite(lVal) && lVal > 0 ? lVal : null,
+      },
+    }));
+  }
+
+  function scheduleSubjectMetadata() {
+    if (metaDebounceTimer) clearTimeout(metaDebounceTimer);
+    metaDebounceTimer = setTimeout(() => {
+      metaDebounceTimer = null;
+      sendSubjectMetadata();
+    }, 200);
+  }
+
+  function populateScopeSelects(catalog) {
+    const items = Array.isArray(catalog) ? catalog : [];
+    const groups = [];
+    const byGroup = new Map();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const g = it.group || "Signals";
+      if (!byGroup.has(g)) {
+        byGroup.set(g, []);
+        groups.push(g);
+      }
+      byGroup.get(g).push(it);
+    }
+
+    for (let s = 0; s < dom.scopeSelects.length; s++) {
+      const sel = dom.scopeSelects[s];
+      if (!sel) continue;
+      const wanted = scopeSelected[s] || "";
+      sel.innerHTML = "";
+      const offOpt = document.createElement("option");
+      offOpt.value = "";
+      offOpt.textContent = "Ch " + (s + 1) + ": off";
+      sel.appendChild(offOpt);
+      for (let gi = 0; gi < groups.length; gi++) {
+        const og = document.createElement("optgroup");
+        og.label = groups[gi];
+        const arr = byGroup.get(groups[gi]);
+        for (let j = 0; j < arr.length; j++) {
+          const it = arr[j];
+          const opt = document.createElement("option");
+          opt.value = it.id;
+          opt.textContent = it.label + (it.unit ? " (" + it.unit + ")" : "");
+          if (it.id === wanted) opt.selected = true;
+          og.appendChild(opt);
+        }
+        sel.appendChild(og);
+      }
+      if (sel.value !== wanted) {
+        scopeSelected[s] = sel.value;
+      }
+    }
+  }
+
+  async function refreshScopeCatalog() {
+    try {
+      const resp = await fetch("/api/scope", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      geom.scope_catalog = data.catalog || [];
+      scopeCatalogVer = geom.scope_catalog.length;
+      populateScopeSelects(geom.scope_catalog);
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  function sendScopeSelection() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const active = scopeOpen ? scopeSelected.filter((id) => Boolean(id)) : [];
+    ws.send(JSON.stringify({ cmd: "scope_set", channels: active }));
+  }
+
+  function updateScopeReadouts(scopeData) {
+    if (!dom.scopeReadouts || !scopeOpen) return;
+    const traces = (scopeData && Array.isArray(scopeData.traces)) ? scopeData.traces : [];
+    if (!traces.length) {
+      dom.scopeReadouts.innerHTML = "<span style='color:#64748b'>No channels active</span>";
+      return;
+    }
+    const parts = [];
+    for (let i = 0; i < traces.length; i++) {
+      const tr = traces[i];
+      const slotIdx = scopeSelected.indexOf(tr.id);
+      const col = SCOPE_COLORS[(slotIdx >= 0 ? slotIdx : i) % SCOPE_COLORS.length];
+      const unit = tr.unit ? " " + tr.unit : "";
+      const valStr = isFiniteNum(tr.last)
+        ? tr.last.toFixed(3) + unit + " [" + (isFiniteNum(tr.min) ? tr.min.toFixed(2) : "--") + ".." + (isFiniteNum(tr.max) ? tr.max.toFixed(2) : "--") + "]"
+        : "--";
+      parts.push(
+        "<span class='scope-ro-item'><i class='sw sw-solid' style='border-color:" + col + "'></i>" +
+        "<strong style='color:" + col + "'>" + tr.id + "</strong> " + valStr + "</span>"
+      );
+    }
+    dom.scopeReadouts.innerHTML = parts.join("");
+  }
+
+  function setScopeOpen(open) {
+    scopeOpen = Boolean(open);
+    dom.scopePanel.classList.toggle("hidden", !scopeOpen);
+    dom.btnToggleScope.classList.toggle("active", scopeOpen);
+    sendScopeSelection();
+    requestAnimationFrame(() => {
+      copPlot.surface.syncSize();
+      Object.values(charts).forEach((c) => c.surface.syncSize());
+      scopePlot.surface.syncSize();
+      scene3d.resize();
+      chartsDirty = true;
+    });
+  }
+
   // ==================== UI & Telemetry Updates ====================
 
   function setTextIfChanged(el, txt) {
@@ -1119,6 +1481,28 @@
     const statusStr = summary.status || (summary.has_data ? "streaming" : "waiting for packets...");
     setTextIfChanged(dom.statusText, statusStr);
     if (dom.statusText.title !== statusStr) dom.statusText.title = statusStr;
+
+    // Live protocol name & reload lock (strictly disabled while running or measuring CoP)
+    if (summary.protocol_name && summary.protocol_name !== geom.protocol_name) {
+      geom.protocol_name = summary.protocol_name;
+      dom.protocolBadge.textContent = summary.protocol_name;
+      dom.protocolBadge.title = summary.protocol_name;
+      document.title = summary.protocol_name + " — Hexapod Dashboard";
+    }
+    if (summary.protocol_path && summary.protocol_path !== geom.protocol_path) {
+      geom.protocol_path = summary.protocol_path;
+      populateProtocolSelect(geom.protocols, geom.protocol_path);
+    }
+    if (geom.controls_enabled) {
+      const canLoad = Boolean(summary.can_load_protocol && !summary.running && !summary.cop_measuring);
+      if (dom.selectProtocol) dom.selectProtocol.disabled = !canLoad;
+      if (dom.btnReloadProto) dom.btnReloadProto.disabled = !canLoad;
+      if (summary.subject) syncSubjectInputs(summary.subject);
+    }
+    if (isFiniteNum(summary.scope_catalog_ver) && summary.scope_catalog_ver !== scopeCatalogVer) {
+      scopeCatalogVer = summary.scope_catalog_ver;
+      refreshScopeCatalog();
+    }
 
     // Button states (when controls enabled)
     if (geom.controls_enabled) {
@@ -1260,6 +1644,66 @@
     dom.btnToggleKey.blur();
   });
 
+  // Protocol selector & force reload
+  if (dom.selectProtocol) {
+    dom.selectProtocol.addEventListener("focus", () => { refreshProtocols(); });
+    dom.selectProtocol.addEventListener("change", () => {
+      const path = dom.selectProtocol.value;
+      if (path && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ cmd: "load_protocol", path: path }));
+      }
+      dom.selectProtocol.blur();
+    });
+  }
+  if (dom.btnReloadProto) {
+    dom.btnReloadProto.addEventListener("click", () => {
+      const path = (dom.selectProtocol && dom.selectProtocol.value) || geom.protocol_path;
+      flashButton(dom.btnReloadProto);
+      if (path && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ cmd: "load_protocol", path: path }));
+      }
+      dom.btnReloadProto.blur();
+    });
+  }
+
+  // Subject metadata inputs
+  [dom.inpSubjName, dom.inpSubjHeight, dom.inpSubjLeg].forEach((inp) => {
+    if (!inp) return;
+    inp.addEventListener("input", scheduleSubjectMetadata);
+    inp.addEventListener("change", sendSubjectMetadata);
+    inp.addEventListener("blur", sendSubjectMetadata);
+  });
+
+  // Optional Scope controls
+  dom.btnToggleScope.addEventListener("click", () => {
+    setScopeOpen(!scopeOpen);
+    dom.btnToggleScope.blur();
+  });
+  dom.btnScopeClose.addEventListener("click", () => {
+    setScopeOpen(false);
+    dom.btnScopeClose.blur();
+  });
+  dom.btnScopeClear.addEventListener("click", () => {
+    flashButton(dom.btnScopeClear);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ cmd: "scope_clear" }));
+    }
+    dom.btnScopeClear.blur();
+  });
+  dom.scopeYlim.addEventListener("change", () => {
+    chartsDirty = true;
+    dom.scopeYlim.blur();
+  });
+  dom.scopeSelects.forEach((sel, idx) => {
+    if (!sel) return;
+    sel.addEventListener("change", () => {
+      scopeSelected[idx] = sel.value;
+      sendScopeSelection();
+      chartsDirty = true;
+      sel.blur();
+    });
+  });
+
   window.addEventListener("keydown", (ev) => {
     if (!geom.controls_enabled) return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.repeat) return;
@@ -1284,6 +1728,7 @@
   window.addEventListener("resize", () => {
     copPlot.surface.syncSize();
     Object.values(charts).forEach((c) => c.surface.syncSize());
+    scopePlot.surface.syncSize();
     scene3d.resize();
     chartsDirty = true;
   });
@@ -1304,6 +1749,15 @@
     document.title = protoLabel + " — Hexapod Dashboard";
 
     dom.exptControls.classList.toggle("hidden", !geom.controls_enabled);
+    if (dom.sessionBarExpt) {
+      dom.sessionBarExpt.classList.toggle("hidden", !geom.controls_enabled);
+    }
+    if (geom.controls_enabled) {
+      populateProtocolSelect(geom.protocols, geom.protocol_path);
+      syncSubjectInputs(geom.subject);
+    }
+    scopeCatalogVer = Array.isArray(geom.scope_catalog) ? geom.scope_catalog.length : 0;
+    populateScopeSelects(geom.scope_catalog);
 
     if (geom.scene) {
       scene3d.init(geom.scene);
@@ -1340,6 +1794,9 @@
       wsConnected = true;
       reconnectDelayMs = 500;
       updateConnBadge();
+      if (scopeOpen) {
+        sendScopeSelection();
+      }
     };
 
     // Never block onmessage — keep only the newest message!
@@ -1389,6 +1846,10 @@
       if (msg.scene !== undefined) lastScene = msg.scene;
       if (msg.summary !== undefined) lastSummary = msg.summary;
       if (msg.history !== undefined && msg.history !== null) lastHistory = msg.history;
+      if (msg.scope !== undefined) {
+        lastScope = msg.scope;
+        if (scopeOpen) updateScopeReadouts(lastScope);
+      }
 
       updateUI(lastSummary, lastScene, lastHistory);
       if (lastScene) scene3d.apply(lastScene);
@@ -1406,6 +1867,7 @@
       charts.copt.draw(lastHistory, lastSummary);
       charts.sd.draw(lastHistory, lastSummary);
       charts.stable.draw(lastHistory, lastSummary);
+      if (scopeOpen) scopePlot.draw(lastScope);
     }
 
     // Always render 3D scene so OrbitControls stay silky 60 fps
