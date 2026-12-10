@@ -264,6 +264,23 @@ for k, idx in enumerate(onset_idx, start=1):
     print(f"Trial {k}: peak actual surge = {np.nanmax(np.abs(surge_act)):.1f} mm, peak |Fy| = {np.nanmax(np.abs(trial_fy)):.1f} N")
 ```
 
+### Interactive trial reviewer & per-type averager
+
+Flip through recorded trials one-by-one, exclude outliers (such as an idle soft-start Trial 1), and plot/export **mean ± SD** averages across shared trial types:
+
+```bash
+# Open the latest recorded .npz in <Documents>/hexapod-data-shortterm/expt:
+uv run hexapod-expt-review
+
+# Open a specific session, or jump straight to Type-Average view (auto-excluding soft-start lags):
+uv run hexapod-expt-review path/to/session.npz --mode avg --auto-exclude-soft-start
+
+# Headless export of mean ± SD PNG + averages .npz:
+uv run hexapod-expt-review path/to/session.npz --mode avg --save-png avg.png --export-avg avg.npz
+```
+
+- **Shortcuts:** `←`/`→` flip trials (or types in Avg mode), `A`/`Tab` toggle **Trial ↔ Type Avg**, `V` overlay **All Types**, `G` cycle grouping (**Condition+Type → Perturbation Type → Kinematics**), `E` **Exclude/Include** current trial from averages, `O` toggle peer-trial traces, `B` toggle baseline-relative vs absolute CoP, `S` save PNG.
+
 ### Exporting to flat CSV (for MATLAB / R / Excel)
 
 ```bash

@@ -27,6 +27,7 @@ hexapod-expt-run = "uofc_hexa.expt.run_expt:main"
 hexapod-expt-protocol = "uofc_hexa.expt.protocol:main"
 hexapod-expt-builder = "uofc_hexa.expt.builder:main"
 hexapod-expt-export = "uofc_hexa.expt.recorder:main"
+hexapod-expt-review = "uofc_hexa.expt.review:main"
 hexapod-read-timing = "uofc_hexa.hexapod.read_timing:main"
 kneel = "uofc_hexa.hexapod.kneel:main"
 
