@@ -82,9 +82,10 @@
   <!-- Compact Session Bar: Protocol Reload + Subject Metadata + Optional Scope Toggle -->
   <div id="session-bar">
     <div id="session-bar-expt" class="session-bar-left hidden">
-      <label class="meta-field meta-proto" title="Load a different protocol JSON (only enabled when idle or done)">
+      <label class="meta-field meta-proto" title="Load a protocol JSON from Documents/hexapod (including subfolders), experiments, or browse anywhere on this computer (enabled when idle/done)">
         <span class="meta-lbl">Protocol</span>
         <select id="select-protocol" class="meta-select" aria-label="Protocol JSON"></select>
+        <button id="btn-browse-proto" class="btn-mini btn-reload" type="button" title="Open File Explorer to choose a protocol JSON from anywhere on this computer">Browse...</button>
         <button id="btn-reload-proto" class="btn-mini btn-reload" type="button" title="Force-reload selected protocol JSON from disk">Reload</button>
       </label>
 

@@ -152,32 +152,81 @@ def resolve_protocol_path(path: str | Path) -> Path:
     return p
 
 
-def list_available_protocols(extra_dirs: list[Path | str] | None = None) -> list[dict]:
-    """Discover valid protocol JSON files across <Documents>/hexapod, rig/experiments, and extra dirs.
+def _iter_protocol_json_files(folder: Path, *, recursive: bool, max_depth: int = 4) -> list[Path]:
+    """Return sorted `.json` files in `folder`, optionally walking subfolders up to `max_depth`."""
+    if not folder.is_dir():
+        return []
+    if not recursive:
+        try:
+            return sorted(folder.glob("*.json"), key=lambda x: x.name.lower())
+        except OSError:
+            return []
+
+    found: list[Path] = []
+    base = folder
+    try:
+        for dirpath, dirnames, filenames in os.walk(base):
+            cur = Path(dirpath)
+            try:
+                rel_parts = cur.relative_to(base).parts
+            except ValueError:
+                rel_parts = ()
+            depth = len(rel_parts)
+            # Prune hidden, raw-recording, and cache directories, and enforce depth cap.
+            if depth >= max_depth:
+                dirnames[:] = []
+            else:
+                dirnames[:] = sorted(
+                    [d for d in dirnames if not d.startswith(".") and not d.startswith("_") and d != "__pycache__"],
+                    key=str.lower,
+                )
+            json_names = sorted(
+                [fn for fn in filenames if fn.lower().endswith(".json") and not fn.startswith(".")],
+                key=str.lower,
+            )
+            for fn in json_names:
+                found.append(cur / fn)
+    except OSError:
+        return []
+    return found
+
+
+def list_available_protocols(
+    extra_dirs: list[Path | str] | None = None,
+    *,
+    max_depth: int = 4,
+) -> list[dict]:
+    """Discover valid protocol JSON files across <Documents>/hexapod (incl. subfolders),
+    repo `experiments/` (incl. subfolders), and any shallow `extra_dirs`.
 
     Returns a sorted, deduplicated list of dicts:
-        {"path": str, "filename": str, "name": str, "n_trials": int, "source": "user"|"builtin"|"local", "label": str}
+        {
+          "path": str, "filename": str, "rel_path": str, "name": str,
+          "n_trials": int, "source": "user"|"builtin"|"local",
+          "group": str, "label": str,
+        }
     """
-    dirs: list[tuple[Path, str]] = []
+    dirs: list[tuple[Path, str, bool]] = []
     user_dir = default_protocol_dir(create=False)
     builtin_dir = builtin_protocol_dir()
-    dirs.append((user_dir, "user"))
-    dirs.append((builtin_dir, "builtin"))
+    dirs.append((user_dir, "user", True))
+    dirs.append((builtin_dir, "builtin", True))
     for d in extra_dirs or ():
         dp = Path(d)
         if dp.is_file():
             dp = dp.parent
-        dirs.append((dp, "local"))
+        dirs.append((dp, "local", False))
 
     seen: set[Path] = set()
     items: list[dict] = []
-    for folder, source in dirs:
+    for folder, source, recursive in dirs:
         if not folder.is_dir():
             continue
         try:
-            files = sorted(folder.glob("*.json"), key=lambda x: x.name.lower())
+            folder_resolved = folder.resolve()
         except OSError:
-            continue
+            folder_resolved = folder
+        files = _iter_protocol_json_files(folder, recursive=recursive, max_depth=max_depth)
         for fpath in files:
             try:
                 resolved = fpath.resolve()
@@ -190,14 +239,23 @@ def list_available_protocols(extra_dirs: list[Path | str] | None = None) -> list
                 name, trials, _ = load_full(resolved)
             except Exception:
                 continue
-            tag = "Documents/hexapod" if source == "user" else ("experiments" if source == "builtin" else folder.name)
+            try:
+                rel_posix = resolved.relative_to(folder_resolved).as_posix()
+                rel_parent = resolved.parent.relative_to(folder_resolved).as_posix()
+            except ValueError:
+                rel_posix = resolved.name
+                rel_parent = "."
+            root_tag = "Documents/hexapod" if source == "user" else ("experiments" if source == "builtin" else folder_resolved.name)
+            group = root_tag if rel_parent in ("", ".") else f"{root_tag}/{rel_parent}"
             items.append({
                 "path": str(resolved),
                 "filename": resolved.name,
+                "rel_path": rel_posix,
                 "name": name,
                 "n_trials": len(trials),
                 "source": source,
-                "label": f"{resolved.name} ({len(trials)} trials) [{tag}]",
+                "group": group,
+                "label": f"{resolved.name} ({len(trials)} trials) [{group}]",
             })
     return items
 

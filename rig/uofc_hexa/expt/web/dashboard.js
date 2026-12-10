@@ -112,6 +112,7 @@
     metaStable: document.getElementById("meta-stable"),
     sessionBarExpt: document.getElementById("session-bar-expt"),
     selectProtocol: document.getElementById("select-protocol"),
+    btnBrowseProto: document.getElementById("btn-browse-proto"),
     btnReloadProto: document.getElementById("btn-reload-proto"),
     inpSubjName: document.getElementById("inp-subj-name"),
     inpSubjHeight: document.getElementById("inp-subj-height"),
@@ -1286,30 +1287,70 @@
 
   // ==================== Protocol Picker, Subject Metadata & Scope Helpers ====================
 
+  const PROTOCOL_BROWSE_VALUE = "__browse__";
+  let protocolBrowsePending = false;
+
   function populateProtocolSelect(list, activePath) {
     const sel = dom.selectProtocol;
     if (!sel) return;
     sel.innerHTML = "";
     const items = Array.isArray(list) ? list : [];
     let matched = false;
+
+    const groups = [];
+    const byGroup = new Map();
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
-      const opt = document.createElement("option");
-      opt.value = it.path;
-      opt.textContent = it.label || it.filename || it.name;
-      if (activePath && it.path === activePath) {
-        opt.selected = true;
-        matched = true;
+      const grp = it.group || (it.source === "user" ? "Documents/hexapod" : (it.source === "builtin" ? "experiments" : "Other"));
+      if (!byGroup.has(grp)) {
+        byGroup.set(grp, []);
+        groups.push(grp);
       }
-      sel.appendChild(opt);
+      byGroup.get(grp).push(it);
     }
+
+    for (let g = 0; g < groups.length; g++) {
+      const grpName = groups[g];
+      const og = document.createElement("optgroup");
+      og.label = grpName;
+      const arr = byGroup.get(grpName);
+      for (let i = 0; i < arr.length; i++) {
+        const it = arr[i];
+        const opt = document.createElement("option");
+        opt.value = it.path;
+        const fname = it.filename || it.name || it.path;
+        opt.textContent = (typeof it.n_trials === "number")
+          ? (fname + " (" + it.n_trials + " trials)")
+          : (it.label || fname);
+        opt.title = it.path;
+        if (activePath && it.path === activePath) {
+          opt.selected = true;
+          matched = true;
+        }
+        og.appendChild(opt);
+      }
+      sel.appendChild(og);
+    }
+
     if (activePath && !matched) {
+      const ogCur = document.createElement("optgroup");
+      ogCur.label = "Active protocol";
       const opt = document.createElement("option");
       opt.value = activePath;
       opt.textContent = geom.protocol_name ? (geom.protocol_name + " (current)") : activePath;
+      opt.title = activePath;
       opt.selected = true;
-      sel.insertBefore(opt, sel.firstChild);
+      ogCur.appendChild(opt);
+      sel.insertBefore(ogCur, sel.firstChild);
     }
+
+    const ogBrowse = document.createElement("optgroup");
+    ogBrowse.label = "Other location";
+    const browseOpt = document.createElement("option");
+    browseOpt.value = PROTOCOL_BROWSE_VALUE;
+    browseOpt.textContent = "Browse... (Open File Explorer)";
+    ogBrowse.appendChild(browseOpt);
+    sel.appendChild(ogBrowse);
   }
 
   async function refreshProtocols() {
@@ -1324,6 +1365,42 @@
       populateProtocolSelect(geom.protocols, geom.protocol_path);
     } catch (_err) {
       // ignore transient error
+    }
+  }
+
+  async function browseForProtocol() {
+    if (!geom.controls_enabled || protocolBrowsePending) return;
+    // Restore dropdown immediately so it never stays stuck on the Browse sentinel if cancelled.
+    if (dom.selectProtocol && geom.protocol_path) {
+      dom.selectProtocol.value = geom.protocol_path;
+    }
+    protocolBrowsePending = true;
+    if (dom.selectProtocol) dom.selectProtocol.disabled = true;
+    if (dom.btnBrowseProto) dom.btnBrowseProto.disabled = true;
+    if (dom.btnReloadProto) dom.btnReloadProto.disabled = true;
+    setTextIfChanged(dom.statusText, "Opening File Explorer for protocol JSON...");
+    try {
+      const resp = await fetch("/api/protocols/browse", { method: "POST", cache: "no-store" });
+      let data = {};
+      try { data = await resp.json(); } catch (_err) { /* ignore */ }
+      if (Array.isArray(data.protocols)) {
+        geom.protocols = data.protocols;
+      }
+      if (!resp.ok || data.error) {
+        if (data.error) setTextIfChanged(dom.statusText, data.error);
+        populateProtocolSelect(geom.protocols, geom.protocol_path);
+        return;
+      }
+      if (!data.cancelled && data.path) {
+        geom.protocol_path = data.path;
+        if (data.name) geom.protocol_name = data.name;
+      }
+      populateProtocolSelect(geom.protocols, geom.protocol_path);
+    } catch (_err) {
+      setTextIfChanged(dom.statusText, "Could not open File Explorer");
+      populateProtocolSelect(geom.protocols, geom.protocol_path);
+    } finally {
+      protocolBrowsePending = false;
     }
   }
 
@@ -1497,8 +1574,9 @@
       populateProtocolSelect(geom.protocols, geom.protocol_path);
     }
     if (geom.controls_enabled) {
-      const canLoad = Boolean(summary.can_load_protocol && !summary.running && !summary.cop_measuring);
+      const canLoad = Boolean(summary.can_load_protocol && !summary.running && !summary.cop_measuring && !protocolBrowsePending);
       if (dom.selectProtocol) dom.selectProtocol.disabled = !canLoad;
+      if (dom.btnBrowseProto) dom.btnBrowseProto.disabled = !canLoad;
       if (dom.btnReloadProto) dom.btnReloadProto.disabled = !canLoad;
       if (summary.subject) syncSubjectInputs(summary.subject);
     }
@@ -1662,20 +1740,32 @@
     dom.btnToggleKey.blur();
   });
 
-  // Protocol selector & force reload
+  // Protocol selector, native File Explorer browse, & force reload
   if (dom.selectProtocol) {
     dom.selectProtocol.addEventListener("focus", () => { refreshProtocols(); });
     dom.selectProtocol.addEventListener("change", () => {
       const path = dom.selectProtocol.value;
+      dom.selectProtocol.blur();
+      if (path === PROTOCOL_BROWSE_VALUE) {
+        browseForProtocol();
+        return;
+      }
       if (path && ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ cmd: "load_protocol", path: path }));
       }
-      dom.selectProtocol.blur();
+    });
+  }
+  if (dom.btnBrowseProto) {
+    dom.btnBrowseProto.addEventListener("click", () => {
+      flashButton(dom.btnBrowseProto);
+      dom.btnBrowseProto.blur();
+      browseForProtocol();
     });
   }
   if (dom.btnReloadProto) {
     dom.btnReloadProto.addEventListener("click", () => {
-      const path = (dom.selectProtocol && dom.selectProtocol.value) || geom.protocol_path;
+      const selVal = dom.selectProtocol && dom.selectProtocol.value;
+      const path = (selVal && selVal !== PROTOCOL_BROWSE_VALUE) ? selVal : geom.protocol_path;
       flashButton(dom.btnReloadProto);
       if (path && ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ cmd: "load_protocol", path: path }));

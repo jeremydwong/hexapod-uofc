@@ -844,6 +844,143 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         }))
         self.assertEqual(opts_seen[-1], {"wake_motion": False, "pause_between_blocks": True})
 
+    def test_list_available_protocols_scans_user_subfolders(self):
+        import tempfile
+        from unittest import mock
+        from uofc_hexa.expt import protocol
+
+        def _write_proto(path: Path, name: str):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            spec = {
+                "name": name,
+                "defaults": {"random_s": 0.5, "peak_speed_mm_s": 100, "thresh_seconds_cop_stable": 1.0,
+                             "cop_radius_mm": 30, "cop_sd_mm": 10, "max_wait_s": 2.0},
+                "trials": [{"axis": "surge", "distance_mm": 40}],
+            }
+            path.write_text(json.dumps(spec), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            user_dir = root / "Documents" / "hexapod"
+            builtin_dir = root / "experiments"
+            extra_dir = root / "external_folder"
+
+            _write_proto(user_dir / "top_level.json", "top_level")
+            _write_proto(user_dir / "michael" / "pilot_a.json", "pilot_a")
+            _write_proto(user_dir / "michael" / "day2" / "pilot_b.json", "pilot_b")
+            # Hidden & underscore folders must be skipped
+            _write_proto(user_dir / ".hidden" / "skip_me.json", "skip_hidden")
+            _write_proto(user_dir / "_raw" / "skip_raw.json", "skip_raw")
+            # Invalid JSON file in subfolder must be ignored silently
+            (user_dir / "michael" / "not_a_protocol.json").write_text('{"foo": 1}', encoding="utf-8")
+            # Builtin + subfolder
+            _write_proto(builtin_dir / "demo.json", "demo")
+            _write_proto(builtin_dir / "sweeps" / "sweep.json", "sweep")
+            # Extra dir is shallow (top file discovered, nested dir NOT crawled)
+            _write_proto(extra_dir / "picked.json", "picked")
+            _write_proto(extra_dir / "deep" / "should_not_crawl.json", "deep_skip")
+
+            with (
+                mock.patch.object(protocol, "default_protocol_dir", return_value=user_dir),
+                mock.patch.object(protocol, "builtin_protocol_dir", return_value=builtin_dir),
+            ):
+                items = protocol.list_available_protocols([extra_dir])
+
+            by_name = {it["name"]: it for it in items}
+            self.assertIn("top_level", by_name)
+            self.assertEqual(by_name["top_level"]["group"], "Documents/hexapod")
+            self.assertIn("pilot_a", by_name)
+            self.assertEqual(by_name["pilot_a"]["group"], "Documents/hexapod/michael")
+            self.assertIn("pilot_b", by_name)
+            self.assertEqual(by_name["pilot_b"]["group"], "Documents/hexapod/michael/day2")
+            self.assertIn("demo", by_name)
+            self.assertEqual(by_name["demo"]["group"], "experiments")
+            self.assertIn("sweep", by_name)
+            self.assertEqual(by_name["sweep"]["group"], "experiments/sweeps")
+            self.assertIn("picked", by_name)
+            self.assertEqual(by_name["picked"]["group"], "external_folder")
+            # Skipped folders & shallow extra_dir check
+            self.assertNotIn("skip_hidden", by_name)
+            self.assertNotIn("skip_raw", by_name)
+            self.assertNotIn("deep_skip", by_name)
+
+    def test_browse_protocol_endpoint_and_locking(self):
+        import tempfile
+        import urllib.error
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            valid_proto = td_path / "custom_study" / "my_proto.json"
+            valid_proto.parent.mkdir(parents=True, exist_ok=True)
+            valid_proto.write_text(json.dumps({
+                "name": "my_custom_proto",
+                "defaults": {"random_s": 0.5, "peak_speed_mm_s": 120, "thresh_seconds_cop_stable": 1.0,
+                             "cop_radius_mm": 30, "cop_sd_mm": 10, "max_wait_s": 2.0},
+                "trials": [{"axis": "surge", "distance_mm": 50}, {"axis": "sway", "distance_mm": -40}],
+            }), encoding="utf-8")
+            bad_proto = td_path / "bad.json"
+            bad_proto.write_text('{"not": "a protocol"}', encoding="utf-8")
+
+            picker_result: list[str | None] = [str(valid_proto)]
+            picker_calls: list[Path] = []
+            loaded_paths: list[str] = []
+
+            def fake_picker(init_dir):
+                picker_calls.append(Path(init_dir))
+                return picker_result[0]
+
+            srv = dashboard.DashboardServer(
+                dashboard._SyntheticReceiver(window_s=5.0),
+                port=7160,
+                controls_enabled=True,
+                protocol_picker=fake_picker,
+                on_protocol_load=loaded_paths.append,
+                open_window=False,
+                bind=True,
+            ).start()
+            try:
+                def _post_browse():
+                    req = urllib.request.Request(f"{srv.url}api/protocols/browse", data=b"", method="POST")
+                    try:
+                        with urllib.request.urlopen(req, timeout=5.0) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        return err.code, json.loads(err.read().decode("utf-8"))
+
+                # 1. Valid selection -> 200, loads protocol, remembers directory
+                code, body = _post_browse()
+                self.assertEqual(code, 200)
+                self.assertFalse(body["cancelled"])
+                self.assertEqual(body["name"], "my_custom_proto")
+                self.assertEqual(body["n_trials"], 2)
+                self.assertEqual(len(loaded_paths), 1)
+                self.assertEqual(Path(loaded_paths[0]).resolve(), valid_proto.resolve())
+                self.assertTrue(any(Path(p["path"]).resolve() == valid_proto.resolve() for p in body["protocols"]))
+
+                # 2. Cancel -> 200 cancelled=True, does not call on_protocol_load again
+                picker_result[0] = None
+                code, body = _post_browse()
+                self.assertEqual(code, 200)
+                self.assertTrue(body["cancelled"])
+                self.assertEqual(len(loaded_paths), 1)
+
+                # 3. Invalid JSON -> 400 with descriptive error
+                picker_result[0] = str(bad_proto)
+                code, body = _post_browse()
+                self.assertEqual(code, 400)
+                self.assertIn("Invalid protocol", body["error"])
+                self.assertEqual(len(loaded_paths), 1)
+
+                # 4. Locked while running -> 409 Conflict and picker NOT invoked
+                calls_before = len(picker_calls)
+                srv.set_state(running=True, can_load_protocol=False)
+                code, body = _post_browse()
+                self.assertEqual(code, 409)
+                self.assertEqual(len(picker_calls), calls_before)
+            finally:
+                srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

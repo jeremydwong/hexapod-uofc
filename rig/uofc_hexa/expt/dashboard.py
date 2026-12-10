@@ -543,6 +543,136 @@ def run_pywebview_window(
     return True
 
 
+_TK_FILE_DIALOG_SCRIPT = (
+    "import sys, tkinter as tk\n"
+    "from tkinter import filedialog\n"
+    "init_dir = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else ''\n"
+    "root = tk.Tk()\n"
+    "root.withdraw()\n"
+    "try:\n"
+    "    root.attributes('-topmost', True)\n"
+    "    root.lift()\n"
+    "    root.focus_force()\n"
+    "except Exception:\n"
+    "    pass\n"
+    "path = filedialog.askopenfilename(\n"
+    "    title='Select Hexapod Protocol JSON',\n"
+    "    initialdir=init_dir or None,\n"
+    "    filetypes=[('Protocol JSON', '*.json'), ('All files', '*.*')],\n"
+    ")\n"
+    "root.destroy()\n"
+    "if path:\n"
+    "    print(path)\n"
+)
+
+
+def open_protocol_file_dialog(initial_dir: Path | str | None = None) -> str | None:
+    """Open the native OS file explorer dialog in an isolated subprocess and return the picked path.
+
+    Running the dialog in a child process avoids thread-affinity crashes (macOS AppKit / Windows
+    Tk/COM STA) and keeps the Tornado WebSocket IOLoop completely non-blocking.
+    """
+    start_dir = ""
+    if initial_dir:
+        try:
+            p = Path(initial_dir)
+            if p.is_file():
+                p = p.parent
+            if p.is_dir():
+                start_dir = str(p.resolve())
+        except OSError:
+            start_dir = ""
+
+    # macOS: prefer native Finder via osascript (instant, crisp native sheet).
+    if sys.platform == "darwin" and shutil.which("osascript"):
+        try:
+            loc_clause = ""
+            if start_dir:
+                escaped = start_dir.replace("\\", "\\\\").replace('"', '\\"')
+                loc_clause = f' default location POSIX file "{escaped}"'
+            script = (
+                f'POSIX path of (choose file with prompt "Select Hexapod Protocol JSON" '
+                f'of type {{"public.json", "json"}}{loc_clause})'
+            )
+            res = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+            if res.returncode == 0:
+                picked = res.stdout.strip()
+                return picked or None
+            # User clicked Cancel (-128) -> return None cleanly.
+            if "-128" in (res.stderr or "") or "User canceled" in (res.stderr or ""):
+                return None
+        except Exception:
+            pass
+
+    # Cross-platform Tk subprocess (Windows native Explorer dialog, Linux Tk, macOS fallback).
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        res = subprocess.run(
+            [sys.executable, "-c", _TK_FILE_DIALOG_SCRIPT, start_dir],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+            creationflags=creationflags,
+        )
+        if res.returncode == 0:
+            picked = res.stdout.strip()
+            return picked or None
+    except Exception:
+        pass
+
+    # Windows fallback if tkinter is unavailable: PowerShell Windows Forms OpenFileDialog.
+    if sys.platform == "win32" and shutil.which("powershell"):
+        try:
+            escaped = start_dir.replace("'", "''")
+            ps_script = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+                "$d.Title = 'Select Hexapod Protocol JSON'; "
+                "$d.Filter = 'Protocol JSON (*.json)|*.json|All files (*.*)|*.*'; "
+                + (f"$d.InitialDirectory = '{escaped}'; " if escaped else "")
+                + "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0:
+                picked = res.stdout.strip()
+                return picked or None
+        except Exception:
+            pass
+
+    # Linux fallback if tkinter is unavailable: zenity.
+    if sys.platform.startswith("linux") and shutil.which("zenity"):
+        try:
+            cmd = [
+                "zenity", "--file-selection",
+                "--title=Select Hexapod Protocol JSON",
+                "--file-filter=Protocol JSON | *.json",
+            ]
+            if start_dir:
+                cmd.append(f"--filename={start_dir.rstrip('/')}/")
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
+            if res.returncode == 0:
+                picked = res.stdout.strip()
+                return picked or None
+        except Exception:
+            pass
+
+    return None
+
+
 class DashboardServer:
     """Tornado HTTP + bidirectional WebSocket server driving the unified hexapod dashboard."""
 
@@ -560,6 +690,7 @@ class DashboardServer:
         protocol_name: str = "",
         protocol_path: str = "",
         protocol_dirs: list[Path | str] | None = None,
+        protocol_picker=None,
         subject: dict | None = None,
         scope_registry: scope.ScopeRegistry | None = None,
         status_fn=None,
@@ -584,6 +715,8 @@ class DashboardServer:
         self.protocol_name = str(protocol_name or "")
         self.protocol_path = str(protocol_path or "")
         self.protocol_dirs = list(protocol_dirs) if protocol_dirs is not None else []
+        self._protocol_picker = protocol_picker if callable(protocol_picker) else open_protocol_file_dialog
+        self._browse_lock = threading.Lock()
         self.scope_registry = scope_registry if scope_registry is not None else scope.ScopeRegistry()
         self.status_fn = status_fn
         self.tick_fn = tick_fn
@@ -643,10 +776,49 @@ class DashboardServer:
     def client_count(self) -> int:
         return len(self.clients)
 
+    def add_protocol_dir(self, path_or_dir: Path | str) -> None:
+        """Remember an extra directory so its protocols remain listed in the dropdown."""
+        try:
+            p = Path(path_or_dir)
+            if p.is_file():
+                p = p.parent
+            if not p.is_dir():
+                return
+            resolved = p.resolve()
+        except OSError:
+            return
+        with self._state_lock:
+            existing = {Path(d).resolve() for d in self.protocol_dirs if Path(d).exists()}
+            if resolved not in existing:
+                self.protocol_dirs.append(resolved)
+
+    def browse_initial_dir(self) -> Path:
+        """Pick the best starting directory for the native file explorer dialog."""
+        with self._state_lock:
+            cur_path = str(self._pushed_state.get("protocol_path") or self.protocol_path or "")
+        if cur_path:
+            try:
+                p = Path(cur_path)
+                if p.is_file() and p.parent.is_dir():
+                    return p.parent
+                if p.is_dir():
+                    return p
+            except OSError:
+                pass
+        user_dir = protocol.default_protocol_dir(create=False)
+        if user_dir.is_dir():
+            return user_dir
+        builtin_dir = protocol.builtin_protocol_dir()
+        if builtin_dir.is_dir():
+            return builtin_dir
+        return Path.home()
+
     def list_protocols(self) -> list[dict]:
-        extra = list(self.protocol_dirs)
-        if self.protocol_path:
-            extra.append(Path(self.protocol_path).parent)
+        with self._state_lock:
+            extra = list(self.protocol_dirs)
+            cur_path = str(self._pushed_state.get("protocol_path") or self.protocol_path or "")
+        if cur_path:
+            extra.append(Path(cur_path).parent)
         return protocol.list_available_protocols(extra)
 
     def geometry(self) -> dict:
@@ -870,13 +1042,98 @@ class DashboardServer:
             def get(self):
                 self.set_header("Cache-Control", "no-store")
                 self.set_header("Content-Type", "application/json; charset=utf-8")
-                with srv._state_lock:
-                    pname = str(srv._pushed_state.get("protocol_name") or srv.protocol_name)
-                    ppath = str(srv._pushed_state.get("protocol_path") or srv.protocol_path)
+                st = srv._read_status_fields()
+                pname = str(st.get("protocol_name") or srv.protocol_name)
+                ppath = str(st.get("protocol_path") or srv.protocol_path)
                 self.write(_dumps_json({
                     "protocols": srv.list_protocols() if srv.controls_enabled else [],
                     "protocol_name": pname,
                     "protocol_path": ppath,
+                }))
+
+        class BrowseProtocolHandler(tornado.web.RequestHandler):
+            async def post(self):
+                import tornado.ioloop
+
+                self.set_header("Cache-Control", "no-store")
+                self.set_header("Content-Type", "application/json; charset=utf-8")
+                if not srv.controls_enabled:
+                    self.set_status(403)
+                    self.write(_dumps_json({"cancelled": True, "error": "Protocol controls are disabled"}))
+                    return
+                st = srv._read_status_fields()
+                if not st.get("can_load_protocol", False) or st.get("running", False) or st.get("cop_measuring", False):
+                    self.set_status(409)
+                    self.write(_dumps_json({"cancelled": True, "error": "Stop the running protocol before browsing"}))
+                    return
+                if not srv._browse_lock.acquire(blocking=False):
+                    self.set_status(409)
+                    self.write(_dumps_json({"cancelled": True, "error": "File explorer is already open"}))
+                    return
+                try:
+                    init_dir = srv.browse_initial_dir()
+                    picked = await tornado.ioloop.IOLoop.current().run_in_executor(
+                        None, srv._protocol_picker, init_dir
+                    )
+                except Exception as exc:
+                    self.set_status(500)
+                    self.write(_dumps_json({"cancelled": True, "error": f"File dialog failed: {exc}"}))
+                    return
+                finally:
+                    srv._browse_lock.release()
+
+                if not picked:
+                    self.write(_dumps_json({
+                        "cancelled": True,
+                        "path": "",
+                        "protocols": srv.list_protocols(),
+                    }))
+                    return
+
+                resolved = Path(picked).expanduser()
+                try:
+                    resolved = resolved.resolve()
+                except OSError:
+                    pass
+                if not resolved.is_file():
+                    self.set_status(400)
+                    self.write(_dumps_json({
+                        "cancelled": False,
+                        "error": f"File not found: {resolved}",
+                        "protocols": srv.list_protocols(),
+                    }))
+                    return
+                try:
+                    name, trials, _ = protocol.load_full(resolved)
+                except Exception as exc:
+                    self.set_status(400)
+                    self.write(_dumps_json({
+                        "cancelled": False,
+                        "error": f"Invalid protocol ({resolved.name}): {exc}",
+                        "protocols": srv.list_protocols(),
+                    }))
+                    return
+                if not trials:
+                    self.set_status(400)
+                    self.write(_dumps_json({
+                        "cancelled": False,
+                        "error": f"Protocol {resolved.name} has 0 trials",
+                        "protocols": srv.list_protocols(),
+                    }))
+                    return
+
+                srv.add_protocol_dir(resolved.parent)
+                if callable(srv.on_protocol_load):
+                    try:
+                        srv.on_protocol_load(str(resolved))
+                    except Exception as exc:
+                        print(f"dashboard browse load_protocol error: {type(exc).__name__}: {exc}", file=sys.stderr)
+                self.write(_dumps_json({
+                    "cancelled": False,
+                    "path": str(resolved),
+                    "name": name,
+                    "n_trials": len(trials),
+                    "protocols": srv.list_protocols(),
                 }))
 
         class ScopeCatalogHandler(tornado.web.RequestHandler):
@@ -933,6 +1190,7 @@ class DashboardServer:
             (r"/", IndexHandler),
             (r"/api/geometry", GeometryHandler),
             (r"/api/protocols", ProtocolsHandler),
+            (r"/api/protocols/browse", BrowseProtocolHandler),
             (r"/api/scope", ScopeCatalogHandler),
             (r"/favicon\.ico", IconHandler),
             (r"/web/(.*)", NoCacheStaticHandler, {"path": str(web_dir)}),
