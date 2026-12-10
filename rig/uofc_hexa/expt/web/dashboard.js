@@ -81,6 +81,7 @@
     exptControls: document.getElementById("expt-controls"),
     btnCop: document.getElementById("btn-cop"),
     btnStart: document.getElementById("btn-start"),
+    btnStartLbl: document.getElementById("btn-start-lbl"),
     btnStop: document.getElementById("btn-stop"),
     btnQuit: document.getElementById("btn-quit"),
     pillState: document.getElementById("pill-state"),
@@ -115,6 +116,8 @@
     inpSubjName: document.getElementById("inp-subj-name"),
     inpSubjHeight: document.getElementById("inp-subj-height"),
     inpSubjLeg: document.getElementById("inp-subj-leg"),
+    chkWakeMotion: document.getElementById("chk-wake-motion"),
+    chkPauseBlocks: document.getElementById("chk-pause-blocks"),
     btnToggleScope: document.getElementById("btn-toggle-scope"),
     scopePanel: document.getElementById("scope-panel"),
     scopeSelects: [
@@ -1506,10 +1509,24 @@
 
     // Button states (when controls enabled)
     if (geom.controls_enabled) {
+      const pausedBlocks = Boolean(summary.paused_between_blocks);
+      const waking = Boolean(summary.wake_active);
       dom.btnCop.classList.toggle("active", Boolean(summary.cop_measuring));
-      dom.btnStart.classList.toggle("ready", Boolean(summary.can_start && !summary.running && !summary.cop_measuring));
-      dom.btnStart.classList.toggle("dim", Boolean(summary.running || summary.cop_measuring));
+      dom.btnStart.classList.toggle("ready", Boolean(summary.can_start && !summary.running && !summary.cop_measuring && !pausedBlocks));
+      dom.btnStart.classList.toggle("resume", Boolean(pausedBlocks && !summary.running && !summary.cop_measuring));
+      dom.btnStart.classList.toggle("waking", waking);
+      dom.btnStart.classList.toggle("dim", Boolean((summary.running && !waking) || summary.cop_measuring));
       dom.btnStop.classList.toggle("active", Boolean(summary.running || summary.cop_measuring));
+      if (dom.btnStartLbl) {
+        const lbl = waking ? "Waking..." : (pausedBlocks ? "Resume" : "Start");
+        setTextIfChanged(dom.btnStartLbl, lbl);
+      }
+      if (dom.chkWakeMotion && document.activeElement !== dom.chkWakeMotion && typeof summary.wake_motion === "boolean") {
+        dom.chkWakeMotion.checked = summary.wake_motion;
+      }
+      if (dom.chkPauseBlocks && document.activeElement !== dom.chkPauseBlocks && typeof summary.pause_between_blocks === "boolean") {
+        dom.chkPauseBlocks.checked = summary.pause_between_blocks;
+      }
     }
 
     if (!summary.has_data) {
@@ -1674,6 +1691,24 @@
     inp.addEventListener("change", sendSubjectMetadata);
     inp.addEventListener("blur", sendSubjectMetadata);
   });
+
+  // Wake motion & Pause between blocks toggles
+  function sendRuntimeOptions() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({
+      cmd: "set_options",
+      options: {
+        wake_motion: Boolean(dom.chkWakeMotion && dom.chkWakeMotion.checked),
+        pause_between_blocks: Boolean(dom.chkPauseBlocks && dom.chkPauseBlocks.checked),
+      },
+    }));
+  }
+  if (dom.chkWakeMotion) {
+    dom.chkWakeMotion.addEventListener("change", () => { sendRuntimeOptions(); dom.chkWakeMotion.blur(); });
+  }
+  if (dom.chkPauseBlocks) {
+    dom.chkPauseBlocks.addEventListener("change", () => { sendRuntimeOptions(); dom.chkPauseBlocks.blur(); });
+  }
 
   // Optional Scope controls
   dom.btnToggleScope.addEventListener("click", () => {

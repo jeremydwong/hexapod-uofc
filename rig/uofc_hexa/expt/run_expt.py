@@ -211,8 +211,19 @@ class Session:
         trial_queue=None,
         subject: dict | None = None,
         subject_out_path: Path | str | None = None,
+        wake_motion: bool = True,
+        pause_between_blocks: bool = False,
     ):
         self.rx, self.cmd, self.trials, self.relay = rx, cmd, list(trials), relay
+        self.all_trials = list(trials)
+        self.block_spans = protocol.extract_block_spans(protocol_spec)
+        self.active_start_idx = 0
+        self.active_block_idx = 0
+        self.paused_between_blocks = False
+        self._pausing_for_block_idx: int | None = None
+        self.wake_motion = bool(wake_motion)
+        self.pause_between_blocks = bool(pause_between_blocks)
+        self._wake_token: int | None = None
         self.cop_est = cop_est
         self.cop_out_path = Path(cop_out_path) if cop_out_path is not None else None
         self._last_saved_cop_ts = None
@@ -236,8 +247,33 @@ class Session:
         self.done_at = None
         self.status = "waiting for the Speedgoat"
 
+    def set_options(self, opts: dict) -> None:
+        """Update live GUI runtime options (`wake_motion`, `pause_between_blocks`)."""
+        if not isinstance(opts, dict):
+            return
+        if "wake_motion" in opts:
+            self.wake_motion = bool(opts["wake_motion"])
+            print(f"Option updated: Wake motion = {'ON' if self.wake_motion else 'OFF'}")
+        if "pause_between_blocks" in opts:
+            self.pause_between_blocks = bool(opts["pause_between_blocks"])
+            print(f"Option updated: Pause between blocks = {'ON' if self.pause_between_blocks else 'OFF'}")
+
+    def _find_span_for_global_trial(self, global_idx: int) -> dict | None:
+        for sp in self.block_spans:
+            if sp["start"] <= global_idx < sp["end"]:
+                return sp
+        return None
+
+    def _next_block_label(self) -> str:
+        if 0 <= self.active_block_idx < len(self.block_spans):
+            sp = self.block_spans[self.active_block_idx]
+            return f"{sp['name']} ({sp['n_trials']} trials)"
+        return ""
+
     def can_load_protocol(self) -> bool:
-        """True only when idle/done and not measuring CoP (never while trials are running)."""
+        """True only when idle/done and not measuring CoP or running wake motion."""
+        if self._wake_token is not None:
+            return False
         if self.cop_est is not None and self.cop_est.active:
             return False
         if self.cmd.start_flag:
@@ -287,7 +323,14 @@ class Session:
             return False, msg
 
         self.cmd.start_flag = False
+        self.all_trials = list(new_trials)
         self.trials = list(new_trials)
+        self.block_spans = protocol.extract_block_spans(new_spec)
+        self.active_start_idx = 0
+        self.active_block_idx = 0
+        self.paused_between_blocks = False
+        self._pausing_for_block_idx = None
+        self._wake_token = None
         self.expected = command.table_sum(self.trials)
         self.protocol_name = new_name
         self.protocol_path = str(resolved.resolve())
@@ -326,7 +369,27 @@ class Session:
             return
         self.cop_est.start(self.rx)
 
+    def unpause_check(self) -> bool:
+        """Trigger a gentle ~2 s heave wake motion (`unpause_motion`) before Start/Resume if enabled.
+
+        Returns True if wake motion was started (caller should wait for wake_ack in `poll()`),
+        or False if no wake motion is needed and Start can be asserted immediately.
+        """
+        if not self.wake_motion:
+            return False
+        if self.relay is None or not hasattr(self.relay, "request_wake"):
+            return False
+        if self._wake_token is not None:
+            return True
+        self._wake_token = int(self.relay.request_wake())
+        self.status = "Wake motion: gentle heave (±5 mm, ~2 s)..."
+        print("unpause_check: running wake heave before starting/resuming")
+        return True
+
     def start(self):
+        if self._wake_token is not None:
+            self.status = "Wake motion in progress..."
+            return
         if self.cop_est is not None and self.cop_est.active:
             self.status = "Wait for CoP measurement to finish (or press Stop to cancel)"
             print(self.status)
@@ -345,15 +408,46 @@ class Session:
         if not relay_ok:
             print("Start ignored: hexapod relay is not ready or has faulted")
             return
+        if self.unpause_check():
+            return
+        resuming = self.paused_between_blocks
+        self.paused_between_blocks = False
+        self._pausing_for_block_idx = None
         self.cmd.start_flag, self.started, self.done_at = True, True, None
-        print("Start sent")
+        print("Resume sent" if resuming else "Start sent")
 
     def stop(self):
+        if self._wake_token is not None:
+            self._wake_token = None
+            self.status = "Wake motion cancelled"
+            print("Wake motion cancelled before Start")
         if self.cop_est is not None and self.cop_est.active:
             self.cop_est.cancel()
+        self._pausing_for_block_idx = None
         if self.cmd.start_flag:
             self.cmd.start_flag = False
             print("Stop sent: the Speedgoat finishes the current trial's return, then idles")
+
+    def _enter_block_pause(self, next_block_idx: int) -> None:
+        """Load the next block's remaining trials onto Speedgoat and pause for Resume."""
+        prev_name = self.block_spans[next_block_idx - 1]["name"] if next_block_idx > 0 else "block"
+        nxt = self.block_spans[next_block_idx]
+        remaining = list(self.all_trials[nxt["start"]:])
+        self.trials = remaining
+        self.active_start_idx = nxt["start"]
+        self.active_block_idx = next_block_idx
+        self.expected = command.table_sum(self.trials)
+        self.paused_between_blocks = True
+        self._pausing_for_block_idx = None
+        self.started = False
+        self.done_at = None
+        if self.trial_queue is not None:
+            self.trial_queue.put(list(remaining))
+        self.status = (
+            f"Paused after '{prev_name}' ({next_block_idx}/{len(self.block_spans)}) — "
+            f"press Resume for '{nxt['name']}' ({nxt['n_trials']} trials)"
+        )
+        print(self.status)
 
     def poll(self):
         cop_msg = self.cop_est.poll(self.rx) if self.cop_est is not None else ""
@@ -371,6 +465,37 @@ class Session:
                            + (f" ({self.rx.bad} bad: old model version?)" if self.rx.bad else ""))
             return
         st = int(s.state)
+
+        # Complete pending wake motion -> assert Start automatically as soon as heave finishes
+        if self._wake_token is not None:
+            if self.relay is not None and (self.relay.fault or self.relay.blind):
+                self._wake_token = None
+            elif self.relay is None or int(self.relay.wake_ack) == self._wake_token:
+                self._wake_token = None
+                resuming = self.paused_between_blocks
+                self.paused_between_blocks = False
+                self._pausing_for_block_idx = None
+                self.cmd.start_flag, self.started, self.done_at = True, True, None
+                print("Wake motion complete — Resume sent" if resuming else "Wake motion complete — Start sent")
+            else:
+                self.status = "Wake motion: gentle heave (±5 mm, ~2 s)..."
+                return
+
+        # Auto-pause between blocks: when the last trial of a non-final block enters RETURN,
+        # pull Start = 0 so Speedgoat finishes returning home and stops cleanly before the next block.
+        if (self.pause_between_blocks and self.cmd.start_flag
+                and self._pausing_for_block_idx is None
+                and len(self.block_spans) > 1
+                and st == S_RETURN):
+            global_idx = self.active_start_idx + max(1, int(s.trial)) - 1
+            cur_span = self._find_span_for_global_trial(global_idx)
+            if (cur_span is not None
+                    and cur_span["index"] < len(self.block_spans)
+                    and global_idx == cur_span["end"] - 1):
+                self._pausing_for_block_idx = cur_span["index"]  # 0-based index of the next block
+                self.cmd.start_flag = False
+                print(f"Block boundary reached after '{cur_span['name']}': pausing after return to home")
+
         if self.relay is not None and self.relay.fault:
             self.cmd.start_flag = False
             self.status = f"HEXAPOD RELAY FAULT, platform paused: {self.relay.fault}"
@@ -388,13 +513,22 @@ class Session:
             self.status = "FAULT (host link lost): stop and restart the app on the Speedgoat"
         elif self.cop_est is not None and self.cop_est.active:
             self.status = cop_msg
+        elif self._pausing_for_block_idx is not None and st in (S_IDLE, S_DONE):
+            self._enter_block_pause(self._pausing_for_block_idx)
         elif not self.started:
-            if self.auto_start:
-                self.start()
-            if self.cop_est is not None and self.cop_est.result is not None:
-                self.status = f"{cop_msg} — press Start"
+            if self.paused_between_blocks:
+                nxt_lbl = self._next_block_label()
+                self.status = (
+                    f"Paused between blocks — press Resume for {nxt_lbl}"
+                    if nxt_lbl else "Paused between blocks — press Resume"
+                )
             else:
-                self.status = "table loaded: press Measure CoP or Start"
+                if self.auto_start:
+                    self.start()
+                if self.cop_est is not None and self.cop_est.result is not None:
+                    self.status = f"{cop_msg} — press Start"
+                else:
+                    self.status = "table loaded: press Measure CoP or Start"
         elif st == S_DONE or (st == S_IDLE and not self.cmd.start_flag):
             self.cmd.start_flag = False
             self.done_at = self.done_at or time.perf_counter()
@@ -409,18 +543,20 @@ class Session:
         """Snapshot of UI/button state for DashboardServer.set_state() (call on main thread)."""
         s = self.rx.last
         cop_measuring = bool(self.cop_est is not None and self.cop_est.active)
+        wake_active = bool(self._wake_token is not None)
         cop_baseline_mm = self.cop_est.center_mm if self.cop_est is not None else None
         relay_ok = self.relay is None or (self.relay.ready and not self.relay.fault and not self.relay.blind)
         st = None if s is None else int(s.state)
         can_start = bool(
             s is not None
             and not cop_measuring
+            and not wake_active
             and self.loaded(s)
             and st in (S_IDLE, S_DONE)
             and relay_ok
             and not self.cmd.start_flag
         )
-        running = bool(self.cmd.start_flag or (st is not None and st not in _TERMINAL_STATES))
+        running = bool(wake_active or self.cmd.start_flag or (st is not None and st not in _TERMINAL_STATES))
         return {
             "status": self.status,
             "cop_baseline_mm": cop_baseline_mm,
@@ -431,6 +567,11 @@ class Session:
             "protocol_name": self.protocol_name,
             "protocol_path": self.protocol_path,
             "subject": dict(self.subject),
+            "wake_motion": self.wake_motion,
+            "wake_active": wake_active,
+            "pause_between_blocks": self.pause_between_blocks,
+            "paused_between_blocks": self.paused_between_blocks,
+            "next_block_name": self._next_block_label() if self.paused_between_blocks else "",
         }
 
 
@@ -452,6 +593,8 @@ def drain_commands(cmd_queue: queue.SimpleQueue[Any], session: Session, dash_srv
                     dash_srv.protocol_path = session.protocol_path
             elif kind == "set_metadata" and isinstance(payload, dict):
                 session.set_subject(payload)
+            elif kind == "set_options" and isinstance(payload, dict):
+                session.set_options(payload)
         elif item == "measure_cop":
             session.measure_cop()
         elif item == "start":
@@ -588,6 +731,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--subject-name", default="", help="optional subject name/ID stored in session metadata")
     parser.add_argument("--subject-height", type=float, default=None, help="optional subject height (cm) in metadata")
     parser.add_argument("--subject-leg-length", type=float, default=None, help="optional leg length (cm) in metadata")
+    parser.add_argument("--wake-motion", action=argparse.BooleanOptionalAction, default=True,
+                        help="run a gentle ~2 s heave wake motion before Start/Resume (default: on)")
+    parser.add_argument("--pause-between-blocks", action=argparse.BooleanOptionalAction, default=False,
+                        help="auto-pause at block boundaries so Start toggles to Resume (default: off)")
     parser.add_argument("--no-log-file", action="store_true", help="do not duplicate terminal output to a .log file")
     parser.add_argument("--scene", action=argparse.BooleanOptionalAction, default=None,
                         help="legacy --ui matplotlib only: separate three.js 3D scene in the browser "
@@ -783,6 +930,8 @@ def main(argv: list[str] | None = None):
                 trial_queue=trial_queue,
                 subject=init_subject,
                 subject_out_path=subject_json,
+                wake_motion=bool(args.wake_motion),
+                pause_between_blocks=bool(args.pause_between_blocks),
             )
             last_status = None
             ctrl_bar = None
@@ -850,6 +999,7 @@ def main(argv: list[str] | None = None):
                     on_command=cmd_queue.put,
                     on_protocol_load=lambda p: cmd_queue.put(("load_protocol", p)),
                     on_metadata=lambda m: cmd_queue.put(("set_metadata", m)),
+                    on_options=lambda o: cmd_queue.put(("set_options", o)),
                     open_window=False,
                 ).start()
                 tick()

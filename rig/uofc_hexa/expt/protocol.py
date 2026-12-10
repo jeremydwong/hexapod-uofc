@@ -42,6 +42,7 @@ from uofc_hexa.expt.fsm import COLUMNS, LIMITS_MM
 AXES = {"surge": 1, "sway": 2, 1: 1, 2: 2}
 AXIS_NAMES = {1: "surge", 2: "sway"}
 GRAVITY_M_S2 = 9.80665
+PLATFORM_MAX_ACCEL_G = 0.66  # PS-6TL-350 horizontal surge/sway tech-sheet peak acceleration
 SMOOTHSTEP_PEAK_VEL = 1.875
 SMOOTHSTEP_PEAK_ACCEL = 10.0 / math.sqrt(3.0)  # ~5.7735026919
 
@@ -51,7 +52,7 @@ ORDER_MODES = (
     "unpredictable_pseudo",
     "alternating",
 )
-DELAY_MODES = ("none", "fixed", "random_uniform")
+DELAY_MODES = ("none", "fixed", "random_uniform", "random_exponential")
 
 DEFAULT_DEFAULTS = {
     "peak_speed_mm_s": 150.0,
@@ -291,6 +292,198 @@ def estimate_move_kinematics(
     }
 
 
+def estimate_max_performance(
+    distance_mm: float,
+    max_speed_mm_s: float = command.MAX_PEAK_SPEED_MM_S,
+    max_accel_g: float = PLATFORM_MAX_ACCEL_G,
+    min_move_s: float = 0.2,
+) -> dict:
+    """Compute the fastest smoothstep move achievable for `distance_mm` under platform limits.
+
+    Checks three limits simultaneously:
+      1. Software/controller speed cap (`max_speed_mm_s`, default 500 mm/s)
+      2. PS-6TL-350 horizontal acceleration limit (`max_accel_g`, default 0.66 G)
+      3. Minimum smoothstep duration (`min_move_s`, default 0.2 s)
+    """
+    dist = abs(float(distance_mm))
+    if dist <= 0.0:
+        return {
+            "distance_mm": 0.0,
+            "min_duration_s": float(min_move_s),
+            "max_achievable_speed_mm_s": 0.0,
+            "peak_accel_g": 0.0,
+            "limiting_factor": "stationary (0 mm)",
+        }
+    t_speed = SMOOTHSTEP_PEAK_VEL * dist / max(float(max_speed_mm_s), 1e-6)
+    a_max_mm_s2 = float(max_accel_g) * GRAVITY_M_S2 * 1000.0
+    t_accel = math.sqrt(SMOOTHSTEP_PEAK_ACCEL * dist / max(a_max_mm_s2, 1e-6))
+    t_min = float(min_move_s)
+
+    best_t = max(t_speed, t_accel, t_min)
+    if best_t == t_accel and t_accel > t_speed and t_accel > t_min:
+        limiter = f"{max_accel_g:g} G accel limit"
+    elif best_t == t_speed and t_speed >= t_min:
+        limiter = f"{max_speed_mm_s:g} mm/s speed cap"
+    else:
+        limiter = f"{t_min:g} s min duration"
+
+    max_v = SMOOTHSTEP_PEAK_VEL * dist / best_t
+    peak_g = (SMOOTHSTEP_PEAK_ACCEL * dist / (best_t ** 2)) / (GRAVITY_M_S2 * 1000.0)
+    return {
+        "distance_mm": dist,
+        "min_duration_s": best_t,
+        "max_achievable_speed_mm_s": max_v,
+        "peak_accel_g": peak_g,
+        "limiting_factor": limiter,
+    }
+
+
+def smoothstep_profile(
+    distance_mm: float,
+    peak_speed_mm_s: float,
+    min_move_s: float = 0.2,
+    n_pts: int = 200,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return `(t_s, pos_mm, vel_mm_s, accel_g)` for the Speedgoat 5th-order smoothstep move."""
+    dist = float(distance_mm)
+    kin = estimate_move_kinematics(abs(dist), peak_speed_mm_s, min_move_s=min_move_s)
+    T = kin["duration_s"]
+    u = np.linspace(0.0, 1.0, max(10, int(n_pts)))
+    t = u * T
+    s = u ** 3 * (10.0 - 15.0 * u + 6.0 * u ** 2)
+    ds_du = 30.0 * (u ** 2) * ((1.0 - u) ** 2)
+    d2s_du2 = 60.0 * u * (1.0 - u) * (1.0 - 2.0 * u)
+    pos = dist * s
+    vel = dist * ds_du / T
+    accel_g = (dist * d2s_du2 / (T ** 2)) / (GRAVITY_M_S2 * 1000.0)
+    return t, pos, vel, accel_g
+
+
+def make_quiet_stance_template(
+    duration_s: float = 30.0,
+    label: str | None = None,
+    template_id: str | None = None,
+) -> dict:
+    """Create a 0 mm quiet-stance trial template that records for `duration_s` with no motion.
+
+    Works on existing Speedgoat firmware (zero rebuild): sets distance=0, wide CoP gates,
+    and `thresh_seconds_cop_stable = max_wait_s = duration_s` so WAIT_COP holds cleanly for
+    `duration_s` seconds while logging all 1 kHz force/CoP/aux/TTL streams.
+    """
+    dur = max(1.0, float(duration_s))
+    lbl = label or f"Quiet Stance ({dur:g} s)"
+    tid = template_id or sanitize_filename(f"quiet_stance_{dur:g}s")
+    return {
+        "id": tid,
+        "label": lbl,
+        "axis": "surge",
+        "distance_mm": 0.0,
+        "peak_speed_mm_s": 100.0,
+        "thresh_seconds_cop_stable": dur,
+        "max_wait_s": dur,
+        "cop_radius_mm": 200.0,
+        "cop_sd_mm": 100.0,
+        "trial_kind": "quiet_stance",
+        "duration_s": dur,
+    }
+
+
+def parse_magnitude_list(text: str) -> list[float]:
+    """Parse a comma/space-separated list of magnitudes (mm), e.g. '20, 40, 60' or '-50, 50'."""
+    tokens = [tok for tok in re.split(r"[\s,;]+", str(text).strip()) if tok]
+    if not tokens:
+        raise ValueError("Enter at least one perturbation magnitude (mm)")
+    vals: list[float] = []
+    for tok in tokens:
+        v = float(tok)
+        if not math.isfinite(v):
+            raise ValueError(f"Non-finite magnitude: {tok!r}")
+        vals.append(v)
+    return vals
+
+
+def expand_magnitude_sweep(
+    axis: str,
+    magnitudes_mm: list[float],
+    peak_speed_mm_s: float,
+    *,
+    symmetric: bool = False,
+    existing_ids: set[str] | None = None,
+) -> list[dict]:
+    """Build trial-type templates across a fixed list of amplitudes (optionally ± symmetric)."""
+    if axis not in AXES:
+        raise ValueError(f"Axis must be 'surge' or 'sway', not {axis!r}")
+    axis_name = AXIS_NAMES[AXES[axis]]
+    axis_id = AXES[axis]
+    lo, hi = LIMITS_MM[axis_id]
+
+    expanded: list[float] = []
+    for mag in magnitudes_mm:
+        val = float(mag)
+        if symmetric and val != 0.0:
+            expanded.extend([abs(val), -abs(val)])
+        else:
+            expanded.append(val)
+
+    # Deduplicate while preserving order
+    unique_mags: list[float] = []
+    for val in expanded:
+        rval = round(val, 3)
+        if rval not in unique_mags:
+            unique_mags.append(rval)
+
+    used = set(existing_ids or ())
+    out: list[dict] = []
+    for mag in unique_mags:
+        if not (lo <= mag <= hi):
+            raise ValueError(f"Magnitude {mag:g} mm outside {axis_name} safe limits [{lo:g}, {hi:g}] mm")
+        if axis_name == "surge":
+            dir_lbl = "Anterior Surge" if mag > 0 else ("Posterior Surge" if mag < 0 else "Catch Surge")
+        else:
+            dir_lbl = "Sway Right" if mag > 0 else ("Sway Left" if mag < 0 else "Catch Sway")
+        label = f"{dir_lbl} ({mag:+g} mm)" if mag != 0 else "Catch Trial (0 mm)"
+        base_id = sanitize_filename(f"{axis_name}_{'pos' if mag > 0 else ('neg' if mag < 0 else 'zero')}_{abs(mag):g}")
+        tid = base_id
+        suffix = 2
+        while tid in used:
+            tid = f"{base_id}_{suffix}"
+            suffix += 1
+        used.add(tid)
+        out.append({
+            "id": tid,
+            "label": label,
+            "axis": axis_name,
+            "distance_mm": mag,
+            "peak_speed_mm_s": float(peak_speed_mm_s),
+        })
+    return out
+
+
+def extract_block_spans(spec: dict | None) -> list[dict]:
+    """Return contiguous sequential block spans `[{index, name, condition, start, end, n_trials}]`."""
+    trials = (spec or {}).get("trials") or []
+    if not trials:
+        return []
+    spans: list[dict] = []
+    for i, tr in enumerate(trials):
+        bname = str(tr.get("block") or "").strip()
+        cond = str(tr.get("condition") or "").strip()
+        if not spans or spans[-1]["name"] != bname:
+            spans.append({
+                "index": len(spans) + 1,
+                "name": bname or f"Block {len(spans) + 1}",
+                "raw_name": bname,
+                "condition": cond,
+                "start": i,
+                "end": i + 1,
+                "n_trials": 1,
+            })
+        else:
+            spans[-1]["end"] = i + 1
+            spans[-1]["n_trials"] += 1
+    return spans
+
+
 def validate_trial_type(trial_type: dict, defaults: dict | None = None) -> list[str]:
     """Validate a single trial template against rig safe limits; returns list of error strings."""
     errors: list[str] = []
@@ -471,6 +664,26 @@ def _sample_delay(block_cfg: dict, rng: np.random.Generator) -> float:
         if not math.isfinite(val) or val < 0:
             raise ValueError(f"fixed delay_s must be >= 0, not {val!r}")
         return round(val, 3)
+    if delay_mode == "random_exponential":
+        lo = float(block_cfg.get("delay_min_s", 0.5))
+        med = float(block_cfg.get("delay_median_s", 1.5))
+        hi = float(block_cfg.get("delay_max_s", 4.0))
+        if not (math.isfinite(lo) and math.isfinite(med) and math.isfinite(hi)):
+            raise ValueError("random_exponential delay parameters must be finite numbers")
+        if lo < 0 or hi < lo:
+            raise ValueError(f"random_exponential requires 0 <= delay_min_s <= delay_max_s (got [{lo}, {hi}])")
+        if med <= lo:
+            raise ValueError(f"random_exponential requires delay_median_s ({med}) > delay_min_s ({lo})")
+        if hi == lo:
+            return round(lo, 3)
+        # Inverse-CDF exact sample from exponential shifted by `lo` and truncated at `hi`.
+        # Untruncated median above `lo` is (med - lo), so lambda = ln(2) / (med - lo).
+        span = hi - lo
+        lam = math.log(2.0) / max(med - lo, 1e-6)
+        u = float(rng.uniform(0.0, 1.0))
+        cdf_max = -math.expm1(-lam * span)  # 1 - exp(-lam * span), numerically stable
+        sample = lo - math.log1p(-u * cdf_max) / lam
+        return round(min(hi, max(lo, sample)), 2)
 
     # random_uniform
     lo = float(block_cfg.get("delay_min_s", 0.5))
@@ -529,6 +742,10 @@ def generate_block_trials(
             trial["condition"] = condition
         if tt.get("label"):
             trial["label"] = str(tt["label"])
+        if tt.get("trial_kind"):
+            trial["trial_kind"] = str(tt["trial_kind"])
+        if tt.get("duration_s") is not None:
+            trial["duration_s"] = round(float(tt["duration_s"]), 3)
         trial["trial_type"] = str(tt["id"])
         trial["delay_mode"] = delay_mode
         trials.append(trial)

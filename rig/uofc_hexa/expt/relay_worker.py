@@ -39,6 +39,31 @@ _STALE_HOLD_S = relay.STALE_HOLD_S
 _STALE_FAULT_S = relay.STALE_FAULT_S
 _MAX_SLEW_MM_S = relay.MAX_SLEW_MM_S
 
+WAKE_HEAVE_MM = 5.0       # gentle vertical heave (+5 mm up and back to 0) to wake all 6 actuators
+WAKE_DURATION_S = 2.0     # total duration (1 s up + 1 s back, deterministic smoothstep, ~9.4 mm/s peak)
+
+
+def unpause_motion_heave_mm(
+    elapsed_s: float,
+    duration_s: float = WAKE_DURATION_S,
+    amplitude_mm: float = WAKE_HEAVE_MM,
+) -> float:
+    """Deterministic gentle heave-up-and-back smoothstep trajectory (mm) for `unpause_motion()`.
+
+    Moves smoothly 0 -> +amplitude_mm over the first half and +amplitude_mm -> 0 over the second half,
+    waking all 6 actuators simultaneously without horizontal sway/surge disturbance.
+    """
+    if duration_s <= 0.0 or elapsed_s <= 0.0 or elapsed_s >= duration_s:
+        return 0.0
+    half = 0.5 * duration_s
+    if elapsed_s <= half:
+        u = elapsed_s / half
+        s = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+    else:
+        u = (elapsed_s - half) / half
+        s = 1.0 - (u * u * u * (10.0 - 15.0 * u + 6.0 * u * u))
+    return float(amplitude_mm) * s
+
 
 class _MockLib:
     """Pure-Python stand-in for the ForceSeatDI ctypes CDLL used by MockDevice."""
@@ -372,6 +397,12 @@ def run_relay_worker(
             streaming = True
             _publish(ready_flag=1, alive_flag=1)
 
+            wake_dur = 0.4 if mock_device else WAKE_DURATION_S
+            wake_running = False
+            wake_t0 = 0.0
+            wake_cur_req = int(bus.wake_ack)
+            bus.wake_active = False
+
             k = 0
             while not bus.relay_stop:
                 k += 1
@@ -439,6 +470,26 @@ def run_relay_worker(
 
                 if not np.all(np.isfinite(sp)) or np.max(np.abs(sp)) > bound:
                     raise RuntimeError(f"Speedgoat setpoint {np.round(sp, 2)} outside ±{bound:g} mm")
+
+                # Handle optional gentle wake heave (`unpause_motion()`) requested before Start / Resume
+                req_tok = bus.wake_req
+                if not wake_running and req_tok != wake_cur_req:
+                    wake_running = True
+                    wake_t0 = now
+                    wake_cur_req = req_tok
+                    bus.wake_active = True
+                    print(f"relay: running unpause_motion() wake heave (+{WAKE_HEAVE_MM:g} mm, {wake_dur:g} s)")
+                if wake_running:
+                    el_w = now - wake_t0
+                    if el_w >= wake_dur:
+                        wake_running = False
+                        bus.wake_active = False
+                        bus.wake_ack = wake_cur_req
+                        print("relay: unpause_motion() wake heave complete")
+                    else:
+                        heave_off = unpause_motion_heave_mm(el_w, wake_dur, WAKE_HEAVE_MM)
+                        sp = sp.copy()
+                        sp[2] = float(np.clip(sp[2] + heave_off, -bound, bound))
 
                 if age <= _STALE_HOLD_S:
                     step = _MAX_SLEW_MM_S * dt

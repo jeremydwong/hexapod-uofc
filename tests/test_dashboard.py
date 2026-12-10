@@ -717,6 +717,133 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
             self.assertEqual(saved, {"name": "Jane Doe", "height_cm": 172.4, "leg_length_cm": 89.5})
             self.assertEqual(json.loads(subj_path.read_text(encoding="utf-8")), saved)
 
+    def test_wake_motion_unpause_check_and_pause_between_blocks_resume(self):
+        from uofc_hexa.expt import relay_worker
+        from uofc_hexa.expt.fsm import S_RETURN
+
+        # 1. Verify gentle heave wake trajectory: 0 at start/end, +5 mm peak at midpoint
+        self.assertAlmostEqual(relay_worker.unpause_motion_heave_mm(0.0, 2.0, 5.0), 0.0, places=6)
+        self.assertAlmostEqual(relay_worker.unpause_motion_heave_mm(1.0, 2.0, 5.0), 5.0, places=6)
+        self.assertAlmostEqual(relay_worker.unpause_motion_heave_mm(2.0, 2.0, 5.0), 0.0, places=6)
+
+        # 2. Multi-block protocol (2 blocks of 2 trials each) with Wake motion + Pause between blocks
+        spec = {
+            "name": "two_block_test",
+            "defaults": {"random_s": 0.5, "peak_speed_mm_s": 150, "thresh_seconds_cop_stable": 1.0,
+                         "cop_radius_mm": 30, "cop_sd_mm": 10, "max_wait_s": 3.0},
+            "trials": [
+                {"axis": "surge", "distance_mm": 40, "block": "BlockA"},
+                {"axis": "surge", "distance_mm": -40, "block": "BlockA"},
+                {"axis": "sway", "distance_mm": 30, "block": "BlockB"},
+                {"axis": "sway", "distance_mm": -30, "block": "BlockB"},
+            ],
+        }
+        _, trials = run_expt.protocol.validate_spec(spec)
+
+        class _FakeRelay:
+            ready = True
+            fault = None
+            blind = None
+            wake_ack = 0
+            wake_active = False
+
+            def __init__(self):
+                self.req_count = 0
+
+            def request_wake(self):
+                self.req_count += 1
+                self.wake_active = True
+                return self.req_count
+
+        def _make_state(state_code, tr_num, cur_trials):
+            vals = {f: 0.0 for f in packet.FIELDS}
+            vals.update({
+                "magic": packet.MAGIC,
+                "version": packet.VERSION,
+                "state": float(state_code),
+                "trial": float(tr_num),
+                "n_trials": float(len(cur_trials)),
+                "n_loaded": float(len(cur_trials)),
+                "n_rejected": 0.0,
+                "table_sum": command.table_sum(cur_trials),
+                "host_ok": 1.0,
+            })
+            return packet.State(*[vals[f] for f in packet.FIELDS])
+
+        rx = SimpleNamespace(
+            last=_make_state(S_IDLE, 1, trials),
+            bad=0,
+            sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)),
+        )
+        cmd = SimpleNamespace(start_flag=False)
+        relay_stub = _FakeRelay()
+        tq: queue.SimpleQueue = queue.SimpleQueue()
+        session = run_expt.Session(
+            rx, cmd, trials, False, False,
+            relay=relay_stub,
+            protocol_name="two_block_test",
+            protocol_spec=spec,
+            trial_queue=tq,
+            wake_motion=True,
+            pause_between_blocks=True,
+        )
+
+        # Start triggers unpause_check -> wake heave (cmd.start_flag stays False until wake finishes!)
+        session.start()
+        self.assertEqual(relay_stub.req_count, 1)
+        self.assertFalse(cmd.start_flag)
+        self.assertTrue(session.ui_state()["wake_active"])
+
+        # Complete wake heave -> poll() immediately asserts start_flag = True
+        relay_stub.wake_ack = 1
+        relay_stub.wake_active = False
+        session.poll()
+        self.assertTrue(cmd.start_flag)
+        self.assertFalse(session.ui_state()["wake_active"])
+
+        # Reach last trial of BlockA (trial 2) entering S_RETURN -> auto-pause pulls start_flag = False
+        rx.last = _make_state(S_RETURN, 2, trials)
+        session.poll()
+        self.assertFalse(cmd.start_flag)
+
+        # Speedgoat returns home -> S_IDLE -> Session loads BlockB onto trial_queue & sets paused_between_blocks
+        rx.last = _make_state(S_IDLE, 2, trials)
+        session.poll()
+        self.assertTrue(session.paused_between_blocks)
+        self.assertEqual(len(session.trials), 2)
+        pushed_b = tq.get_nowait()
+        self.assertEqual(len(pushed_b), 2)
+        self.assertIn("BlockB", session.ui_state()["next_block_name"])
+
+        # Once Speedgoat finishes loading BlockB, clicking Resume (start()) triggers wake motion #2 -> Start!
+        rx.last = _make_state(S_IDLE, 1, pushed_b)
+        session.poll()
+        self.assertTrue(session.ui_state()["can_start"])
+        self.assertTrue(session.ui_state()["paused_between_blocks"])
+
+        session.start()
+        self.assertEqual(relay_stub.req_count, 2)
+        self.assertFalse(cmd.start_flag)
+        relay_stub.wake_ack = 2
+        relay_stub.wake_active = False
+        session.poll()
+        self.assertTrue(cmd.start_flag)
+        self.assertFalse(session.paused_between_blocks)
+
+        # DashboardServer set_options WS routing
+        opts_seen: list[dict] = []
+        srv = dashboard.DashboardServer(
+            dashboard._SyntheticReceiver(window_s=5.0),
+            on_options=opts_seen.append,
+            open_window=False,
+            bind=False,
+        )
+        self.assertTrue(srv.handle_message({
+            "cmd": "set_options",
+            "options": {"wake_motion": False, "pause_between_blocks": True},
+        }))
+        self.assertEqual(opts_seen[-1], {"wake_motion": False, "pause_between_blocks": True})
+
 
 if __name__ == "__main__":
     unittest.main()

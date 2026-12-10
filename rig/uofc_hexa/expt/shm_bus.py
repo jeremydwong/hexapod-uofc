@@ -40,6 +40,9 @@ CMD_STOP_OFF = 17
 RELAY_STOP_OFF = 18
 RX_STOP_OFF = 19
 N_TRIALS_OFF = 20  # int32 (<i)
+WAKE_REQ_OFF = 24  # uint32 (<I): incremented by UI/Session to trigger unpause wake heave
+WAKE_ACK_OFF = 28  # uint32 (<I): set to wake_req by relay_worker once wake heave finishes
+WAKE_ACTIVE_OFF = 32  # uint8 (B): 1 while relay_worker is executing wake heave, 0 otherwise
 
 STATE_SEQ_OFF = 64
 STATE_RAW_OFF = 72
@@ -272,6 +275,37 @@ class ShmBus:
     @n_trials.setter
     def n_trials(self, value: int) -> None:
         struct.pack_into("<i", self._shm.buf, N_TRIALS_OFF, int(value))
+
+    @property
+    def wake_req(self) -> int:
+        return struct.unpack_from("<I", self._shm.buf, WAKE_REQ_OFF)[0]
+
+    @wake_req.setter
+    def wake_req(self, value: int) -> None:
+        struct.pack_into("<I", self._shm.buf, WAKE_REQ_OFF, int(value) & 0xFFFFFFFF)
+
+    def request_wake(self) -> int:
+        nxt = (self.wake_req + 1) & 0xFFFFFFFF
+        if nxt == 0:
+            nxt = 1
+        self.wake_req = nxt
+        return nxt
+
+    @property
+    def wake_ack(self) -> int:
+        return struct.unpack_from("<I", self._shm.buf, WAKE_ACK_OFF)[0]
+
+    @wake_ack.setter
+    def wake_ack(self, value: int) -> None:
+        struct.pack_into("<I", self._shm.buf, WAKE_ACK_OFF, int(value) & 0xFFFFFFFF)
+
+    @property
+    def wake_active(self) -> bool:
+        return bool(self._shm.buf[WAKE_ACTIVE_OFF])
+
+    @wake_active.setter
+    def wake_active(self, value: bool) -> None:
+        self._shm.buf[WAKE_ACTIVE_OFF] = 1 if value else 0
 
     # --- Latest state slot (single writer: IO worker) ---
 
@@ -612,6 +646,17 @@ class ShmPoseView:
     def read_failures(self) -> int:
         snap = self._bus.read_relay()
         return 0 if snap is None else snap["read_failures"]
+
+    def request_wake(self) -> int:
+        return self._bus.request_wake()
+
+    @property
+    def wake_ack(self) -> int:
+        return self._bus.wake_ack
+
+    @property
+    def wake_active(self) -> bool:
+        return self._bus.wake_active
 
     @property
     def alive(self) -> bool:

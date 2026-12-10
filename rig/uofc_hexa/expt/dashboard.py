@@ -211,6 +211,11 @@ def build_payload(
     protocol_name: str = "",
     protocol_path: str = "",
     subject: dict | None = None,
+    wake_motion: bool = True,
+    wake_active: bool = False,
+    pause_between_blocks: bool = False,
+    paused_between_blocks: bool = False,
+    next_block_name: str = "",
     scope_registry: scope.ScopeRegistry | None = None,
     scope_channels: list[str] | tuple[str, ...] | None = None,
     include_history: bool = True,
@@ -277,6 +282,11 @@ def build_payload(
                 "protocol_name": str(protocol_name or ""),
                 "protocol_path": str(protocol_path or ""),
                 "subject": clean_subject,
+                "wake_motion": bool(wake_motion),
+                "wake_active": bool(wake_active),
+                "pause_between_blocks": bool(pause_between_blocks),
+                "paused_between_blocks": bool(paused_between_blocks),
+                "next_block_name": str(next_block_name or ""),
                 "scope_catalog_ver": scope_cat_ver,
             },
             "history": None,
@@ -333,6 +343,11 @@ def build_payload(
         "protocol_name": str(protocol_name or ""),
         "protocol_path": str(protocol_path or ""),
         "subject": clean_subject,
+        "wake_motion": bool(wake_motion),
+        "wake_active": bool(wake_active),
+        "pause_between_blocks": bool(pause_between_blocks),
+        "paused_between_blocks": bool(paused_between_blocks),
+        "next_block_name": str(next_block_name or ""),
         "scope_catalog_ver": scope_cat_ver,
     }
 
@@ -552,6 +567,7 @@ class DashboardServer:
         on_command=None,
         on_protocol_load=None,
         on_metadata=None,
+        on_options=None,
         open_window: bool = True,
         window_title: str | None = None,
         web_dir: Path | None = None,
@@ -574,6 +590,7 @@ class DashboardServer:
         self.on_command = on_command
         self.on_protocol_load = on_protocol_load
         self.on_metadata = on_metadata
+        self.on_options = on_options
         self._open_window = bool(open_window)
         self._window_title = window_title or (
             f"Hexapod — {self.protocol_name}" if self.protocol_name else "Hexapod Live"
@@ -599,6 +616,11 @@ class DashboardServer:
             "protocol_name": self.protocol_name,
             "protocol_path": self.protocol_path,
             "subject": dict(subject) if isinstance(subject, dict) else {"name": "", "height_cm": None, "leg_length_cm": None},
+            "wake_motion": True,
+            "wake_active": False,
+            "pause_between_blocks": False,
+            "paused_between_blocks": False,
+            "next_block_name": "",
         }
         self._scope_channels: list[str] = []
         self._last_full_msg: str | None = None
@@ -654,6 +676,11 @@ class DashboardServer:
         protocol_name: str | None = None,
         protocol_path: str | None = None,
         subject: dict | None = None,
+        wake_motion: bool | None = None,
+        wake_active: bool | None = None,
+        pause_between_blocks: bool | None = None,
+        paused_between_blocks: bool | None = None,
+        next_block_name: str | None = None,
     ) -> None:
         """Optionally push UI status fields thread-safely (alternative to passing `status_fn`)."""
         with self._state_lock:
@@ -677,6 +704,16 @@ class DashboardServer:
                 self.protocol_path = str(protocol_path)
             if subject is not None:
                 self._pushed_state["subject"] = dict(subject)
+            if wake_motion is not None:
+                self._pushed_state["wake_motion"] = bool(wake_motion)
+            if wake_active is not None:
+                self._pushed_state["wake_active"] = bool(wake_active)
+            if pause_between_blocks is not None:
+                self._pushed_state["pause_between_blocks"] = bool(pause_between_blocks)
+            if paused_between_blocks is not None:
+                self._pushed_state["paused_between_blocks"] = bool(paused_between_blocks)
+            if next_block_name is not None:
+                self._pushed_state["next_block_name"] = str(next_block_name)
 
     def set_scope_channels(self, channels: list[str] | tuple[str, ...]) -> list[str]:
         cleaned: list[str] = []
@@ -701,6 +738,8 @@ class DashboardServer:
                 for key in (
                     "status", "cop_baseline_mm", "cop_measuring", "running", "can_start",
                     "can_load_protocol", "protocol_name", "protocol_path", "subject",
+                    "wake_motion", "wake_active", "pause_between_blocks", "paused_between_blocks",
+                    "next_block_name",
                 ):
                     if key in res:
                         state[key] = res[key]
@@ -724,6 +763,11 @@ class DashboardServer:
             protocol_name=str(st.get("protocol_name") or self.protocol_name),
             protocol_path=str(st.get("protocol_path") or self.protocol_path),
             subject=st.get("subject"),
+            wake_motion=bool(st.get("wake_motion", True)),
+            wake_active=bool(st.get("wake_active", False)),
+            pause_between_blocks=bool(st.get("pause_between_blocks", False)),
+            paused_between_blocks=bool(st.get("paused_between_blocks", False)),
+            next_block_name=str(st.get("next_block_name") or ""),
             scope_registry=self.scope_registry,
             scope_channels=st.get("scope_channels"),
             include_history=include_history,
@@ -768,6 +812,21 @@ class DashboardServer:
                         self.on_metadata(dict(subj))
                     except Exception as e:
                         print(f"dashboard set_metadata error: {type(e).__name__}: {e}", file=sys.stderr)
+                return True
+            return False
+        if cmd == "set_options":
+            opts = data.get("options")
+            if isinstance(opts, dict):
+                with self._state_lock:
+                    if "wake_motion" in opts:
+                        self._pushed_state["wake_motion"] = bool(opts["wake_motion"])
+                    if "pause_between_blocks" in opts:
+                        self._pushed_state["pause_between_blocks"] = bool(opts["pause_between_blocks"])
+                if callable(self.on_options):
+                    try:
+                        self.on_options(dict(opts))
+                    except Exception as e:
+                        print(f"dashboard set_options error: {type(e).__name__}: {e}", file=sys.stderr)
                 return True
             return False
         if cmd == "scope_set":

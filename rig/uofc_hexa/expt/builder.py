@@ -36,8 +36,22 @@ DELAY_LABELS = {
     "none": "No Delay (0 s)",
     "fixed": "Fixed Delay",
     "random_uniform": "Random Uniform",
+    "random_exponential": "Random Exponential (Truncated)",
 }
 DELAY_FROM_LABEL = {v: k for k, v in DELAY_LABELS.items()}
+
+# Distinct block color palette shared between the right-hand Block Flow cards and Timeline shading.
+# Each entry: (card_bg, accent_border, timeline_tint)
+BLOCK_PALETTE = [
+    ("#e8f4fd", "#1d70b8", "#e8f4fd"),  # blue
+    ("#fef3e6", "#d97706", "#fef3e6"),  # amber
+    ("#eafaf1", "#16a34a", "#eafaf1"),  # emerald
+    ("#f5eef8", "#8e44ad", "#f5eef8"),  # purple
+    ("#fdedec", "#dc2626", "#fdedec"),  # coral red
+    ("#e8f8f5", "#0d9488", "#e8f8f5"),  # teal
+    ("#fdf2f8", "#db2777", "#fdf2f8"),  # pink
+    ("#f1f5f9", "#475569", "#f1f5f9"),  # slate
+]
 
 QUICK_TEMPLATES = {
     "Anterior Surge (+60 mm)": {"label": "Anterior Surge (+60 mm)", "axis": "surge", "distance_mm": 60.0, "peak_speed_mm_s": 200.0},
@@ -45,6 +59,8 @@ QUICK_TEMPLATES = {
     "Sway Right (+60 mm)": {"label": "Sway Right (+60 mm)", "axis": "sway", "distance_mm": 60.0, "peak_speed_mm_s": 150.0},
     "Sway Left (-60 mm)": {"label": "Sway Left (-60 mm)", "axis": "sway", "distance_mm": -60.0, "peak_speed_mm_s": 150.0},
     "Catch Trial (0 mm)": {"label": "Catch Trial (0 mm)", "axis": "surge", "distance_mm": 0.0, "peak_speed_mm_s": 150.0},
+    "Quiet Stance (30 s, 0 mm)": protocol.make_quiet_stance_template(30.0),
+    "Quiet Stance (60 s, 0 mm)": protocol.make_quiet_stance_template(60.0),
 }
 
 
@@ -54,6 +70,11 @@ def format_block_delay(blk: dict) -> str:
         return "0 s (none)"
     if mode == "fixed":
         return f"{float(blk.get('delay_s', 0.0)):g} s (fixed)"
+    if mode == "random_exponential":
+        lo = float(blk.get("delay_min_s", 0.5))
+        med = float(blk.get("delay_median_s", 1.5))
+        hi = float(blk.get("delay_max_s", 4.0))
+        return f"exp med {med:g} s [{lo:g}-{hi:g}]"
     lo = float(blk.get("delay_min_s", 0.5))
     hi = float(blk.get("delay_max_s", 4.0))
     return f"{lo:g}-{hi:g} s (uniform)"
@@ -112,19 +133,21 @@ def render_timeline_figure(fig, spec: dict | None) -> None:
     has_named_blocks = any(b for _, _, b in spans)
     if has_named_blocks:
         for idx, (start, end, bname) in enumerate(spans):
-            shade = "#eef3f8" if idx % 2 == 0 else "#f8f5ee"
-            ax_disp.axvspan(start - 0.5, end + 0.5, color=shade, zorder=0)
-            ax_del.axvspan(start - 0.5, end + 0.5, color=shade, zorder=0)
+            _bg, accent, tint = BLOCK_PALETTE[idx % len(BLOCK_PALETTE)]
+            ax_disp.axvspan(start - 0.5, end + 0.5, color=tint, zorder=0)
+            ax_del.axvspan(start - 0.5, end + 0.5, color=tint, zorder=0)
             if idx > 0:
-                ax_disp.axvline(start - 0.5, color="#9aa7b4", linestyle="--", linewidth=0.9, zorder=1)
-                ax_del.axvline(start - 0.5, color="#9aa7b4", linestyle="--", linewidth=0.9, zorder=1)
+                ax_disp.axvline(start - 0.5, color=accent, linestyle="--", linewidth=1.0, alpha=0.75, zorder=1)
+                ax_del.axvline(start - 0.5, color=accent, linestyle="--", linewidth=1.0, alpha=0.75, zorder=1)
 
-    # Displacement bars grouped by axis
+    # Displacement bars grouped by axis (plus Quiet Stance markers)
+    kinds = [str(t.get("trial_kind", "")) for t in trials]
     surge_x = [x for x, a, d in zip(xs, axes_raw, dists) if a == "surge" and d != 0]
     surge_y = [d for a, d in zip(axes_raw, dists) if a == "surge" and d != 0]
     sway_x = [x for x, a, d in zip(xs, axes_raw, dists) if a == "sway" and d != 0]
     sway_y = [d for a, d in zip(axes_raw, dists) if a == "sway" and d != 0]
-    catch_x = [x for x, d in zip(xs, dists) if d == 0]
+    quiet_x = [x for x, d, k in zip(xs, dists, kinds) if d == 0 and k == "quiet_stance"]
+    catch_x = [x for x, d, k in zip(xs, dists, kinds) if d == 0 and k != "quiet_stance"]
 
     bar_w = 0.72 if n <= 60 else 0.85
     if surge_x:
@@ -133,6 +156,9 @@ def render_timeline_figure(fig, spec: dict | None) -> None:
     if sway_x:
         ax_disp.bar(sway_x, sway_y, width=bar_w, color="#e67e22", edgecolor="#9c5210",
                     linewidth=0.5, label="Sway (+Right / -Left)", zorder=3)
+    if quiet_x:
+        ax_disp.scatter(quiet_x, [0.0] * len(quiet_x), marker="s", s=46, color="#0d9488",
+                        label="Quiet Stance (0 mm)", zorder=4)
     if catch_x:
         ax_disp.scatter(catch_x, [0.0] * len(catch_x), marker="D", s=34, color="#555555",
                         label="Catch (0 mm)", zorder=4)
@@ -143,13 +169,14 @@ def render_timeline_figure(fig, spec: dict | None) -> None:
     ax_disp.set_ylim(-ylim, ylim)
     ax_disp.set_ylabel("Disp. (mm)", fontsize=9)
     ax_disp.grid(axis="y", linestyle=":", alpha=0.5, zorder=1)
-    ax_disp.legend(loc="upper right", fontsize=8, framealpha=0.85, ncol=3)
+    ax_disp.legend(loc="upper right", fontsize=8, framealpha=0.85, ncol=4)
 
     if has_named_blocks:
-        for start, end, bname in spans:
+        for idx, (start, end, bname) in enumerate(spans):
             if bname:
+                _bg, accent, _tint = BLOCK_PALETTE[idx % len(BLOCK_PALETTE)]
                 ax_disp.text((start + end) / 2.0, ylim * 0.88, bname,
-                             ha="center", va="top", fontsize=8, fontweight="bold", color="#2c3e50")
+                             ha="center", va="top", fontsize=8, fontweight="bold", color=accent)
 
     # Delay bars colored by delay mode
     delay_colors = []
@@ -160,6 +187,8 @@ def render_timeline_figure(fig, spec: dict | None) -> None:
             delay_colors.append("#27ae60")
         elif dm == "random_uniform":
             delay_colors.append("#8e44ad")
+        elif dm == "random_exponential":
+            delay_colors.append("#0d9488")
         else:
             delay_colors.append("#34495e")
 
@@ -179,12 +208,84 @@ def render_timeline_figure(fig, spec: dict | None) -> None:
         legend_handles.append(Patch(facecolor="#27ae60", label="Fixed delay"))
     if "random_uniform" in present_modes:
         legend_handles.append(Patch(facecolor="#8e44ad", label="Random uniform"))
+    if "random_exponential" in present_modes:
+        legend_handles.append(Patch(facecolor="#0d9488", label="Random exponential"))
     if "none" in present_modes:
         legend_handles.append(Patch(facecolor="#95a5a6", label="No delay"))
     if legend_handles:
-        ax_del.legend(handles=legend_handles, loc="upper right", fontsize=8, framealpha=0.85, ncol=3)
+        ax_del.legend(handles=legend_handles, loc="upper right", fontsize=8, framealpha=0.85, ncol=4)
 
     fig.subplots_adjust(left=0.07, right=0.985, top=0.95, bottom=0.14)
+
+
+def render_velocity_profile_figure(fig, trial_types: list[dict], defaults: dict | None = None) -> None:
+    """Plot fastest vs slowest smoothstep Position, Velocity, and Acceleration profiles + rig limits."""
+    fig.clear()
+    defs = {**protocol.DEFAULT_DEFAULTS, **(defaults or {})}
+    def_spd = float(defs.get("peak_speed_mm_s", 150.0))
+
+    moving: list[tuple[str, float, float, dict]] = []
+    for tt in trial_types or []:
+        try:
+            d = abs(float(tt.get("distance_mm", 0.0)))
+            s = float(tt["peak_speed_mm_s"]) if tt.get("peak_speed_mm_s") not in (None, "") else def_spd
+            if d > 0 and s > 0:
+                kin = protocol.estimate_move_kinematics(d, s)
+                moving.append((str(tt.get("label") or tt.get("id") or f"{d:g} mm"), d, s, kin))
+        except Exception:
+            continue
+
+    if not moving:
+        ax = fig.add_subplot(111)
+        ax.text(0.5, 0.5, "Add at least one non-zero perturbation template to inspect velocity profiles.",
+                ha="center", va="center", fontsize=10.5, color="#555555", transform=ax.transAxes)
+        ax.set_axis_off()
+        fig.tight_layout()
+        return
+
+    # Identify fastest (highest effective peak speed / accel) and slowest (lowest effective peak speed)
+    fastest = max(moving, key=lambda x: (x[3]["effective_peak_speed_mm_s"], x[3]["peak_accel_g"]))
+    slowest = min(moving, key=lambda x: (x[3]["effective_peak_speed_mm_s"], x[3]["peak_accel_g"]))
+
+    ax_p, ax_v, ax_a = fig.subplots(1, 3)
+
+    # Background intermediate templates
+    for lbl, d, s, _kin in moving:
+        t, pos, vel, acc = protocol.smoothstep_profile(d, s)
+        ax_p.plot(t, pos, color="#94a3b8", lw=1.0, alpha=0.45)
+        ax_v.plot(t, vel, color="#94a3b8", lw=1.0, alpha=0.45)
+        ax_a.plot(t, acc, color="#94a3b8", lw=1.0, alpha=0.45)
+
+    # Highlight slowest and fastest
+    t_lo, p_lo, v_lo, a_lo = protocol.smoothstep_profile(slowest[1], slowest[2])
+    ax_p.plot(t_lo, p_lo, color="#2563eb", lw=2.1, label=f"Slowest: {slowest[0]} ({slowest[3]['effective_peak_speed_mm_s']:.0f} mm/s)")
+    ax_v.plot(t_lo, v_lo, color="#2563eb", lw=2.1, label=f"Slowest ({slowest[3]['duration_s']:.2f} s)")
+    ax_a.plot(t_lo, a_lo, color="#2563eb", lw=2.1, label=f"Slowest ({slowest[3]['peak_accel_g']:.2f} G)")
+
+    t_hi, p_hi, v_hi, a_hi = protocol.smoothstep_profile(fastest[1], fastest[2])
+    ax_p.plot(t_hi, p_hi, color="#dc2626", lw=2.1, label=f"Fastest: {fastest[0]} ({fastest[3]['effective_peak_speed_mm_s']:.0f} mm/s)")
+    ax_v.plot(t_hi, v_hi, color="#dc2626", lw=2.1, label=f"Fastest ({fastest[3]['duration_s']:.2f} s)")
+    ax_a.plot(t_hi, a_hi, color="#dc2626", lw=2.1, label=f"Fastest ({fastest[3]['peak_accel_g']:.2f} G)")
+
+    # Max achievable theoretical envelope for the fastest template's distance
+    perf = protocol.estimate_max_performance(fastest[1])
+    t_mx, _p_mx, v_mx, a_mx = protocol.smoothstep_profile(fastest[1], perf["max_achievable_speed_mm_s"])
+    ax_v.plot(t_mx, v_mx, color="#0f172a", lw=1.2, ls=":", label=f"Rig max @ {fastest[1]:g} mm ({perf['max_achievable_speed_mm_s']:.0f} mm/s)")
+    ax_a.plot(t_mx, a_mx, color="#0f172a", lw=1.2, ls=":", label=f"Rig max ({perf['peak_accel_g']:.2f} G, {perf['limiting_factor']})")
+
+    ax_v.axhline(command.MAX_PEAK_SPEED_MM_S, color="#b91c1c", ls="--", lw=0.9, alpha=0.7)
+    ax_a.axhline(protocol.PLATFORM_MAX_ACCEL_G, color="#b91c1c", ls="--", lw=0.9, alpha=0.7)
+    ax_a.axhline(-protocol.PLATFORM_MAX_ACCEL_G, color="#b91c1c", ls="--", lw=0.9, alpha=0.7)
+
+    ax_p.set_title("Displacement (mm)", fontsize=9.5, fontweight="bold")
+    ax_v.set_title("Velocity (mm/s)", fontsize=9.5, fontweight="bold")
+    ax_a.set_title("Acceleration (G)", fontsize=9.5, fontweight="bold")
+    for ax in (ax_p, ax_v, ax_a):
+        ax.set_xlabel("Move time (s)", fontsize=8.5)
+        ax.grid(True, linestyle=":", alpha=0.5)
+        ax.legend(loc="best", fontsize=7.5, framealpha=0.88)
+
+    fig.subplots_adjust(left=0.06, right=0.985, top=0.88, bottom=0.18, wspace=0.24)
 
 
 class _AggPhotoCanvas:
@@ -259,6 +360,7 @@ class ExperimentBuilderApp:
         self.selected_blk_idx: int | None = None
         self._suspend = False
         self._plot_dirty = True
+        self._vel_plot_dirty = True
         self._count_vars: dict[str, tk.StringVar] = {}
 
         # Variables: top bar
@@ -292,6 +394,7 @@ class ExperimentBuilderApp:
         self.var_blk_delay_mode = tk.StringVar(value=DELAY_LABELS["fixed"])
         self.var_blk_delay_s = tk.StringVar(value="0.5")
         self.var_blk_delay_min = tk.StringVar(value="0.5")
+        self.var_blk_delay_median = tk.StringVar(value="1.5")
         self.var_blk_delay_max = tk.StringVar(value="4.0")
 
         self._build_ui()
@@ -329,19 +432,22 @@ class ExperimentBuilderApp:
         v_pane = ttk.PanedWindow(outer, orient=tk.VERTICAL)
         v_pane.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
 
-        # Horizontal split inside top: Trial Types (left) | Blocks (right)
+        # Horizontal split inside top: Trial Types (left) | Blocks (mid) | Color-coded Block Flow (right)
         h_pane = ttk.PanedWindow(v_pane, orient=tk.HORIZONTAL)
         v_pane.add(h_pane, weight=3)
 
         tt_frame = ttk.LabelFrame(h_pane, text="1. Trial Types (Perturbation Templates)", padding=6)
         blk_frame = ttk.LabelFrame(h_pane, text="2. Experiment Blocks (Order, Delays & Trial Counts)", padding=6)
+        flow_frame = ttk.LabelFrame(h_pane, text="3. Experiment Flow (Sequential Blocks)", padding=6)
         h_pane.add(tt_frame, weight=4)
-        h_pane.add(blk_frame, weight=6)
+        h_pane.add(blk_frame, weight=5)
+        h_pane.add(flow_frame, weight=3)
 
         self._build_trial_types_pane(tt_frame)
         self._build_blocks_pane(blk_frame)
+        self._build_flow_pane(flow_frame)
 
-        prev_frame = ttk.LabelFrame(v_pane, text="3. Live Preview & Validation", padding=6)
+        prev_frame = ttk.LabelFrame(v_pane, text="4. Live Preview, Velocity Profiles & Validation", padding=6)
         v_pane.add(prev_frame, weight=3)
         self._build_preview_pane(prev_frame)
 
@@ -447,9 +553,10 @@ class ExperimentBuilderApp:
         ttk.Label(quick_row, text="Quick Add:").pack(side=tk.LEFT)
         ttk.Combobox(
             quick_row, textvariable=self.var_tt_quick, values=list(QUICK_TEMPLATES.keys()),
-            state="readonly", width=24,
+            state="readonly", width=22,
         ).pack(side=tk.LEFT, padx=4)
-        ttk.Button(quick_row, text="+ Add", command=self._on_tt_quick_add).pack(side=tk.LEFT)
+        ttk.Button(quick_row, text="+ Add", command=self._on_tt_quick_add).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(quick_row, text="+ Mag Sweep...", command=self._on_tt_mag_sweep).pack(side=tk.LEFT)
 
         # Editor form
         form = ttk.LabelFrame(parent, text="Edit / Add Template", padding=6)
@@ -514,9 +621,10 @@ class ExperimentBuilderApp:
         btn_row = ttk.Frame(parent)
         btn_row.pack(fill=tk.X, pady=(4, 4))
         ttk.Button(btn_row, text="Add Block", command=self._on_blk_add).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(btn_row, text="+ Quiet Stance...", command=self._on_add_quiet_stance_block).pack(side=tk.LEFT, padx=4)
         ttk.Button(btn_row, text="Duplicate", command=self._on_blk_duplicate).pack(side=tk.LEFT, padx=4)
-        ttk.Button(btn_row, text="Move Up", command=lambda: self._on_blk_move(-1)).pack(side=tk.LEFT, padx=4)
-        ttk.Button(btn_row, text="Move Down", command=lambda: self._on_blk_move(1)).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btn_row, text="Up", command=lambda: self._on_blk_move(-1)).pack(side=tk.LEFT, padx=3)
+        ttk.Button(btn_row, text="Down", command=lambda: self._on_blk_move(1)).pack(side=tk.LEFT, padx=3)
         ttk.Button(btn_row, text="Delete", command=self._on_blk_delete).pack(side=tk.LEFT, padx=4)
 
         # Selected block editor
@@ -527,38 +635,41 @@ class ExperimentBuilderApp:
         g.pack(fill=tk.X)
 
         ttk.Label(g, text="Block Name:").grid(row=0, column=0, sticky=tk.W, pady=2)
-        ttk.Entry(g, textvariable=self.var_blk_name, width=18).grid(row=0, column=1, sticky=tk.EW, padx=(4, 10), pady=2)
+        ttk.Entry(g, textvariable=self.var_blk_name, width=16).grid(row=0, column=1, sticky=tk.EW, padx=(4, 8), pady=2)
 
         ttk.Label(g, text="Condition:").grid(row=0, column=2, sticky=tk.W, pady=2)
-        ttk.Entry(g, textvariable=self.var_blk_cond, width=30).grid(row=0, column=3, columnspan=3, sticky=tk.EW, padx=(4, 0), pady=2)
+        ttk.Entry(g, textvariable=self.var_blk_cond, width=24).grid(row=0, column=3, columnspan=5, sticky=tk.EW, padx=(4, 0), pady=2)
 
         ttk.Label(g, text="Order Mode:").grid(row=1, column=0, sticky=tk.W, pady=2)
         ttk.Combobox(
             g, textvariable=self.var_blk_order, values=list(ORDER_LABELS.values()),
-            state="readonly", width=26,
-        ).grid(row=1, column=1, columnspan=2, sticky=tk.EW, padx=(4, 10), pady=2)
+            state="readonly", width=24,
+        ).grid(row=1, column=1, columnspan=3, sticky=tk.EW, padx=(4, 8), pady=2)
 
-        ttk.Label(g, text="Delay Mode:").grid(row=1, column=3, sticky=tk.W, pady=2)
+        ttk.Label(g, text="Delay Mode:").grid(row=1, column=4, sticky=tk.W, pady=2)
         ttk.Combobox(
             g, textvariable=self.var_blk_delay_mode, values=list(DELAY_LABELS.values()),
-            state="readonly", width=18,
-        ).grid(row=1, column=4, columnspan=2, sticky=tk.EW, padx=(4, 0), pady=2)
+            state="readonly", width=22,
+        ).grid(row=1, column=5, columnspan=3, sticky=tk.EW, padx=(4, 0), pady=2)
 
-        ttk.Label(g, text="Fixed Delay (s):").grid(row=2, column=0, sticky=tk.W, pady=2)
-        self.ent_blk_delay_s = ttk.Entry(g, textvariable=self.var_blk_delay_s, width=8)
-        self.ent_blk_delay_s.grid(row=2, column=1, sticky=tk.W, padx=(4, 10), pady=2)
+        ttk.Label(g, text="Fixed (s):").grid(row=2, column=0, sticky=tk.W, pady=2)
+        self.ent_blk_delay_s = ttk.Entry(g, textvariable=self.var_blk_delay_s, width=6)
+        self.ent_blk_delay_s.grid(row=2, column=1, sticky=tk.W, padx=(4, 6), pady=2)
 
         ttk.Label(g, text="Min (s):").grid(row=2, column=2, sticky=tk.W, pady=2)
-        self.ent_blk_delay_min = ttk.Entry(g, textvariable=self.var_blk_delay_min, width=8)
-        self.ent_blk_delay_min.grid(row=2, column=3, sticky=tk.W, padx=(4, 10), pady=2)
+        self.ent_blk_delay_min = ttk.Entry(g, textvariable=self.var_blk_delay_min, width=6)
+        self.ent_blk_delay_min.grid(row=2, column=3, sticky=tk.W, padx=(4, 6), pady=2)
 
-        ttk.Label(g, text="Max (s):").grid(row=2, column=4, sticky=tk.W, pady=2)
-        self.ent_blk_delay_max = ttk.Entry(g, textvariable=self.var_blk_delay_max, width=8)
-        self.ent_blk_delay_max.grid(row=2, column=5, sticky=tk.W, padx=(4, 0), pady=2)
+        ttk.Label(g, text="Median (s):").grid(row=2, column=4, sticky=tk.W, pady=2)
+        self.ent_blk_delay_median = ttk.Entry(g, textvariable=self.var_blk_delay_median, width=6)
+        self.ent_blk_delay_median.grid(row=2, column=5, sticky=tk.W, padx=(4, 6), pady=2)
 
-        g.columnconfigure(1, weight=1)
-        g.columnconfigure(3, weight=1)
-        g.columnconfigure(5, weight=1)
+        ttk.Label(g, text="Max/Cap (s):").grid(row=2, column=6, sticky=tk.W, pady=2)
+        self.ent_blk_delay_max = ttk.Entry(g, textvariable=self.var_blk_delay_max, width=6)
+        self.ent_blk_delay_max.grid(row=2, column=7, sticky=tk.W, padx=(4, 0), pady=2)
+
+        for col_i in (1, 3, 5, 7):
+            g.columnconfigure(col_i, weight=1)
 
         # Scrollable per-trial-type repetition counts
         ttk.Label(ed, text="Repetitions per Trial Type in this Block:").pack(anchor=tk.W, pady=(6, 2))
@@ -576,6 +687,148 @@ class ExperimentBuilderApp:
 
         self.cnt_inner.bind("<Configure>", lambda _e: self.cnt_canvas.configure(scrollregion=self.cnt_canvas.bbox("all")))
         self.cnt_canvas.bind("<Configure>", lambda e: self.cnt_canvas.itemconfigure(self._cnt_win, width=e.width))
+
+    def _build_flow_pane(self, parent: ttk.LabelFrame) -> None:
+        """Scrollable right-hand visual diagram of sequential color-coded experiment blocks."""
+        ttk.Label(
+            parent,
+            text="Click a block card to edit it (colors match Timeline):",
+            foreground="#555555",
+            font=("TkDefaultFont", 8),
+        ).pack(anchor=tk.W, pady=(0, 4))
+
+        wrap = ttk.Frame(parent)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        self.flow_canvas = tk.Canvas(wrap, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1")
+        flow_sb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.flow_canvas.yview)
+        self.flow_inner = ttk.Frame(self.flow_canvas)
+        self._flow_win = self.flow_canvas.create_window((0, 0), window=self.flow_inner, anchor=tk.NW)
+        self.flow_canvas.configure(yscrollcommand=flow_sb.set)
+
+        self.flow_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        flow_sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.flow_inner.bind("<Configure>", lambda _e: self.flow_canvas.configure(scrollregion=self.flow_canvas.bbox("all")))
+        self.flow_canvas.bind("<Configure>", lambda e: self.flow_canvas.itemconfigure(self._flow_win, width=e.width))
+
+    def _redraw_block_flow(self) -> None:
+        """Rebuild the color-coded sequential block flow cards on the right side."""
+        for child in self.flow_inner.winfo_children():
+            child.destroy()
+
+        if not self.blocks:
+            ttk.Label(self.flow_inner, text="No blocks yet.\nClick 'Add Block' or '+ Quiet Stance...'",
+                      foreground="#666666", justify=tk.CENTER).pack(pady=24, padx=8)
+            return
+
+        defs, _ = self._collect_defaults()
+        by_id = {tt["id"]: tt for tt in self.trial_types}
+        for idx, blk in enumerate(self.blocks):
+            card_bg, accent, _tint = BLOCK_PALETTE[idx % len(BLOCK_PALETTE)]
+            is_sel = (idx == self.selected_blk_idx)
+            counts = blk.get("counts") or {}
+            n_trials = sum(max(0, int(v)) for v in counts.values())
+
+            # Quick estimated block duration
+            est_s = 0.0
+            for tid, cnt in counts.items():
+                c = max(0, int(cnt))
+                if c <= 0:
+                    continue
+                tt = by_id.get(tid, {})
+                d = abs(float(tt.get("distance_mm", 0.0)))
+                spd = float(tt.get("peak_speed_mm_s") or defs.get("peak_speed_mm_s", 150.0))
+                settle = float(tt.get("thresh_seconds_cop_stable") or defs.get("thresh_seconds_cop_stable", 1.0))
+                dm = blk.get("delay_mode", "none")
+                d_avg = (
+                    float(blk.get("delay_s", 0.5)) if dm == "fixed"
+                    else float(blk.get("delay_median_s", 1.5)) if dm == "random_exponential"
+                    else 0.5 * (float(blk.get("delay_min_s", 0.5)) + float(blk.get("delay_max_s", 4.0))) if dm == "random_uniform"
+                    else 0.0
+                )
+                mv = protocol.estimate_move_kinematics(d, spd)["duration_s"] if d > 0 else 0.0
+                ret = protocol.estimate_move_kinematics(d, 100.0)["duration_s"] if d > 0 else 0.0
+                est_s += c * (d_avg + mv + settle + ret)
+
+            outer = tk.Frame(
+                self.flow_inner,
+                bg=accent if is_sel else "#cbd5e1",
+                bd=0,
+                padx=2 if is_sel else 1,
+                pady=2 if is_sel else 1,
+                cursor="hand2",
+            )
+            outer.pack(fill=tk.X, padx=6, pady=(4 if idx == 0 else 1, 1))
+
+            card = tk.Frame(outer, bg=card_bg, bd=0)
+            card.pack(fill=tk.X)
+
+            stripe = tk.Frame(card, bg=accent, width=6)
+            stripe.pack(side=tk.LEFT, fill=tk.Y)
+
+            body = tk.Frame(card, bg=card_bg, padx=7, pady=4)
+            body.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            bname = blk.get("name") or f"Block {idx + 1}"
+            order_short = {
+                "predictable_blocked": "Predictable",
+                "unpredictable_random": "Random",
+                "unpredictable_pseudo": "Pseudo-Rand",
+                "alternating": "Alternating",
+            }.get(blk.get("order_mode", ""), blk.get("order_mode", ""))
+
+            lbl1 = tk.Label(
+                body,
+                text=f"{idx + 1}. {bname}",
+                bg=card_bg,
+                fg=accent,
+                font=("TkDefaultFont", 9, "bold"),
+                anchor=tk.W,
+            )
+            lbl1.pack(fill=tk.X)
+
+            cond = str(blk.get("condition") or "").strip()
+            meta_txt = f"{n_trials} trial{'s' if n_trials != 1 else ''} · ~{est_s:.0f} s · {order_short}"
+            lbl2 = tk.Label(
+                body,
+                text=meta_txt,
+                bg=card_bg,
+                fg="#1e293b",
+                font=("TkDefaultFont", 8),
+                anchor=tk.W,
+            )
+            lbl2.pack(fill=tk.X)
+
+            delay_txt = f"Delay: {format_block_delay(blk)}" + (f" | {cond}" if cond else "")
+            lbl3 = tk.Label(
+                body,
+                text=delay_txt,
+                bg=card_bg,
+                fg="#475569",
+                font=("TkDefaultFont", 8),
+                anchor=tk.W,
+                wraplength=220,
+                justify=tk.LEFT,
+            )
+            lbl3.pack(fill=tk.X)
+
+            def _select_this(_ev=None, bi=idx):
+                self._refresh_blk_tree(select_idx=bi)
+                self._populate_blk_form()
+                self._redraw_block_flow()
+
+            for w in (outer, card, stripe, body, lbl1, lbl2, lbl3):
+                w.bind("<Button-1>", _select_this)
+
+            if idx < len(self.blocks) - 1:
+                tk.Label(
+                    self.flow_inner,
+                    text="↓",
+                    bg="#ffffff",
+                    fg="#64748b",
+                    font=("TkDefaultFont", 10, "bold"),
+                ).pack(pady=0)
 
     def _build_preview_pane(self, parent: ttk.LabelFrame) -> None:
         # Summary / action strip
@@ -635,7 +888,15 @@ class ExperimentBuilderApp:
         self.canvas = _create_mpl_canvas(self.fig, master=tab_plot)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
-        # Tab 3: JSON Preview
+        # Tab 3: Velocity & Acceleration Profiles (Fastest vs Slowest + System Limits)
+        tab_vel = ttk.Frame(self.nb, padding=4)
+        self.nb.add(tab_vel, text="Velocity Profiles")
+        self._tab_vel = tab_vel
+        self.vel_fig = Figure(figsize=(9.5, 3.2), dpi=100)
+        self.vel_canvas = _create_mpl_canvas(self.vel_fig, master=tab_vel)
+        self.vel_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+        # Tab 4: JSON Preview
         tab_json = ttk.Frame(self.nb, padding=4)
         self.nb.add(tab_json, text="JSON Preview")
 
@@ -678,7 +939,7 @@ class ExperimentBuilderApp:
         for var in (
             self.var_blk_name, self.var_blk_cond, self.var_blk_order,
             self.var_blk_delay_mode, self.var_blk_delay_s,
-            self.var_blk_delay_min, self.var_blk_delay_max,
+            self.var_blk_delay_min, self.var_blk_delay_median, self.var_blk_delay_max,
         ):
             var.trace_add("write", lambda *_a: self._on_blk_form_change())
 
@@ -742,9 +1003,10 @@ class ExperimentBuilderApp:
     def _update_delay_widget_states(self) -> None:
         mode = DELAY_FROM_LABEL.get(self.var_blk_delay_mode.get(), "none")
         self.ent_blk_delay_s.configure(state=tk.NORMAL if mode == "fixed" else tk.DISABLED)
-        rng_state = tk.NORMAL if mode == "random_uniform" else tk.DISABLED
+        rng_state = tk.NORMAL if mode in ("random_uniform", "random_exponential") else tk.DISABLED
         self.ent_blk_delay_min.configure(state=rng_state)
         self.ent_blk_delay_max.configure(state=rng_state)
+        self.ent_blk_delay_median.configure(state=tk.NORMAL if mode == "random_exponential" else tk.DISABLED)
 
     # ------------------------------------------------------------------ Config Loading
 
@@ -888,16 +1150,18 @@ class ExperimentBuilderApp:
         kin = protocol.estimate_move_kinematics(dist, speed)
         if dist == 0:
             self.lbl_tt_kin.configure(
-                text=f"Catch trial (0 mm)  |  Move slot: {kin['duration_s']:.3f} s  |  0.00 G — OK",
+                text=f"Stationary / Catch (0 mm)  |  Move slot: {kin['duration_s']:.3f} s  |  0.00 G — OK",
                 foreground="#1b5e20",
             )
         else:
+            perf = protocol.estimate_max_performance(dist)
+            warn_g = kin["peak_accel_g"] > protocol.PLATFORM_MAX_ACCEL_G
             self.lbl_tt_kin.configure(
                 text=(
-                    f"Smoothstep duration: {kin['duration_s']:.3f} s  |  "
-                    f"Peak accel: {kin['peak_accel_m_s2']:.2f} m/s^2 ({kin['peak_accel_g']:.2f} G) — OK"
+                    f"Dur: {kin['duration_s']:.3f} s | Peak: {kin['peak_accel_g']:.2f} G "
+                    f"(rig max @ {abs(dist):g} mm: {perf['max_achievable_speed_mm_s']:.0f} mm/s, {perf['limiting_factor']})"
                 ),
-                foreground="#1b5e20",
+                foreground="#b71c1c" if warn_g else "#1b5e20",
             )
 
     def _read_tt_form(self, keep_id: str | None = None) -> dict | None:
@@ -949,6 +1213,137 @@ class ExperimentBuilderApp:
         self._rebuild_block_count_widgets()
         self._refresh_blk_tree(select_idx=self.selected_blk_idx)
         self._rebuild_preview()
+
+    def _on_tt_mag_sweep(self) -> None:
+        """Open a compact dialog to add a fixed list of perturbation magnitudes (amplitude sweep)."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Add Amplitude Sweep")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        v_axis = tk.StringVar(value=self.var_tt_axis.get() or "surge")
+        v_mags = tk.StringVar(value="20, 40, 60, 80")
+        v_sym = tk.BooleanVar(value=True)
+        v_speed = tk.StringVar(value=self.var_tt_speed.get().strip() or self.var_def_speed.get().strip() or "150")
+        v_add_blk = tk.BooleanVar(value=True)
+        v_reps = tk.StringVar(value="2")
+
+        ttk.Label(frm, text="Axis:").grid(row=0, column=0, sticky=tk.W, pady=3)
+        ttk.Combobox(frm, textvariable=v_axis, values=["surge", "sway"], state="readonly", width=12).grid(row=0, column=1, sticky=tk.W, padx=6, pady=3)
+
+        ttk.Label(frm, text="Magnitudes (mm, comma/space list):").grid(row=1, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(frm, textvariable=v_mags, width=26).grid(row=1, column=1, sticky=tk.EW, padx=6, pady=3)
+
+        ttk.Checkbutton(frm, text="Include ± both directions", variable=v_sym).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=3)
+
+        ttk.Label(frm, text="Peak Speed (mm/s):").grid(row=3, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(frm, textvariable=v_speed, width=12).grid(row=3, column=1, sticky=tk.W, padx=6, pady=3)
+
+        ttk.Checkbutton(frm, text="Add reps to currently selected block:", variable=v_add_blk).grid(row=4, column=0, sticky=tk.W, pady=3)
+        ttk.Spinbox(frm, from_=1, to=50, textvariable=v_reps, width=6).grid(row=4, column=1, sticky=tk.W, padx=6, pady=3)
+
+        def _apply():
+            try:
+                mags = protocol.parse_magnitude_list(v_mags.get())
+                spd = float(v_speed.get().strip())
+                if spd <= 0 or spd > command.MAX_PEAK_SPEED_MM_S:
+                    raise ValueError(f"Speed must be in (0, {command.MAX_PEAK_SPEED_MM_S:g}] mm/s")
+                existing = {tt["id"] for tt in self.trial_types}
+                new_tts = protocol.expand_magnitude_sweep(
+                    v_axis.get(), mags, spd, symmetric=bool(v_sym.get()), existing_ids=existing
+                )
+            except Exception as exc:
+                messagebox.showerror("Invalid Sweep", str(exc), parent=dlg)
+                return
+
+            self.trial_types.extend(new_tts)
+            if v_add_blk.get() and self.selected_blk_idx is not None and 0 <= self.selected_blk_idx < len(self.blocks):
+                try:
+                    reps = max(1, int(v_reps.get().strip()))
+                except ValueError:
+                    reps = 1
+                counts = self.blocks[self.selected_blk_idx].setdefault("counts", {})
+                for tt in new_tts:
+                    counts[tt["id"]] = reps
+
+            self.loaded_raw_spec = None
+            dlg.destroy()
+            self._refresh_tt_tree(select_idx=len(self.trial_types) - 1)
+            self._populate_tt_form()
+            self._rebuild_block_count_widgets()
+            self._refresh_blk_tree(select_idx=self.selected_blk_idx)
+            self._rebuild_preview()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=5, column=0, columnspan=2, sticky=tk.E, pady=(10, 0))
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="Add Templates", command=_apply).pack(side=tk.LEFT)
+
+    def _on_add_quiet_stance_block(self) -> None:
+        """Add a dedicated Quiet Stance recording block (0 mm, no perturbation) of set duration."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Add Quiet Stance Block")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        v_name = tk.StringVar(value="Quiet Stance")
+        v_dur = tk.StringVar(value="30")
+        v_cond = tk.StringVar(value="Baseline quiet standing (no perturbation)")
+
+        ttk.Label(frm, text="Block Name:").grid(row=0, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(frm, textvariable=v_name, width=24).grid(row=0, column=1, sticky=tk.EW, padx=6, pady=3)
+
+        ttk.Label(frm, text="Recording Duration (s):").grid(row=1, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(frm, textvariable=v_dur, width=10).grid(row=1, column=1, sticky=tk.W, padx=6, pady=3)
+
+        ttk.Label(frm, text="Condition / Note:").grid(row=2, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(frm, textvariable=v_cond, width=28).grid(row=2, column=1, sticky=tk.EW, padx=6, pady=3)
+
+        def _apply():
+            try:
+                dur = float(v_dur.get().strip())
+                if dur < 1.0 or dur > 600.0:
+                    raise ValueError("Duration must be between 1 and 600 seconds")
+            except ValueError as exc:
+                messagebox.showerror("Invalid Duration", str(exc), parent=dlg)
+                return
+
+            tid = self._make_unique_tt_id(f"quiet_stance_{dur:g}s", "surge", 0.0)
+            tpl = protocol.make_quiet_stance_template(dur, template_id=tid)
+            self.trial_types.append(tpl)
+
+            new_blk = {
+                "name": v_name.get().strip() or f"Quiet Stance ({dur:g} s)",
+                "condition": v_cond.get().strip(),
+                "order_mode": "predictable_blocked",
+                "delay_mode": "none",
+                "delay_s": 0.0,
+                "delay_min_s": 0.0,
+                "delay_median_s": 1.0,
+                "delay_max_s": 0.0,
+                "counts": {tid: 1},
+            }
+            self.blocks.append(new_blk)
+            self.loaded_raw_spec = None
+            dlg.destroy()
+            self._refresh_tt_tree(select_idx=len(self.trial_types) - 1)
+            self._populate_tt_form()
+            self._refresh_blk_tree(select_idx=len(self.blocks) - 1)
+            self._populate_blk_form()
+            self._rebuild_preview()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=3, column=0, columnspan=2, sticky=tk.E, pady=(10, 0))
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="Add Quiet Stance Block", command=_apply).pack(side=tk.LEFT)
 
     def _on_tt_add(self) -> None:
         tt = self._read_tt_form(keep_id=None)
@@ -1068,6 +1463,7 @@ class ExperimentBuilderApp:
                 self.var_blk_delay_mode.set(DELAY_LABELS["fixed"])
                 self.var_blk_delay_s.set("0.5")
                 self.var_blk_delay_min.set("0.5")
+                self.var_blk_delay_median.set("1.5")
                 self.var_blk_delay_max.set("4.0")
             else:
                 blk = self.blocks[self.selected_blk_idx]
@@ -1077,6 +1473,7 @@ class ExperimentBuilderApp:
                 self.var_blk_delay_mode.set(DELAY_LABELS.get(blk.get("delay_mode", "none"), DELAY_LABELS["none"]))
                 self.var_blk_delay_s.set(f"{float(blk.get('delay_s', 0.5)):g}")
                 self.var_blk_delay_min.set(f"{float(blk.get('delay_min_s', 0.5)):g}")
+                self.var_blk_delay_median.set(f"{float(blk.get('delay_median_s', 1.5)):g}")
                 self.var_blk_delay_max.set(f"{float(blk.get('delay_max_s', 4.0)):g}")
             self._update_delay_widget_states()
             self._rebuild_block_count_widgets()
@@ -1091,6 +1488,7 @@ class ExperimentBuilderApp:
             return
         self.selected_blk_idx = int(sel[0])
         self._populate_blk_form()
+        self._redraw_block_flow()
 
     def _on_blk_form_change(self) -> None:
         if self._suspend:
@@ -1110,6 +1508,10 @@ class ExperimentBuilderApp:
             pass
         try:
             blk["delay_min_s"] = float(self.var_blk_delay_min.get().strip())
+        except ValueError:
+            pass
+        try:
+            blk["delay_median_s"] = float(self.var_blk_delay_median.get().strip())
         except ValueError:
             pass
         try:
@@ -1328,19 +1730,33 @@ class ExperimentBuilderApp:
             except Exception as exc:
                 self.lbl_status.configure(text=f"INVALID  |  {exc}", foreground="#b71c1c")
 
-        # Mark plot dirty and redraw immediately if Timeline tab is active
+        # Update right-hand sequential block flow diagram & active preview plots
+        self._redraw_block_flow()
         self._plot_dirty = True
-        if self.nb.index(self.nb.select()) == 1:
+        self._vel_plot_dirty = True
+        cur_tab = self.nb.index(self.nb.select())
+        if cur_tab == 1:
             self._redraw_plot()
+        elif cur_tab == 2:
+            self._redraw_vel_plot()
 
     def _on_tab_changed(self, _event=None) -> None:
-        if self.nb.index(self.nb.select()) == 1 and self._plot_dirty:
+        cur_tab = self.nb.index(self.nb.select())
+        if cur_tab == 1 and self._plot_dirty:
             self._redraw_plot()
+        elif cur_tab == 2 and self._vel_plot_dirty:
+            self._redraw_vel_plot()
 
     def _redraw_plot(self) -> None:
         render_timeline_figure(self.fig, self.current_spec)
         self.canvas.draw_idle()
         self._plot_dirty = False
+
+    def _redraw_vel_plot(self) -> None:
+        defs, _ = self._collect_defaults()
+        render_velocity_profile_figure(self.vel_fig, self.trial_types, defs)
+        self.vel_canvas.draw_idle()
+        self._vel_plot_dirty = False
 
     def _on_copy_json(self) -> None:
         if self.current_spec is None:

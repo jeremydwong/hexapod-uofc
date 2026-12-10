@@ -24,8 +24,8 @@
         <button id="btn-cop" class="btn btn-cop" type="button" title="Measure quiet-standing CoP baseline (Shortcut: M)">
           <span class="btn-dot"></span>Measure CoP <kbd>M</kbd>
         </button>
-        <button id="btn-start" class="btn btn-start" type="button" title="Start experiment trials (Shortcut: Space when idle)">
-          Start <kbd>Space</kbd>
+        <button id="btn-start" class="btn btn-start" type="button" title="Start or Resume experiment trials (Shortcut: Space when idle/paused)">
+          <span id="btn-start-lbl">Start</span> <kbd>Space</kbd>
         </button>
         <button id="btn-stop" class="btn btn-stop" type="button" title="Stop after current trial / cancel CoP (Shortcut: Space when running)">
           Stop <kbd>Space</kbd>
@@ -103,6 +103,17 @@
         <span class="meta-lbl">Leg len</span>
         <input id="inp-subj-leg" class="meta-input meta-input-num" type="number" step="0.1" min="0" placeholder="cm">
         <span class="meta-unit">cm</span>
+      </label>
+
+      <div class="meta-sep" aria-hidden="true"></div>
+
+      <label class="meta-check" title="Run a gentle ~2 s heave (±5 mm) before Start/Resume to wake all actuators and avoid idle soft-start">
+        <input id="chk-wake-motion" type="checkbox" checked>
+        <span>Wake motion</span>
+      </label>
+      <label class="meta-check" title="Auto-pause at the end of each block; Start toggles to Resume (runs Wake motion before resuming)">
+        <input id="chk-pause-blocks" type="checkbox">
+        <span>Pause blocks</span>
       </label>
     </div>
 

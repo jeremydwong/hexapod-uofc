@@ -169,6 +169,68 @@ class TestProtocolAndBuilder(unittest.TestCase):
         builder.render_timeline_figure(fig, spec)
         self.assertGreaterEqual(len(fig.axes), 2)
 
+    def test_exponential_delay_truncation_sweep_quiet_stance_and_profiles(self):
+        import numpy as np
+        from matplotlib.figure import Figure
+
+        # 1. Magnitude sweep (symmetric ±) + Quiet Stance template
+        mags = protocol.parse_magnitude_list("20, 60")
+        sweep_tts = protocol.expand_magnitude_sweep("surge", mags, 200.0, symmetric=True)
+        self.assertEqual([t["distance_mm"] for t in sweep_tts], [20.0, -20.0, 60.0, -60.0])
+        qs = protocol.make_quiet_stance_template(30.0)
+        self.assertEqual(qs["distance_mm"], 0.0)
+        self.assertEqual(qs["thresh_seconds_cop_stable"], 30.0)
+        self.assertEqual(qs["trial_kind"], "quiet_stance")
+
+        all_tts = [qs] + sweep_tts
+        blocks = [
+            {
+                "name": "Baseline Quiet",
+                "condition": "Quiet standing",
+                "order_mode": "predictable_blocked",
+                "delay_mode": "none",
+                "counts": {qs["id"]: 1},
+            },
+            {
+                "name": "Exp Sweep",
+                "condition": "Truncated exponential timing",
+                "order_mode": "unpredictable_random",
+                "delay_mode": "random_exponential",
+                "delay_min_s": 0.5,
+                "delay_median_s": 1.4,
+                "delay_max_s": 4.0,
+                "counts": {sweep_tts[0]["id"]: 50, sweep_tts[2]["id"]: 50},
+            },
+        ]
+        spec = protocol.build_protocol_spec("exp_sweep", "test", protocol.DEFAULT_DEFAULTS, all_tts, blocks, seed=7)
+        _, validated = protocol.validate_spec(spec)
+        self.assertEqual(len(validated), 101)
+        # Quiet stance is trial 1 with 30 s duration & 0 mm displacement
+        self.assertEqual(validated[0]["distance_mm"], 0.0)
+        self.assertEqual(validated[0]["thresh_seconds_cop_stable"], 30.0)
+        # All 100 exponential delays strictly within [0.5, 4.0] and right-skewed around median < midpoint (2.25)
+        exp_delays = np.array([t["random_s"] for t in validated[1:]])
+        self.assertTrue(np.all((exp_delays >= 0.5) & (exp_delays <= 4.0)))
+        self.assertLess(float(np.median(exp_delays)), 2.0)
+
+        # Block spans
+        spans = protocol.extract_block_spans(spec)
+        self.assertEqual(len(spans), 2)
+        self.assertEqual(spans[0]["name"], "Baseline Quiet")
+        self.assertEqual(spans[1]["name"], "Exp Sweep")
+        self.assertEqual((spans[1]["start"], spans[1]["end"]), (1, 101))
+
+        # Max performance + smoothstep velocity profile figure renders cleanly
+        perf = protocol.estimate_max_performance(60.0)
+        self.assertGreater(perf["max_achievable_speed_mm_s"], 200.0)
+        self.assertLessEqual(perf["peak_accel_g"], protocol.PLATFORM_MAX_ACCEL_G + 1e-6)
+        vfig = Figure(figsize=(8, 3), dpi=80)
+        builder.render_velocity_profile_figure(vfig, all_tts, protocol.DEFAULT_DEFAULTS)
+        self.assertEqual(len(vfig.axes), 3)
+        tfig = Figure(figsize=(8, 3), dpi=80)
+        builder.render_timeline_figure(tfig, spec)
+        self.assertEqual(len(tfig.axes), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
