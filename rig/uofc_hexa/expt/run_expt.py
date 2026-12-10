@@ -895,10 +895,21 @@ def main(argv: list[str] | None = None):
                 else:
                     if not args.no_browser:
                         dash_srv.window_info = dashboard.open_dashboard_window(dash_srv.url, title=win_title)
+                    disconnected_since: float | None = None
                     while not session.finished and not dash_srv.close_requested.is_set():
                         if drain_commands(cmd_queue, session, dash_srv):
                             dash_srv.close_requested.set()
                             break
+                        if not args.no_browser and dash_srv.client_ever_connected:
+                            if dash_srv.client_count == 0:
+                                if disconnected_since is None:
+                                    disconnected_since = time.perf_counter()
+                                elif time.perf_counter() - disconnected_since >= 1.5:
+                                    print("Dashboard window closed — shutting down and parking cleanly")
+                                    dash_srv.close_requested.set()
+                                    break
+                            else:
+                                disconnected_since = None
                         tick()
                         dash_srv.set_state(**session.ui_state())
                         time.sleep(0.05)

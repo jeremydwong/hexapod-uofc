@@ -1625,6 +1625,7 @@
     }
     if (cmd === "close") {
       setTextIfChanged(dom.statusText, "closing session...");
+      setTimeout(() => { try { window.close(); } catch (_err) { /* ignore */ } }, 150);
     }
   }
 

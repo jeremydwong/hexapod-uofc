@@ -176,7 +176,15 @@ def run_io_worker(
         with rt_os.RealtimeContext("io", disable_gc=disable_gc) as rt_info:
             rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             rcvbuf = _configure_rcvbuf(rx_sock, 8 << 20)
-            rx_sock.bind(("0.0.0.0", int(rx_port)))
+            try:
+                rx_sock.bind(("0.0.0.0", int(rx_port)))
+            except OSError as exc:
+                print(
+                    f"ERROR: Could not bind UDP port {rx_port} ({exc}). "
+                    "Another hexapod-expt-run or hexapod-live window may still be running — close it first.",
+                    flush=True,
+                )
+                raise
             rx_sock.settimeout(0.05)
 
             rt_info["rcvbuf_bytes"] = rcvbuf
