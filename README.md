@@ -187,7 +187,7 @@ uv run python -m unittest discover -s tests -v
 
 ## Parsing recorded session files (`.npz`)
 
-Every `hexapod-expt-run` session saves two files under `<User Documents>/hexapod-data-shortterm/expt/` (override with `--out`):
+Every `hexapod-expt-run` session saves into a date-and-subject folder under `<User Documents>/hexapod-data-shortterm/expt/YYYY-MM-DD_<subject>/` (or `YYYY-MM-DD/` if no subject name is entered in the GUI or `--subject-name`; override base folder with `--out` or disable subfolders with `--flat-out`):
 
 - `<protocol>_<YYYYMMDD_HHMMSS>.npz` — compact, compressed 1 kHz aligned session bundle (**format v2**, ~3 MB for a 5-trial block). Leading/trailing `IDLE` padding is automatically trimmed to **5 s before Start → 2 s after Done** (quiet-stance all-`IDLE` sessions are kept intact; pass `--keep-idle` to disable trimming).
 - `<protocol>_<YYYYMMDD_HHMMSS>.log` — full live copy of terminal stdout, stderr, and any crash tracebacks.
@@ -282,6 +282,18 @@ uv run hexapod-expt-review path/to/session.npz --mode avg --save-png avg.png --e
 ```
 
 - **Shortcuts:** `←`/`→` flip trials (or types in Avg mode), `A`/`Tab` toggle **Trial ↔ Type Avg**, `V` overlay **All Types**, `G` cycle grouping (**Condition+Type → Perturbation Type → Kinematics**), `E` **Exclude/Include** current trial from averages, `O` toggle peer-trial traces, `B` toggle baseline-relative vs absolute CoP, `S` save PNG.
+
+### Demo HTML report & PNG figures (`hexapod-expt-report`)
+
+Generate standalone figures (overview, trial-aligned tracking/forces/CoP, packet/command/read drop diagnostics, and AI 13–15 accelerometer inertial compensation) plus a single self-contained HTML report you can open in any browser:
+
+```bash
+# Latest session across <Documents>/hexapod-data-shortterm/expt (incl. date/subject subfolders):
+uv run hexapod-expt-report --open
+
+# Specific .npz session into a chosen folder:
+uv run hexapod-expt-report path/to/session.npz --out-dir path/to/report --open
+```
 
 ### Exporting to flat CSV (for MATLAB / R / Excel)
 

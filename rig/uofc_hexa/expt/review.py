@@ -442,13 +442,21 @@ def export_averages_npz(session: ReviewSession, group_by: str, out_path: str | P
     return out
 
 
-def find_default_session_path() -> Path | None:
-    """Find the most recently modified `.npz` in `<Documents>/hexapod-data-shortterm/expt`."""
-    expt_dir = protocol.default_data_dir() / "expt"
-    if not expt_dir.is_dir():
+def _find_latest_session_in(root: Path) -> Path | None:
+    """Return newest session `.npz` inside `root` (including date/subject subfolders)."""
+    if not root.is_dir():
         return None
-    candidates = sorted(expt_dir.glob("*.npz"), key=lambda p: p.stat().st_mtime, reverse=True)
+    candidates = [
+        p for p in root.rglob("*.npz")
+        if p.is_file() and not p.name.endswith("_averages.npz") and not any(part.endswith("_raw") for part in p.parts)
+    ]
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return candidates[0] if candidates else None
+
+
+def find_default_session_path() -> Path | None:
+    """Find the most recently modified `.npz` in `<Documents>/hexapod-data-shortterm/expt` (incl. subfolders)."""
+    return _find_latest_session_in(protocol.default_data_dir() / "expt")
 
 
 class TrialReviewer:
@@ -895,10 +903,10 @@ def main(argv: list[str] | None = None) -> None:
                 f"No .npz argument given and no sessions found in {protocol.default_data_dir() / 'expt'}"
             )
     elif target.is_dir():
-        cands = sorted(target.glob("*.npz"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if not cands:
+        found = _find_latest_session_in(target)
+        if found is None:
             parser.error(f"No .npz files found in directory: {target}")
-        target = cands[0]
+        target = found
 
     session = load_session(
         target,

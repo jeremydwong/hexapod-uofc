@@ -142,6 +142,63 @@ class TestTrialReviewer(unittest.TestCase):
                 self.assertIn("g0_mean_pose_active", za)
                 self.assertIn("g0_sd_fy_tot", za)
 
+    def test_session_folder_naming_and_html_report_generator(self):
+        from uofc_hexa.expt import run_expt, session_report
+
+        # Date + subject default folder naming
+        self.assertEqual(run_expt.session_folder_name("2026-12-10", ""), "2026-12-10")
+        self.assertEqual(run_expt.session_folder_name("2026-12-10", "S04 Alex"), "2026-12-10_S04_Alex")
+        self.assertEqual(
+            run_expt.resolve_session_dir("/tmp/expt", "2026-12-10", "Pilot 1", flat=False),
+            Path("/tmp/expt/2026-12-10_Pilot_1"),
+        )
+        self.assertEqual(
+            run_expt.resolve_session_dir("/tmp/expt", "2026-12-10", "Pilot 1", flat=True),
+            Path("/tmp/expt"),
+        )
+
+        # Generate figures + standalone HTML report on synthetic session with live AI15 accel
+        with tempfile.TemporaryDirectory() as td:
+            sub = Path(td) / "2026-12-10_Pilot_1"
+            sub.mkdir(parents=True, exist_ok=True)
+            npz_path = sub / "demo_session.npz"
+            _write_synthetic_session(npz_path)
+
+            # Inject synthetic live AI13-15 signal proportional to surge accel on ai15
+            with np.load(npz_path, allow_pickle=False) as z:
+                payload = {k: z[k] for k in z.files}
+            fields = [str(f) for f in payload["fields"]]
+            col = {f: i for i, f in enumerate(fields)}
+            data = payload["data"].astype(np.float64)
+            sp_su = payload["cmd_1khz_mm"][:, 1].astype(np.float64)
+            data[:, col["sp_surge"]] = sp_su
+            a_cmd = np.gradient(np.gradient(sp_su / 1000.0, 0.001), 0.001)
+            a_lag = np.zeros_like(a_cmd)
+            a_lag[40:] = a_cmd[:-40]
+            rng = np.random.default_rng(7)
+            data[:, col["ai13"]] = 1.30 + rng.normal(0.0, 0.002, size=len(data))
+            data[:, col["ai14"]] = 1.50 + rng.normal(0.0, 0.002, size=len(data))
+            data[:, col["ai15"]] = 1.48 + 0.030 * a_lag + rng.normal(0.0, 0.002, size=len(data))
+            # Add synthetic inertial Fy shear proportional to a_lag so compensation reduces RMS
+            data[:, col["ai2"]] += (15.0 * a_lag) / 500.0
+            payload["data"] = data.astype(np.float32)
+            np.savez_compressed(npz_path, **payload)
+
+            # Recursive latest-session lookup finds nested YYYY-MM-DD_Pilot_1/demo_session.npz
+            found = review._find_latest_session_in(Path(td))
+            self.assertEqual(found, npz_path)
+
+            rep = session_report.generate_html_report(npz_path, out_dir=Path(td) / "report_out")
+            self.assertTrue(rep["html_path"].is_file() and rep["html_path"].stat().st_size > 20000)
+            self.assertEqual(len(rep["figures"]), 4)
+            for fp in rep["figures"]:
+                self.assertTrue(fp.is_file() and fp.stat().st_size > 2000)
+            html_txt = rep["html_path"].read_text(encoding="utf-8")
+            self.assertIn("data:image/png;base64,", html_txt)
+            self.assertIn("ai15", html_txt)
+            self.assertTrue(rep["analysis"]["inertial"]["available"])
+            self.assertEqual(rep["analysis"]["inertial"]["surge_channel"], "ai15")
+
 
 if __name__ == "__main__":
     unittest.main()

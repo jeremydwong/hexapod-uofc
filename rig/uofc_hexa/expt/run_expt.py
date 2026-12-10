@@ -33,6 +33,7 @@ import math
 import multiprocessing as mp
 from pathlib import Path
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -168,6 +169,28 @@ class _SessionLogTee:
                 self._fh.close()
             except Exception:
                 pass
+
+
+def session_folder_name(date_str: str, subject_name: str | None = "") -> str:
+    """Build default session subfolder name: `YYYY-MM-DD_<subject>` (or `YYYY-MM-DD` when blank)."""
+    clean_date = protocol.sanitize_filename(date_str, fallback=datetime.now().strftime("%Y-%m-%d"))
+    raw_subj = str(subject_name or "").strip()
+    clean_subj = protocol.sanitize_filename(raw_subj, fallback="") if raw_subj else ""
+    return f"{clean_date}_{clean_subj}" if clean_subj else clean_date
+
+
+def resolve_session_dir(
+    base_out_dir: Path | str,
+    date_str: str,
+    subject_name: str | None = "",
+    *,
+    flat: bool = False,
+) -> Path:
+    """Return `<base>/<YYYY-MM-DD[_subject]>` by default, or `<base>` when `flat=True`."""
+    base = Path(base_out_dir)
+    if flat:
+        return base
+    return base / session_folder_name(date_str, subject_name)
 
 
 def normalize_subject_metadata(raw: dict | None) -> dict:
@@ -718,7 +741,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-plot", action="store_true", help="no UI window or PNG (terminal-only runner)")
     parser.add_argument("--timeout", type=float, default=600.0, help="headless/no-plot: give up after this many s")
     parser.add_argument("--out", default=str(protocol.default_data_dir() / "expt"),
-                        help="where the recorded session bundle is saved (default: %(default)s)")
+                        help="base directory for recorded sessions; files save into a YYYY-MM-DD[_subject] subfolder "
+                             "unless --flat-out is set (default: %(default)s)")
+    parser.add_argument("--flat-out", action="store_true",
+                        help="save directly inside --out instead of a YYYY-MM-DD[_subject] subfolder")
     parser.add_argument("--export-csv", action="store_true", help="also export a flat 1 kHz aligned CSV on exit")
     parser.add_argument("--keep-idle", action="store_true",
                         help="do not trim leading/trailing IDLE padding before Start / after Done")
@@ -798,10 +824,15 @@ def main(argv: list[str] | None = None):
         spec["trials"] = [spec["trials"][k - 1] for k in picked]
         spec["trial_selection"] = {"arg": args.trials, "n_protocol_trials": n_protocol,
                                    "protocol_trial_numbers": picked}
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    log_path = out_dir / f"{name}_{stamp}.log"
+    now = datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    stamp = now.strftime("%Y%m%d_%H%M%S")
+    base_out_dir = Path(args.out)
+    start_dir = resolve_session_dir(base_out_dir, date_str, args.subject_name, flat=bool(args.flat_out))
+    start_dir.mkdir(parents=True, exist_ok=True)
+    log_path = start_dir / f"{name}_{stamp}.log"
+    final_dir = start_dir
+    final_log_path = log_path
     log_ctx = nullcontext() if args.no_log_file else _SessionLogTee(log_path)
 
     with log_ctx:
@@ -815,7 +846,7 @@ def main(argv: list[str] | None = None):
         if args.start_target:
             start_target(args.matlab)
 
-        raw_dir = out_dir / f"{name}_{stamp}_raw"
+        raw_dir = start_dir / f"{name}_{stamp}_raw"
         raw_dir.mkdir(parents=True, exist_ok=True)
         state_bin = raw_dir / "state_stream.bin"
         relay_bin = (raw_dir / "relay_stream.bin") if use_relay else None
@@ -823,7 +854,6 @@ def main(argv: list[str] | None = None):
         relay_rt_json = (raw_dir / "relay_rt.json") if use_relay else None
         cop_baseline_json = raw_dir / "cop_baseline.json"
         subject_json = raw_dir / "subject.json"
-        out_npz = out_dir / f"{name}_{stamp}.npz"
 
         cop_est = audio.CoPBaselineEstimator(
             countdown_s=args.cop_countdown,
@@ -1125,7 +1155,12 @@ def main(argv: list[str] | None = None):
                     final_name = session.protocol_name if (session is not None and session.protocol_name) else name
                     final_spec = session.protocol_spec if (session is not None and session.protocol_spec is not None) else spec
                     final_subject = session.subject if session is not None else init_subject
-                    final_npz = out_dir / f"{final_name}_{stamp}.npz"
+                    final_dir = resolve_session_dir(
+                        base_out_dir, date_str, final_subject.get("name"), flat=bool(args.flat_out)
+                    )
+                    final_dir.mkdir(parents=True, exist_ok=True)
+                    final_npz = final_dir / f"{final_name}_{stamp}.npz"
+                    final_log_path = final_dir / f"{final_name}_{stamp}.log"
                     stats = recorder.export_session(
                         state_bin=state_bin,
                         out_npz=final_npz,
@@ -1136,7 +1171,7 @@ def main(argv: list[str] | None = None):
                         subject=final_subject,
                         extra_meta={
                             "protocol_history": session.protocol_history if session is not None else [],
-                            "log_file": None if args.no_log_file else str(log_path),
+                            "log_file": None if args.no_log_file else str(final_log_path),
                         },
                         export_csv=bool(args.export_csv),
                         trim_idle=not args.keep_idle,
@@ -1145,6 +1180,10 @@ def main(argv: list[str] | None = None):
                     print(recorder.format_integrity_report(stats))
                     if not args.keep_raw and final_npz.is_file() and final_npz.stat().st_size > 0:
                         recorder.cleanup_raw_dir(raw_dir)
+                    elif raw_dir.is_dir() and final_dir.resolve() != start_dir.resolve():
+                        dest_raw = final_dir / f"{final_name}_{stamp}_raw"
+                        if not dest_raw.exists():
+                            shutil.move(str(raw_dir), str(dest_raw))
                 except Exception as error:
                     print(f"Export failed ({error}); raw binary streams preserved in {raw_dir} "
                           f"(recover with: uv run hexapod-expt-export {raw_dir})", file=sys.stderr)
@@ -1154,6 +1193,20 @@ def main(argv: list[str] | None = None):
             if args.hexapod and not args.mock_hexapod and (read_failures > 0 or (relay_fault and "SDK error 2" in relay_fault)):
                 print(f"{read_failures} pose reads failed (fault={relay_fault}): resetting the controller's USB link")
                 vendor.reset_platform_usb()
+
+    # Move the session .log into the final date+subject folder once the file handle is closed (Windows-safe).
+    if not args.no_log_file and log_path.is_file():
+        try:
+            if final_log_path.resolve() != log_path.resolve():
+                final_log_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(log_path), str(final_log_path))
+        except OSError:
+            pass
+    if start_dir != final_dir and start_dir.is_dir():
+        try:
+            start_dir.rmdir()  # only removes if completely empty
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

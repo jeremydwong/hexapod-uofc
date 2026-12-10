@@ -321,10 +321,13 @@ class TestRealtimeStack(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"run_expt failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
             self.assertTrue(png_path.exists() and png_path.stat().st_size > 1000)
 
-            npz_files = list(out_dir.glob("pilot_short_*.npz"))
-            csv_files = list(out_dir.glob("pilot_short_*.csv"))
+            npz_files = list(out_dir.rglob("pilot_short_*.npz"))
+            csv_files = list(out_dir.rglob("pilot_short_*.csv"))
             self.assertEqual(len(npz_files), 1, f"Expected 1 npz, got {npz_files}\n{res.stdout}")
             self.assertEqual(len(csv_files), 1, f"Expected 1 csv, got {csv_files}")
+            # Saved inside YYYY-MM-DD date subfolder by default (no subject name provided)
+            self.assertEqual(npz_files[0].parent.parent, out_dir)
+            self.assertRegex(npz_files[0].parent.name, r"^\d{4}-\d{2}-\d{2}$")
 
             with np.load(npz_files[0], allow_pickle=False) as z:
                 for key in ("t", "seq", "host_t", "data", "fields", "cop_mm", "relay", "relay_fields",
@@ -349,7 +352,7 @@ class TestRealtimeStack(unittest.TestCase):
                 self.assertGreater(stats["relay_rows"], 200)
                 self.assertEqual(stats["relay_stalls"], 0, f"Relay stalls! {stats}")
                 self.assertEqual(pose_1khz.shape, (len(data), 3))
-                self.assertEqual(list(out_dir.glob("*_raw")), [])
+                self.assertEqual(list(out_dir.rglob("*_raw")), [])
                 # Verify peak platform motion tracked the +/-50 mm surge and +40 mm sway targets
                 self.assertGreater(np.nanmax(pose_1khz[:, 1]), 45.0)
                 self.assertLess(np.nanmin(pose_1khz[:, 1]), -45.0)
@@ -629,14 +632,17 @@ class TestRealtimeStack(unittest.TestCase):
 
             self.assertEqual(runner.returncode, 0, f"run_expt failed:\n{runner_out}\n{runner_err}")
 
-            # Verify .log file + .npz metadata & v3 fields
-            log_files = list(out_dir.glob("*.log"))
-            self.assertEqual(len(log_files), 1, f"Expected 1 log file, got {log_files}")
+            # Verify .log file + .npz landed together in the YYYY-MM-DD_P01_smoke date+subject folder
+            npz_files = list(out_dir.rglob("smoke_b_*.npz"))
+            self.assertEqual(len(npz_files), 1, f"Expected smoke_b_*.npz, got {list(out_dir.rglob('*'))}")
+            sess_dir = npz_files[0].parent
+            self.assertEqual(sess_dir.parent, out_dir)
+            self.assertTrue(sess_dir.name.endswith("_P01_smoke"), f"Unexpected session folder: {sess_dir.name}")
+
+            log_files = list(sess_dir.glob("*.log"))
+            self.assertEqual(len(log_files), 1, f"Expected 1 log file in {sess_dir}, got {list(out_dir.rglob('*.log'))}")
             log_txt = log_files[0].read_text(encoding="utf-8")
             self.assertIn("Protocol reloaded: smoke_b", log_txt)
-
-            npz_files = list(out_dir.glob("smoke_b_*.npz"))
-            self.assertEqual(len(npz_files), 1, f"Expected smoke_b_*.npz, got {list(out_dir.glob('*'))}")
             with np.load(npz_files[0], allow_pickle=False) as z:
                 meta = json.loads(str(z["meta_json"]))
                 self.assertEqual(meta["subject"], {"name": "P01_smoke", "height_cm": 176.5, "leg_length_cm": 91.2})
