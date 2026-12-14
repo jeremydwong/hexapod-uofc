@@ -27,7 +27,7 @@ import wave
 
 import numpy as np
 
-from uofc_hexa.expt import forces, packet
+from uofc_hexa.expt import forces, packet, protocol
 from uofc_hexa.expt.fsm import S_HOMED, S_MOVETGT
 
 _COL = {f: i for i, f in enumerate(packet.FIELDS)}
@@ -35,7 +35,12 @@ _AI0 = _COL["ai1"]
 _WAV_CACHE: dict[tuple[int, int, int], Path] = {}
 _WAV_LOCK = threading.Lock()
 
-DEFAULT_VOICES_DIR = Path(__file__).resolve().parent / "assets" / "voices"
+def default_voices_dir(create: bool = False) -> Path:
+    """Default folder for pre-rendered voice cue WAV files: `<User Documents>/hexapod-audio`."""
+    return protocol.default_audio_dir(create=create)
+
+
+DEFAULT_VOICES_DIR = default_voices_dir(create=False)
 
 STANDARD_VOICE_PHRASES: dict[str, str] = {
     "forward": "Forward",
@@ -475,7 +480,7 @@ class VoiceCueEngine:
     ):
         self.voice = str(voice or "kore").strip().lower()
         self.enabled = bool(enabled)
-        self.assets_dir = Path(assets_dir) if assets_dir is not None else DEFAULT_VOICES_DIR
+        self.assets_dir = Path(assets_dir) if assets_dir is not None else default_voices_dir(create=False)
         self.cache_dir = (
             Path(cache_dir)
             if cache_dir is not None
@@ -501,17 +506,21 @@ class VoiceCueEngine:
         return raw, slug
 
     def resolve_wav(self, text_or_slug: str) -> Path | None:
-        """Return the pre-rendered WAV path for `text_or_slug` if present on disk, else None."""
+        """Return the pre-rendered WAV path for `text_or_slug` if present on disk, else None.
+
+        Checks `<assets_dir>/<voice>/<slug>.wav` first, then `<assets_dir>/<slug>.wav` directly
+        so `.wav` clips can live either in `Documents/hexapod-audio/kore/` or flat in
+        `Documents/hexapod-audio/`.
+        """
         _, slug = self.canonical_text(text_or_slug)
         if not slug:
             return None
         cand = self.assets_dir / self.voice / f"{slug}.wav"
         if cand.is_file():
             return cand
-        if self.assets_dir.name.lower() == self.voice:
-            direct = self.assets_dir / f"{slug}.wav"
-            if direct.is_file():
-                return direct
+        direct = self.assets_dir / f"{slug}.wav"
+        if direct.is_file():
+            return direct
         return None
 
     def _os_tts_cache_path(self, text: str, slug: str) -> Path:

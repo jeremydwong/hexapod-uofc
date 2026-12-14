@@ -156,6 +156,19 @@ class TestVoiceCueEngine(unittest.TestCase):
 
             self.assertEqual([p.name for p in played], ["forward.wav", "quiet_stance.wav"])
 
+            # Flat WAV directly inside Documents/hexapod-audio/ is also resolved cleanly
+            flat_wav = Path(td) / "excellent.wav"
+            flat_wav.write_bytes(audio._make_sine_wav_bytes(880.0, 20))
+            eng_flat = audio.VoiceCueEngine(voice="kore", enabled=True, assets_dir=Path(td))
+            self.assertEqual(eng_flat.resolve_wav("Excellent"), flat_wav)
+
+            # Default assets_dir points to <User Documents>/hexapod-audio
+            from uofc_hexa.expt import protocol
+            with mock.patch.object(protocol, "_resolve_documents_dir", return_value=Path(td) / "Docs"):
+                self.assertEqual(audio.default_voices_dir(), Path(td) / "Docs" / "hexapod-audio")
+                eng_def = audio.VoiceCueEngine(voice="kore", enabled=False)
+                self.assertEqual(eng_def.assets_dir, Path(td) / "Docs" / "hexapod-audio")
+
             # Disabled engine must silently no-op
             played.clear()
             with mock.patch.object(audio, "play_wav_sync", side_effect=_fake_play):

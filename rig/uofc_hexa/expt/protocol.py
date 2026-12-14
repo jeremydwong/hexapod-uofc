@@ -129,6 +129,14 @@ def default_data_dir() -> Path:
     return _resolve_documents_dir() / "hexapod-data-shortterm"
 
 
+def default_audio_dir(create: bool = False) -> Path:
+    """Default folder for pre-rendered voice cue `.wav` files: <User Documents>/hexapod-audio."""
+    folder = _resolve_documents_dir() / "hexapod-audio"
+    if create:
+        folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
 def builtin_protocol_dir() -> Path:
     """Return the repo's bundled experiments directory (`<repo>/experiments`)."""
     return Path(__file__).resolve().parents[3] / "experiments"

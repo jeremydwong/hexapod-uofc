@@ -2,12 +2,14 @@
 
 Uses only the Python standard library (`urllib.request`, `wave`, `json`, `base64`) to call the
 Gemini TTS API (`gemini-2.5-flash-preview-tts`, voiceName="Kore") with `GEMINI_API_KEY` and
-save 16-bit mono PCM `.wav` clips into `rig/uofc_hexa/expt/assets/voices/<voice>/<slug>.wav`.
+save 16-bit mono PCM `.wav` clips into `<User Documents>/hexapod-audio/<voice>/<slug>.wav`
+(and optionally ship them directly over SSH/SCP to the hexapod PC).
 
 Run:
     uv run hexapod-generate-voices --list
     uv run hexapod-generate-voices --dry-run
     GEMINI_API_KEY=... uv run hexapod-generate-voices
+    GEMINI_API_KEY=... uv run hexapod-generate-voices --deploy-ssh isnl@100.96.186.105
     GEMINI_API_KEY=... uv run hexapod-generate-voices --protocol experiments/my_protocol.json
 """
 from __future__ import annotations
@@ -19,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any
 import urllib.error
@@ -237,7 +240,7 @@ def generate_voice_pack(
 ) -> list[dict[str, Any]]:
     """Generate (or plan, if `dry_run=True`) a directory of pre-rendered voice WAV clips."""
     voice_slug = str(voice_name or DEFAULT_VOICE).strip().lower()
-    target_dir = Path(out_dir) if out_dir is not None else (audio.DEFAULT_VOICES_DIR / voice_slug)
+    target_dir = Path(out_dir) if out_dir is not None else (audio.default_voices_dir(create=False) / voice_slug)
     phrases = collect_phrases(protocol_paths, only=only)
 
     if not dry_run:
@@ -302,7 +305,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--out-dir",
         default=None,
-        help="Output folder for .wav files (default: rig/uofc_hexa/expt/assets/voices/<voice>)",
+        help="Output folder for .wav files (default: <User Documents>/hexapod-audio/<voice>)",
+    )
+    parser.add_argument(
+        "--deploy-ssh",
+        default="",
+        help="Optional SSH target (e.g. isnl@100.96.186.105) to copy generated .wav clips to over SSH/SCP",
+    )
+    parser.add_argument(
+        "--remote-dir",
+        default="",
+        help="Remote destination folder on --deploy-ssh (default: C:/Users/<user>/Documents/hexapod-audio/<voice>)",
     )
     parser.add_argument(
         "--protocol",
@@ -322,11 +335,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def deploy_voice_pack_ssh(
+    local_dir: Path,
+    ssh_target: str,
+    *,
+    voice_slug: str = "kore",
+    remote_dir: str = "",
+) -> list[Path]:
+    """Create `<Documents>/hexapod-audio/<voice>` on `ssh_target` and copy all `.wav` clips via SCP."""
+    wavs = sorted(p for p in Path(local_dir).glob("*.wav") if p.is_file() and p.stat().st_size > 44)
+    if not wavs:
+        raise RuntimeError(f"No .wav files found in {local_dir} to deploy")
+    user = ssh_target.split("@", 1)[0] if "@" in ssh_target else "isnl"
+    dest = remote_dir.strip() or f"C:/Users/{user}/Documents/hexapod-audio/{voice_slug}"
+    dest_win = dest.replace("/", "\\")
+    # Ensure remote directory exists (works on Windows PowerShell SSH targets)
+    mkdir_cmd = f'powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path \'{dest_win}\' | Out-Null"'
+    res_mk = subprocess.run(["ssh", ssh_target, mkdir_cmd], check=False, capture_output=True, text=True)
+    if res_mk.returncode != 0:
+        # POSIX fallback (Linux/macOS SSH target)
+        subprocess.run(["ssh", ssh_target, f"mkdir -p '{dest}'"], check=True)
+    scp_cmd = ["scp", *[str(w) for w in wavs], f"{ssh_target}:{dest}/"]
+    subprocess.run(scp_cmd, check=True)
+    return wavs
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     only_list = [s.strip() for s in args.only.split(",") if s.strip()] if args.only else None
     voice_slug = str(args.voice or DEFAULT_VOICE).strip().lower()
-    target_dir = Path(args.out_dir) if args.out_dir else (audio.DEFAULT_VOICES_DIR / voice_slug)
+    target_dir = Path(args.out_dir) if args.out_dir else (audio.default_voices_dir(create=False) / voice_slug)
 
     if args.list:
         phrases = collect_phrases(args.protocol, only=only_list)
@@ -356,6 +394,19 @@ def main(argv: list[str] | None = None) -> int:
     for it in items:
         extra = f" ({it['bytes']} B)" if "bytes" in it else ""
         print(f"[{it['status']}] {it['slug']}: {it['text']!r} -> {it['path']}{extra}")
+
+    if args.deploy_ssh and not args.dry_run:
+        try:
+            sent = deploy_voice_pack_ssh(
+                target_dir,
+                args.deploy_ssh,
+                voice_slug=voice_slug,
+                remote_dir=args.remote_dir,
+            )
+            print(f"Deployed {len(sent)} .wav files to {args.deploy_ssh} ({args.remote_dir or f'Documents/hexapod-audio/{voice_slug}'})")
+        except Exception as exc:
+            print(f"SSH deploy failed: {exc}", file=sys.stderr)
+            return 1
     return 0
 
 
