@@ -16,6 +16,7 @@ import base64
 import copy
 import io
 import json
+import math
 from pathlib import Path
 import sys
 import tkinter as tk
@@ -37,8 +38,11 @@ DELAY_LABELS = {
     "fixed": "Fixed Delay",
     "random_uniform": "Random Uniform",
     "random_exponential": "Random Exponential (Truncated)",
+    "random_normal": "Random Normal (Truncated)",
 }
 DELAY_FROM_LABEL = {v: k for k, v in DELAY_LABELS.items()}
+
+VOICE_CUE_MODES = ("Off", "Auto direction", "Custom")
 
 # Distinct block color palette shared between the right-hand Block Flow cards and Timeline shading.
 # Each entry: (card_bg, accent_border, timeline_tint)
@@ -71,10 +75,19 @@ def format_block_delay(blk: dict) -> str:
     if mode == "fixed":
         return f"{float(blk.get('delay_s', 0.0)):g} s (fixed)"
     if mode == "random_exponential":
+        try:
+            lo, hi, med, lam = protocol.resolve_exp_delay_params(blk)
+            return f"exp λ={lam:.2g} med={med:.2f}s [{lo:g}-{hi:g}]"
+        except Exception:
+            lo = float(blk.get("delay_min_s", 0.5))
+            hi = float(blk.get("delay_max_s", 4.0))
+            return f"exp [{lo:g}-{hi:g}]"
+    if mode == "random_normal":
         lo = float(blk.get("delay_min_s", 0.5))
-        med = float(blk.get("delay_median_s", 1.5))
         hi = float(blk.get("delay_max_s", 4.0))
-        return f"exp med {med:g} s [{lo:g}-{hi:g}]"
+        mean = float(blk.get("delay_mean_s", 0.5 * (lo + hi)))
+        sd = float(blk.get("delay_sd_s", 0.75))
+        return f"norm μ={mean:g}±{sd:g}s [{lo:g}-{hi:g}]"
     lo = float(blk.get("delay_min_s", 0.5))
     hi = float(blk.get("delay_max_s", 4.0))
     return f"{lo:g}-{hi:g} s (uniform)"
@@ -189,6 +202,8 @@ def render_timeline_figure(fig, spec: dict | None) -> None:
             delay_colors.append("#8e44ad")
         elif dm == "random_exponential":
             delay_colors.append("#0d9488")
+        elif dm == "random_normal":
+            delay_colors.append("#d97706")
         else:
             delay_colors.append("#34495e")
 
@@ -210,10 +225,12 @@ def render_timeline_figure(fig, spec: dict | None) -> None:
         legend_handles.append(Patch(facecolor="#8e44ad", label="Random uniform"))
     if "random_exponential" in present_modes:
         legend_handles.append(Patch(facecolor="#0d9488", label="Random exponential"))
+    if "random_normal" in present_modes:
+        legend_handles.append(Patch(facecolor="#d97706", label="Random normal"))
     if "none" in present_modes:
         legend_handles.append(Patch(facecolor="#95a5a6", label="No delay"))
     if legend_handles:
-        ax_del.legend(handles=legend_handles, loc="upper right", fontsize=8, framealpha=0.85, ncol=4)
+        ax_del.legend(handles=legend_handles, loc="upper right", fontsize=8, framealpha=0.85, ncol=min(5, len(legend_handles)))
 
     fig.subplots_adjust(left=0.07, right=0.985, top=0.95, bottom=0.14)
 
@@ -359,6 +376,7 @@ class ExperimentBuilderApp:
         self.selected_tt_idx: int | None = None
         self.selected_blk_idx: int | None = None
         self._suspend = False
+        self._syncing_exp = False
         self._plot_dirty = True
         self._vel_plot_dirty = True
         self._count_vars: dict[str, tk.StringVar] = {}
@@ -376,7 +394,7 @@ class ExperimentBuilderApp:
         self.var_def_maxwait = tk.StringVar(value="6.0")
 
         self.var_cues_enabled = tk.BooleanVar(value=False)
-        self.var_cues_beeps = tk.StringVar(value="3")
+        self.var_cues_beeps = tk.StringVar(value="2")
         self.var_cues_interval = tk.StringVar(value="0.5")
         self.var_cues_whitenoise = tk.BooleanVar(value=True)
 
@@ -395,7 +413,17 @@ class ExperimentBuilderApp:
         self.var_blk_delay_s = tk.StringVar(value="0.5")
         self.var_blk_delay_min = tk.StringVar(value="0.5")
         self.var_blk_delay_median = tk.StringVar(value="1.5")
+        self.var_blk_delay_lambda = tk.StringVar(value="0.5624")
+        self.var_blk_delay_mean = tk.StringVar(value="2.0")
+        self.var_blk_delay_sd = tk.StringVar(value="0.75")
         self.var_blk_delay_max = tk.StringVar(value="4.0")
+
+        # Variables: per-block audio cues & post-trial grading
+        self.var_blk_beeps = tk.StringVar(value="0")
+        self.var_blk_beep_gap = tk.StringVar(value="0.5")
+        self.var_blk_voice_mode = tk.StringVar(value="Off")
+        self.var_blk_voice_custom = tk.StringVar(value="")
+        self.var_blk_grade_feedback = tk.BooleanVar(value=False)
 
         self._build_ui()
         self._bind_traces()
@@ -660,19 +688,66 @@ class ExperimentBuilderApp:
         self.ent_blk_delay_min = ttk.Entry(g, textvariable=self.var_blk_delay_min, width=6)
         self.ent_blk_delay_min.grid(row=2, column=3, sticky=tk.W, padx=(4, 6), pady=2)
 
-        ttk.Label(g, text="Median (s):").grid(row=2, column=4, sticky=tk.W, pady=2)
-        self.ent_blk_delay_median = ttk.Entry(g, textvariable=self.var_blk_delay_median, width=6)
-        self.ent_blk_delay_median.grid(row=2, column=5, sticky=tk.W, padx=(4, 6), pady=2)
-
-        ttk.Label(g, text="Max/Cap (s):").grid(row=2, column=6, sticky=tk.W, pady=2)
+        ttk.Label(g, text="Max/Cap (s):").grid(row=2, column=4, sticky=tk.W, pady=2)
         self.ent_blk_delay_max = ttk.Entry(g, textvariable=self.var_blk_delay_max, width=6)
-        self.ent_blk_delay_max.grid(row=2, column=7, sticky=tk.W, padx=(4, 0), pady=2)
+        self.ent_blk_delay_max.grid(row=2, column=5, sticky=tk.W, padx=(4, 6), pady=2)
+
+        ttk.Label(g, text="Median (s):").grid(row=3, column=0, sticky=tk.W, pady=2)
+        self.ent_blk_delay_median = ttk.Entry(g, textvariable=self.var_blk_delay_median, width=6)
+        self.ent_blk_delay_median.grid(row=3, column=1, sticky=tk.W, padx=(4, 6), pady=2)
+
+        ttk.Label(g, text="λ (1/s):").grid(row=3, column=2, sticky=tk.W, pady=2)
+        self.ent_blk_delay_lambda = ttk.Entry(g, textvariable=self.var_blk_delay_lambda, width=6)
+        self.ent_blk_delay_lambda.grid(row=3, column=3, sticky=tk.W, padx=(4, 6), pady=2)
+
+        ttk.Label(g, text="Mean (s):").grid(row=3, column=4, sticky=tk.W, pady=2)
+        self.ent_blk_delay_mean = ttk.Entry(g, textvariable=self.var_blk_delay_mean, width=6)
+        self.ent_blk_delay_mean.grid(row=3, column=5, sticky=tk.W, padx=(4, 6), pady=2)
+
+        ttk.Label(g, text="SD (s):").grid(row=3, column=6, sticky=tk.W, pady=2)
+        self.ent_blk_delay_sd = ttk.Entry(g, textvariable=self.var_blk_delay_sd, width=6)
+        self.ent_blk_delay_sd.grid(row=3, column=7, sticky=tk.W, padx=(4, 0), pady=2)
 
         for col_i in (1, 3, 5, 7):
             g.columnconfigure(col_i, weight=1)
 
+        self.lbl_blk_delay_info = ttk.Label(
+            ed, text="", foreground="#475569", font=("TkDefaultFont", 8), wraplength=540
+        )
+        self.lbl_blk_delay_info.pack(anchor=tk.W, pady=(2, 2))
+
+        # Compact per-block Audio Cues & Post-Trial Grading controls
+        cue_row = ttk.Frame(ed)
+        cue_row.pack(fill=tk.X, pady=(2, 2))
+
+        ttk.Label(cue_row, text="Audio Cues:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(cue_row, text="Beeps:").pack(side=tk.LEFT)
+        self.cb_blk_beeps = ttk.Combobox(
+            cue_row, textvariable=self.var_blk_beeps, values=("0", "1", "2"),
+            state="readonly", width=3,
+        )
+        self.cb_blk_beeps.pack(side=tk.LEFT, padx=(2, 6))
+
+        ttk.Label(cue_row, text="Gap (s):").pack(side=tk.LEFT)
+        self.ent_blk_beep_gap = ttk.Entry(cue_row, textvariable=self.var_blk_beep_gap, width=5)
+        self.ent_blk_beep_gap.pack(side=tk.LEFT, padx=(2, 8))
+
+        ttk.Label(cue_row, text="Voice Cue:").pack(side=tk.LEFT)
+        self.cb_blk_voice_mode = ttk.Combobox(
+            cue_row, textvariable=self.var_blk_voice_mode, values=VOICE_CUE_MODES,
+            state="readonly", width=13,
+        )
+        self.cb_blk_voice_mode.pack(side=tk.LEFT, padx=(2, 4))
+        self.ent_blk_voice_custom = ttk.Entry(cue_row, textvariable=self.var_blk_voice_custom, width=12)
+        self.ent_blk_voice_custom.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.chk_blk_grade = ttk.Checkbutton(
+            cue_row, text="Speak post-trial grade", variable=self.var_blk_grade_feedback,
+        )
+        self.chk_blk_grade.pack(side=tk.LEFT)
+
         # Scrollable per-trial-type repetition counts
-        ttk.Label(ed, text="Repetitions per Trial Type in this Block:").pack(anchor=tk.W, pady=(6, 2))
+        ttk.Label(ed, text="Repetitions per Trial Type in this Block:").pack(anchor=tk.W, pady=(4, 2))
         cnt_outer = ttk.Frame(ed)
         cnt_outer.pack(fill=tk.BOTH, expand=True)
 
@@ -741,12 +816,22 @@ class ExperimentBuilderApp:
                 spd = float(tt.get("peak_speed_mm_s") or defs.get("peak_speed_mm_s", 150.0))
                 settle = float(tt.get("thresh_seconds_cop_stable") or defs.get("thresh_seconds_cop_stable", 1.0))
                 dm = blk.get("delay_mode", "none")
-                d_avg = (
-                    float(blk.get("delay_s", 0.5)) if dm == "fixed"
-                    else float(blk.get("delay_median_s", 1.5)) if dm == "random_exponential"
-                    else 0.5 * (float(blk.get("delay_min_s", 0.5)) + float(blk.get("delay_max_s", 4.0))) if dm == "random_uniform"
-                    else 0.0
-                )
+                if dm == "fixed":
+                    d_avg = float(blk.get("delay_s", 0.5))
+                elif dm == "random_exponential":
+                    try:
+                        lo_e, hi_e, _med_e, lam_e = protocol.resolve_exp_delay_params(blk)
+                        d_avg = protocol.truncated_exp_mean(lo_e, hi_e, lam_e)
+                    except Exception:
+                        d_avg = float(blk.get("delay_median_s", 1.5))
+                elif dm == "random_normal":
+                    lo_n = float(blk.get("delay_min_s", 0.5))
+                    hi_n = float(blk.get("delay_max_s", 4.0))
+                    d_avg = min(hi_n, max(lo_n, float(blk.get("delay_mean_s", 0.5 * (lo_n + hi_n)))))
+                elif dm == "random_uniform":
+                    d_avg = 0.5 * (float(blk.get("delay_min_s", 0.5)) + float(blk.get("delay_max_s", 4.0)))
+                else:
+                    d_avg = 0.0
                 mv = protocol.estimate_move_kinematics(d, spd)["duration_s"] if d > 0 else 0.0
                 ret = protocol.estimate_move_kinematics(d, 100.0)["duration_s"] if d > 0 else 0.0
                 est_s += c * (d_avg + mv + settle + ret)
@@ -800,7 +885,17 @@ class ExperimentBuilderApp:
             )
             lbl2.pack(fill=tk.X)
 
-            delay_txt = f"Delay: {format_block_delay(blk)}" + (f" | {cond}" if cond else "")
+            cue_tags = []
+            blk_beeps = int(blk.get("beeps") or 0)
+            if blk_beeps > 0:
+                cue_tags.append(f"{blk_beeps} beep{'s' if blk_beeps != 1 else ''}")
+            blk_vc = str(blk.get("voice_cue") or "").strip()
+            if blk_vc:
+                cue_tags.append("voice:auto" if blk_vc.lower() == "auto" else f"voice:{blk_vc[:12]}")
+            if blk.get("grade_feedback"):
+                cue_tags.append("grade")
+            cue_suffix = (" | " + ", ".join(cue_tags)) if cue_tags else ""
+            delay_txt = f"Delay: {format_block_delay(blk)}{cue_suffix}" + (f" | {cond}" if cond else "")
             lbl3 = tk.Label(
                 body,
                 text=delay_txt,
@@ -939,9 +1034,16 @@ class ExperimentBuilderApp:
         for var in (
             self.var_blk_name, self.var_blk_cond, self.var_blk_order,
             self.var_blk_delay_mode, self.var_blk_delay_s,
-            self.var_blk_delay_min, self.var_blk_delay_median, self.var_blk_delay_max,
+            self.var_blk_delay_mean, self.var_blk_delay_sd,
+            self.var_blk_beeps, self.var_blk_beep_gap,
+            self.var_blk_voice_mode, self.var_blk_voice_custom,
         ):
             var.trace_add("write", lambda *_a: self._on_blk_form_change())
+        self.var_blk_grade_feedback.trace_add("write", lambda *_a: self._on_blk_form_change())
+        self.var_blk_delay_min.trace_add("write", lambda *_a: self._on_blk_bounds_change())
+        self.var_blk_delay_max.trace_add("write", lambda *_a: self._on_blk_bounds_change())
+        self.var_blk_delay_median.trace_add("write", lambda *_a: self._on_blk_median_change())
+        self.var_blk_delay_lambda.trace_add("write", lambda *_a: self._on_blk_lambda_change())
 
     def _bind_shortcuts(self) -> None:
         mod = "Command" if sys.platform == "darwin" else "Control"
@@ -1003,10 +1105,99 @@ class ExperimentBuilderApp:
     def _update_delay_widget_states(self) -> None:
         mode = DELAY_FROM_LABEL.get(self.var_blk_delay_mode.get(), "none")
         self.ent_blk_delay_s.configure(state=tk.NORMAL if mode == "fixed" else tk.DISABLED)
-        rng_state = tk.NORMAL if mode in ("random_uniform", "random_exponential") else tk.DISABLED
+        rng_state = tk.NORMAL if mode in ("random_uniform", "random_exponential", "random_normal") else tk.DISABLED
         self.ent_blk_delay_min.configure(state=rng_state)
         self.ent_blk_delay_max.configure(state=rng_state)
-        self.ent_blk_delay_median.configure(state=tk.NORMAL if mode == "random_exponential" else tk.DISABLED)
+        exp_state = tk.NORMAL if mode == "random_exponential" else tk.DISABLED
+        self.ent_blk_delay_median.configure(state=exp_state)
+        self.ent_blk_delay_lambda.configure(state=exp_state)
+        norm_state = tk.NORMAL if mode == "random_normal" else tk.DISABLED
+        self.ent_blk_delay_mean.configure(state=norm_state)
+        self.ent_blk_delay_sd.configure(state=norm_state)
+        self._update_blk_cue_widget_states()
+        self._update_blk_delay_info()
+
+    def _update_blk_cue_widget_states(self) -> None:
+        try:
+            beeps = int(self.var_blk_beeps.get().strip())
+        except ValueError:
+            beeps = 0
+        self.ent_blk_beep_gap.configure(state=tk.NORMAL if beeps >= 2 else tk.DISABLED)
+        vmode = self.var_blk_voice_mode.get()
+        self.ent_blk_voice_custom.configure(state=tk.NORMAL if vmode == "Custom" else tk.DISABLED)
+
+    def _update_blk_delay_info(self) -> None:
+        """Show live exact truncated stats, rising-hazard note, and low-mass / cue-overlap warnings."""
+        mode = DELAY_FROM_LABEL.get(self.var_blk_delay_mode.get(), "none")
+        notes: list[str] = []
+        color = "#475569"
+
+        min_delay_s: float | None = None
+        if mode == "none":
+            min_delay_s = 0.0
+        elif mode == "fixed":
+            try:
+                min_delay_s = float(self.var_blk_delay_s.get().strip())
+            except ValueError:
+                min_delay_s = None
+        elif mode == "random_uniform":
+            try:
+                min_delay_s = float(self.var_blk_delay_min.get().strip())
+            except ValueError:
+                min_delay_s = None
+        elif mode == "random_exponential":
+            try:
+                lo = float(self.var_blk_delay_min.get().strip())
+                hi = float(self.var_blk_delay_max.get().strip())
+                lam = float(self.var_blk_delay_lambda.get().strip())
+                stats = protocol.truncated_exp_stats(lo, hi, lam)
+                min_delay_s = lo
+                notes.append(
+                    f"Exact trunc. median: {stats['truncated_median_s']:.2f} s  |  "
+                    f"Mean: {stats['truncated_mean_s']:.2f} s  |  "
+                    f"λ = {stats['lambda']:.3g} /s (flat non-aging hazard)"
+                )
+            except Exception as exc:
+                notes.append(f"Exponential params: {exc}")
+                color = "#b71c1c"
+        elif mode == "random_normal":
+            try:
+                lo = float(self.var_blk_delay_min.get().strip())
+                hi = float(self.var_blk_delay_max.get().strip())
+                mean = float(self.var_blk_delay_mean.get().strip())
+                sd = float(self.var_blk_delay_sd.get().strip())
+                mass = protocol.truncated_normal_mass(lo, hi, mean, sd)
+                min_delay_s = lo
+                if mass < 0.05:
+                    notes.append(
+                        f"Warning: only {mass * 100.0:.1f}% of normal mass lies in [{lo:g}, {hi:g}] s — check Mean/SD."
+                    )
+                    color = "#b71c1c"
+                else:
+                    notes.append(
+                        f"Normal ({mass * 100.0:.0f}% mass in [{lo:g}, {hi:g}] s) — rising hazard near Max "
+                        f"(use Exponential for flat hazard)"
+                    )
+            except Exception as exc:
+                notes.append(f"Normal params: {exc}")
+                color = "#b71c1c"
+
+        # Non-blocking warning if pre-trial beeps exceed min delay - 0.3 s
+        try:
+            beeps = int(self.var_blk_beeps.get().strip())
+            gap = float(self.var_blk_beep_gap.get().strip())
+        except ValueError:
+            beeps, gap = 0, 0.5
+        if beeps > 0 and min_delay_s is not None:
+            cue_end = protocol.estimate_cue_end_s(beeps, gap)
+            if min_delay_s < cue_end + 0.3:
+                notes.append(
+                    f"Cue note: min delay ({min_delay_s:g} s) < cue end + 0.3 s ({cue_end + 0.3:.2f} s)"
+                )
+                if color == "#475569":
+                    color = "#b45309"
+
+        self.lbl_blk_delay_info.configure(text="  |  ".join(notes), foreground=color)
 
     # ------------------------------------------------------------------ Config Loading
 
@@ -1329,6 +1520,10 @@ class ExperimentBuilderApp:
                 "delay_min_s": 0.0,
                 "delay_median_s": 1.0,
                 "delay_max_s": 0.0,
+                "beeps": 0,
+                "beep_gap_s": 0.5,
+                "voice_cue": "",
+                "grade_feedback": False,
                 "counts": {tid: 1},
             }
             self.blocks.append(new_blk)
@@ -1463,18 +1658,77 @@ class ExperimentBuilderApp:
                 self.var_blk_delay_mode.set(DELAY_LABELS["fixed"])
                 self.var_blk_delay_s.set("0.5")
                 self.var_blk_delay_min.set("0.5")
-                self.var_blk_delay_median.set("1.5")
                 self.var_blk_delay_max.set("4.0")
+                self.var_blk_delay_median.set("1.5")
+                self.var_blk_delay_lambda.set("0.5624")
+                self.var_blk_delay_mean.set("2.0")
+                self.var_blk_delay_sd.set("0.75")
+                self.var_blk_beeps.set("0")
+                self.var_blk_beep_gap.set("0.5")
+                self.var_blk_voice_mode.set("Off")
+                self.var_blk_voice_custom.set("")
+                self.var_blk_grade_feedback.set(False)
             else:
                 blk = self.blocks[self.selected_blk_idx]
                 self.var_blk_name.set(str(blk.get("name", "")))
                 self.var_blk_cond.set(str(blk.get("condition", "")))
                 self.var_blk_order.set(ORDER_LABELS.get(blk.get("order_mode", "predictable_blocked"), ORDER_LABELS["predictable_blocked"]))
                 self.var_blk_delay_mode.set(DELAY_LABELS.get(blk.get("delay_mode", "none"), DELAY_LABELS["none"]))
+                lo = float(blk.get("delay_min_s", 0.5))
+                hi = float(blk.get("delay_max_s", 4.0))
                 self.var_blk_delay_s.set(f"{float(blk.get('delay_s', 0.5)):g}")
-                self.var_blk_delay_min.set(f"{float(blk.get('delay_min_s', 0.5)):g}")
-                self.var_blk_delay_median.set(f"{float(blk.get('delay_median_s', 1.5)):g}")
-                self.var_blk_delay_max.set(f"{float(blk.get('delay_max_s', 4.0)):g}")
+                self.var_blk_delay_min.set(f"{lo:g}")
+                self.var_blk_delay_max.set(f"{hi:g}")
+                try:
+                    _lo_e, _hi_e, med_e, lam_e = protocol.resolve_exp_delay_params(blk)
+                    self.var_blk_delay_median.set(f"{med_e:.4g}")
+                    self.var_blk_delay_lambda.set(f"{lam_e:.4g}")
+                except Exception:
+                    self.var_blk_delay_median.set(f"{float(blk.get('delay_median_s', 1.5)):g}")
+                    self.var_blk_delay_lambda.set(f"{float(blk.get('delay_lambda', 0.5624)):g}")
+                default_mean = 0.5 * (lo + hi) if hi > lo else 2.0
+                self.var_blk_delay_mean.set(f"{float(blk.get('delay_mean_s', default_mean)):g}")
+                self.var_blk_delay_sd.set(f"{float(blk.get('delay_sd_s', 0.75)):g}")
+
+                # Per-block audio cues & post-trial grading
+                beeps_raw = blk.get("beeps")
+                if beeps_raw is None:
+                    if self.var_cues_enabled.get():
+                        try:
+                            beeps_val = min(2, max(0, int(self.var_cues_beeps.get().strip())))
+                        except ValueError:
+                            beeps_val = 0
+                    else:
+                        beeps_val = 0
+                else:
+                    beeps_val = min(2, max(0, int(beeps_raw)))
+                self.var_blk_beeps.set(str(beeps_val))
+
+                gap_raw = blk.get("beep_gap_s")
+                if gap_raw is None:
+                    if self.var_cues_enabled.get():
+                        try:
+                            gap_val = float(self.var_cues_interval.get().strip())
+                        except ValueError:
+                            gap_val = 0.5
+                    else:
+                        gap_val = 0.5
+                else:
+                    gap_val = float(gap_raw)
+                self.var_blk_beep_gap.set(f"{gap_val:g}")
+
+                vc = str(blk.get("voice_cue") or "").strip()
+                if not vc:
+                    self.var_blk_voice_mode.set("Off")
+                    self.var_blk_voice_custom.set("")
+                elif vc.lower() == "auto":
+                    self.var_blk_voice_mode.set("Auto direction")
+                    self.var_blk_voice_custom.set("")
+                else:
+                    self.var_blk_voice_mode.set("Custom")
+                    self.var_blk_voice_custom.set(vc)
+
+                self.var_blk_grade_feedback.set(bool(blk.get("grade_feedback", False)))
             self._update_delay_widget_states()
             self._rebuild_block_count_widgets()
         finally:
@@ -1490,8 +1744,76 @@ class ExperimentBuilderApp:
         self._populate_blk_form()
         self._redraw_block_flow()
 
-    def _on_blk_form_change(self) -> None:
-        if self._suspend:
+    def _on_blk_median_change(self) -> None:
+        if self._suspend or self._syncing_exp:
+            return
+        mode = DELAY_FROM_LABEL.get(self.var_blk_delay_mode.get(), "none")
+        if mode == "random_exponential":
+            try:
+                lo = float(self.var_blk_delay_min.get().strip())
+                hi = float(self.var_blk_delay_max.get().strip())
+                med = float(self.var_blk_delay_median.get().strip())
+                lam = protocol.truncated_exp_lambda_from_median(med, lo, hi)
+            except Exception as exc:
+                self.lbl_blk_delay_info.configure(text=f"Exponential median: {exc}", foreground="#b71c1c")
+                return
+            self._syncing_exp = True
+            try:
+                self.var_blk_delay_lambda.set(f"{lam:.4g}")
+            finally:
+                self._syncing_exp = False
+            if self.selected_blk_idx is not None and 0 <= self.selected_blk_idx < len(self.blocks):
+                blk = self.blocks[self.selected_blk_idx]
+                blk["delay_lambda"] = round(lam, 6)
+                blk["delay_median_s"] = round(med, 4)
+        self._on_blk_form_change(exp_synced=True)
+
+    def _on_blk_lambda_change(self) -> None:
+        if self._suspend or self._syncing_exp:
+            return
+        mode = DELAY_FROM_LABEL.get(self.var_blk_delay_mode.get(), "none")
+        if mode == "random_exponential":
+            try:
+                lo = float(self.var_blk_delay_min.get().strip())
+                hi = float(self.var_blk_delay_max.get().strip())
+                lam = float(self.var_blk_delay_lambda.get().strip())
+                med = protocol.truncated_exp_median(lo, hi, lam)
+            except Exception as exc:
+                self.lbl_blk_delay_info.configure(text=f"Exponential λ: {exc}", foreground="#b71c1c")
+                return
+            self._syncing_exp = True
+            try:
+                self.var_blk_delay_median.set(f"{med:.4g}")
+            finally:
+                self._syncing_exp = False
+            if self.selected_blk_idx is not None and 0 <= self.selected_blk_idx < len(self.blocks):
+                blk = self.blocks[self.selected_blk_idx]
+                blk["delay_lambda"] = round(lam, 6)
+                blk["delay_median_s"] = round(med, 4)
+        self._on_blk_form_change(exp_synced=True)
+
+    def _on_blk_bounds_change(self) -> None:
+        if self._suspend or self._syncing_exp:
+            return
+        mode = DELAY_FROM_LABEL.get(self.var_blk_delay_mode.get(), "none")
+        if mode == "random_exponential":
+            try:
+                lo = float(self.var_blk_delay_min.get().strip())
+                hi = float(self.var_blk_delay_max.get().strip())
+                lam = float(self.var_blk_delay_lambda.get().strip())
+                if 0 <= lo < hi and lam > 0:
+                    med = protocol.truncated_exp_median(lo, hi, lam)
+                    self._syncing_exp = True
+                    try:
+                        self.var_blk_delay_median.set(f"{med:.4g}")
+                    finally:
+                        self._syncing_exp = False
+            except Exception:
+                pass
+        self._on_blk_form_change()
+
+    def _on_blk_form_change(self, *, exp_synced: bool = False) -> None:
+        if self._suspend or self._syncing_exp:
             return
         self._update_delay_widget_states()
         if self.selected_blk_idx is None or not (0 <= self.selected_blk_idx < len(self.blocks)):
@@ -1511,13 +1833,48 @@ class ExperimentBuilderApp:
         except ValueError:
             pass
         try:
-            blk["delay_median_s"] = float(self.var_blk_delay_median.get().strip())
-        except ValueError:
-            pass
-        try:
             blk["delay_max_s"] = float(self.var_blk_delay_max.get().strip())
         except ValueError:
             pass
+        if not exp_synced:
+            try:
+                lam_val = float(self.var_blk_delay_lambda.get().strip())
+                if math.isfinite(lam_val) and lam_val > 0:
+                    blk["delay_lambda"] = round(lam_val, 6)
+                    lo_v = float(blk.get("delay_min_s", 0.5))
+                    hi_v = float(blk.get("delay_max_s", 4.0))
+                    if 0 <= lo_v <= hi_v:
+                        blk["delay_median_s"] = round(protocol.truncated_exp_median(lo_v, hi_v, lam_val), 4)
+            except ValueError:
+                pass
+        try:
+            blk["delay_mean_s"] = float(self.var_blk_delay_mean.get().strip())
+        except ValueError:
+            pass
+        try:
+            blk["delay_sd_s"] = float(self.var_blk_delay_sd.get().strip())
+        except ValueError:
+            pass
+
+        # Per-block audio cues & post-trial grading
+        try:
+            blk["beeps"] = min(2, max(0, int(self.var_blk_beeps.get().strip())))
+        except ValueError:
+            pass
+        try:
+            gap_v = float(self.var_blk_beep_gap.get().strip())
+            if math.isfinite(gap_v) and gap_v >= 0:
+                blk["beep_gap_s"] = round(gap_v, 3)
+        except ValueError:
+            pass
+        vmode = self.var_blk_voice_mode.get()
+        if vmode == "Off":
+            blk["voice_cue"] = ""
+        elif vmode == "Auto direction":
+            blk["voice_cue"] = "auto"
+        else:
+            blk["voice_cue"] = self.var_blk_voice_custom.get().strip()
+        blk["grade_feedback"] = bool(self.var_blk_grade_feedback.get())
 
         self.loaded_raw_spec = None
         self._update_blk_row(self.selected_blk_idx)
@@ -1567,6 +1924,12 @@ class ExperimentBuilderApp:
             "delay_s": 0.5,
             "delay_min_s": 0.5,
             "delay_max_s": 4.0,
+            "delay_mean_s": 2.25,
+            "delay_sd_s": 0.75,
+            "beeps": 0,
+            "beep_gap_s": 0.5,
+            "voice_cue": "",
+            "grade_feedback": False,
             "counts": default_counts,
         }
         self.blocks.append(new_blk)

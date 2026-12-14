@@ -32,6 +32,7 @@ import math
 import os
 from pathlib import Path
 import re
+from statistics import NormalDist
 import sys
 
 import numpy as np
@@ -52,7 +53,7 @@ ORDER_MODES = (
     "unpredictable_pseudo",
     "alternating",
 )
-DELAY_MODES = ("none", "fixed", "random_uniform", "random_exponential")
+DELAY_MODES = ("none", "fixed", "random_uniform", "random_exponential", "random_normal")
 
 DEFAULT_DEFAULTS = {
     "peak_speed_mm_s": 150.0,
@@ -709,6 +710,219 @@ def _order_sequence(
     return seq
 
 
+_SQRT2 = math.sqrt(2.0)
+_STD_NORMAL = NormalDist(0.0, 1.0)
+
+
+def truncated_normal_mass(lo: float, hi: float, mean: float, sd: float) -> float:
+    """Return probability mass Phi((hi - mean)/sd) - Phi((lo - mean)/sd) inside [lo, hi]."""
+    lo_f, hi_f, mean_f, sd_f = float(lo), float(hi), float(mean), float(sd)
+    if not (math.isfinite(lo_f) and math.isfinite(hi_f) and math.isfinite(mean_f) and math.isfinite(sd_f)):
+        raise ValueError("random_normal delay parameters must be finite numbers")
+    if lo_f < 0 or hi_f <= lo_f:
+        raise ValueError(f"random_normal requires 0 <= delay_min_s < delay_max_s (got [{lo_f}, {hi_f}])")
+    if sd_f <= 0.0:
+        raise ValueError(f"random_normal requires delay_sd_s > 0 (got {sd_f!r})")
+    dist = NormalDist(mean_f, sd_f)
+    return max(0.0, dist.cdf(hi_f) - dist.cdf(lo_f))
+
+
+def _sample_truncated_normal(
+    rng: np.random.Generator,
+    lo: float,
+    hi: float,
+    mean: float,
+    sd: float,
+) -> float:
+    """Exact loop-free inverse-CDF sample from N(mean, sd^2) truncated to [lo, hi]."""
+    u = float(rng.uniform(0.0, 1.0))
+    dist = NormalDist(mean, sd)
+    p_lo = dist.cdf(lo)
+    p_hi = dist.cdf(hi)
+    mass = p_hi - p_lo
+    if mass > 1e-12:
+        p = min(1.0 - 1e-16, max(1e-300, p_lo + u * mass))
+        return min(hi, max(lo, dist.inv_cdf(p)))
+    # Extreme tail fallback using erfc (accurate well beyond +/-25 sigma)
+    alpha = (lo - mean) / sd
+    beta = (hi - mean) / sd
+    if alpha > 0.0:
+        s_lo = 0.5 * math.erfc(alpha / _SQRT2)
+        s_hi = 0.5 * math.erfc(beta / _SQRT2)
+        smass = s_lo - s_hi
+        if smass > 1e-300:
+            s = min(0.5, max(1e-300, s_hi + (1.0 - u) * smass))
+            z = -_STD_NORMAL.inv_cdf(s)
+            return min(hi, max(lo, mean + sd * z))
+        span_z = beta - alpha
+        cdf_max = -math.expm1(-alpha * span_z)
+        dz = -math.log1p(-u * cdf_max) / alpha if cdf_max > 0.0 else u * span_z
+        return min(hi, max(lo, lo + sd * dz))
+    # Symmetric left tail (beta < 0)
+    a2, b2 = -beta, -alpha
+    s_lo = 0.5 * math.erfc(a2 / _SQRT2)
+    s_hi = 0.5 * math.erfc(b2 / _SQRT2)
+    smass = s_lo - s_hi
+    if smass > 1e-300:
+        s = min(0.5, max(1e-300, s_hi + (1.0 - u) * smass))
+        z = _STD_NORMAL.inv_cdf(s)
+        return min(hi, max(lo, mean + sd * z))
+    span_z = b2 - a2
+    cdf_max = -math.expm1(-a2 * span_z)
+    dz = -math.log1p(-u * cdf_max) / a2 if cdf_max > 0.0 else u * span_z
+    return min(hi, max(lo, hi - sd * dz))
+
+
+def truncated_exp_median(lo: float, hi: float, delay_lambda: float) -> float:
+    """Exact median of shifted exponential on [lo, hi] with rate `delay_lambda` (1/s)."""
+    lo_f, hi_f, lam = float(lo), float(hi), float(delay_lambda)
+    if not (math.isfinite(lo_f) and math.isfinite(hi_f) and math.isfinite(lam)):
+        raise ValueError("truncated exponential parameters must be finite")
+    if lo_f < 0 or hi_f < lo_f:
+        raise ValueError(f"random_exponential requires 0 <= delay_min_s <= delay_max_s (got [{lo_f}, {hi_f}])")
+    if lam <= 0.0:
+        raise ValueError(f"delay_lambda ({lam}) must be > 0")
+    span = hi_f - lo_f
+    if span == 0.0:
+        return lo_f
+    x = lam * span
+    if x < 1e-6:
+        # Series expansion as lambda -> 0+: median -> lo + span/2 - lam*span^2/8
+        return lo_f + span * (0.5 - x / 8.0)
+    cdf_max = -math.expm1(-x)
+    return lo_f - math.log1p(-0.5 * cdf_max) / lam
+
+
+def truncated_exp_mean(lo: float, hi: float, delay_lambda: float) -> float:
+    """Exact mean of shifted exponential on [lo, hi] with rate `delay_lambda` (1/s)."""
+    lo_f, hi_f, lam = float(lo), float(hi), float(delay_lambda)
+    if not (math.isfinite(lo_f) and math.isfinite(hi_f) and math.isfinite(lam)):
+        raise ValueError("truncated exponential parameters must be finite")
+    if lo_f < 0 or hi_f < lo_f:
+        raise ValueError(f"random_exponential requires 0 <= delay_min_s <= delay_max_s (got [{lo_f}, {hi_f}])")
+    if lam <= 0.0:
+        raise ValueError(f"delay_lambda ({lam}) must be > 0")
+    span = hi_f - lo_f
+    if span == 0.0:
+        return lo_f
+    x = lam * span
+    if x < 1e-5:
+        return lo_f + span * (0.5 - x / 12.0)
+    if x > 700.0:
+        return lo_f + 1.0 / lam
+    return lo_f + (1.0 / lam) - span / math.expm1(x)
+
+
+def truncated_exp_lambda_from_median(
+    delay_median_s: float,
+    delay_min_s: float,
+    delay_max_s: float,
+) -> float:
+    """Solve for rate lambda (1/s) such that truncated_exp_median(min, max, lambda) == delay_median_s.
+
+    Uses exact monotone 1-D bisection on (0, ln(2) / (median - min)].
+    Requires delay_min_s < delay_median_s < 0.5 * (delay_min_s + delay_max_s).
+    """
+    med = float(delay_median_s)
+    lo = float(delay_min_s)
+    hi = float(delay_max_s)
+    if not (math.isfinite(med) and math.isfinite(lo) and math.isfinite(hi)):
+        raise ValueError("random_exponential delay parameters must be finite numbers")
+    if lo < 0 or hi <= lo:
+        raise ValueError(f"random_exponential requires 0 <= delay_min_s < delay_max_s (got [{lo}, {hi}])")
+    mid = 0.5 * (lo + hi)
+    if not (lo < med < mid):
+        raise ValueError(
+            f"random_exponential requires delay_min_s ({lo:g}) < delay_median_s ({med:g}) "
+            f"< midpoint ({mid:g}) for a truncated exponential"
+        )
+    # Truncation strictly lowers the median below lo + ln(2)/lam, so the unique root lies in (0, lam_hi].
+    lam_lo = 0.0
+    lam_hi = math.log(2.0) / (med - lo)
+    for _ in range(70):
+        lam_mid = 0.5 * (lam_lo + lam_hi)
+        if lam_mid == 0.0:
+            break
+        if truncated_exp_median(lo, hi, lam_mid) > med:
+            lam_lo = lam_mid
+        else:
+            lam_hi = lam_mid
+    return 0.5 * (lam_lo + lam_hi)
+
+
+def truncated_exp_stats(lo: float, hi: float, delay_lambda: float) -> dict:
+    """Return exact summary stats for a truncated exponential delay on [lo, hi] with rate `delay_lambda`."""
+    lam = float(delay_lambda)
+    tmed = truncated_exp_median(lo, hi, lam)
+    tmean = truncated_exp_mean(lo, hi, lam)
+    return {
+        "lambda": lam,
+        "truncated_median_s": tmed,
+        "truncated_mean_s": tmean,
+        "untruncated_median_s": float(lo) + math.log(2.0) / lam,
+    }
+
+
+def resolve_exp_delay_params(block_cfg: dict) -> tuple[float, float, float, float]:
+    """Validate and resolve `(delay_min_s, delay_max_s, truncated_median_s, delay_lambda)` for random_exponential.
+
+    `delay_lambda` (rate in 1/s) is the canonical source of truth when provided.
+    If only `delay_median_s` is provided (backward compatibility with older JSONs),
+    `delay_lambda` is solved via exact 1-D bisection so the truncated median equals `delay_median_s`.
+    """
+    lo = float(block_cfg.get("delay_min_s", 0.5))
+    hi = float(block_cfg.get("delay_max_s", 4.0))
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise ValueError("random_exponential delay parameters must be finite numbers")
+    if lo < 0 or hi < lo:
+        raise ValueError(f"random_exponential requires 0 <= delay_min_s <= delay_max_s (got [{lo}, {hi}])")
+
+    lam_raw = block_cfg.get("delay_lambda")
+    med_raw = block_cfg.get("delay_median_s")
+    has_lam = lam_raw is not None and lam_raw != ""
+    has_med = med_raw is not None and med_raw != ""
+
+    if has_lam:
+        lam = float(lam_raw)
+        if not math.isfinite(lam) or lam <= 0.0:
+            raise ValueError(f"random_exponential requires delay_lambda > 0 (got {lam_raw!r})")
+        med = truncated_exp_median(lo, hi, lam)
+    elif has_med:
+        med = float(med_raw)
+        if not math.isfinite(med):
+            raise ValueError("random_exponential delay_median_s must be finite")
+        if hi == lo:
+            if med <= lo:
+                raise ValueError(f"random_exponential requires delay_median_s ({med}) > delay_min_s ({lo})")
+            lam = math.log(2.0) / (med - lo)
+        else:
+            lam = truncated_exp_lambda_from_median(med, lo, hi)
+    else:
+        if hi == lo:
+            lam = 1.0
+            med = lo
+        else:
+            mid = 0.5 * (lo + hi)
+            if lo < 1.5 < mid:
+                med = 1.5
+                lam = truncated_exp_lambda_from_median(med, lo, hi)
+            else:
+                lam = 1.0
+                med = truncated_exp_median(lo, hi, lam)
+
+    return lo, hi, med, lam
+
+
+def estimate_cue_end_s(beeps: int, beep_gap_s: float = 0.5) -> float:
+    """Estimate end time (s from HOMED entry) of pre-trial warning beeps."""
+    b = int(beeps)
+    if b <= 0:
+        return 0.0
+    if b == 1:
+        return 0.2 + 0.11
+    return 0.2 + max(0.0, float(beep_gap_s)) * (b - 1) + 0.13
+
+
 def _sample_delay(block_cfg: dict, rng: np.random.Generator) -> float:
     """Sample a single trial's pre-perturbation delay (random_s) for a block."""
     delay_mode = block_cfg.get("delay_mode", "none")
@@ -723,25 +937,30 @@ def _sample_delay(block_cfg: dict, rng: np.random.Generator) -> float:
             raise ValueError(f"fixed delay_s must be >= 0, not {val!r}")
         return round(val, 3)
     if delay_mode == "random_exponential":
-        lo = float(block_cfg.get("delay_min_s", 0.5))
-        med = float(block_cfg.get("delay_median_s", 1.5))
-        hi = float(block_cfg.get("delay_max_s", 4.0))
-        if not (math.isfinite(lo) and math.isfinite(med) and math.isfinite(hi)):
-            raise ValueError("random_exponential delay parameters must be finite numbers")
-        if lo < 0 or hi < lo:
-            raise ValueError(f"random_exponential requires 0 <= delay_min_s <= delay_max_s (got [{lo}, {hi}])")
-        if med <= lo:
-            raise ValueError(f"random_exponential requires delay_median_s ({med}) > delay_min_s ({lo})")
+        lo, hi, _med, lam = resolve_exp_delay_params(block_cfg)
         if hi == lo:
             return round(lo, 3)
         # Inverse-CDF exact sample from exponential shifted by `lo` and truncated at `hi`.
-        # Untruncated median above `lo` is (med - lo), so lambda = ln(2) / (med - lo).
         span = hi - lo
-        lam = math.log(2.0) / max(med - lo, 1e-6)
         u = float(rng.uniform(0.0, 1.0))
         cdf_max = -math.expm1(-lam * span)  # 1 - exp(-lam * span), numerically stable
-        sample = lo - math.log1p(-u * cdf_max) / lam
-        return round(min(hi, max(lo, sample)), 2)
+        sample = (lo - math.log1p(-u * cdf_max) / lam) if cdf_max > 0.0 else (lo + u * span)
+        return min(hi, max(lo, round(sample, 2)))
+    if delay_mode == "random_normal":
+        lo = float(block_cfg.get("delay_min_s", 0.5))
+        hi = float(block_cfg.get("delay_max_s", 4.0))
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo < 0 or hi <= lo:
+            raise ValueError(f"random_normal requires 0 <= delay_min_s < delay_max_s (got [{lo}, {hi}])")
+        mean_raw = block_cfg.get("delay_mean_s")
+        sd_raw = block_cfg.get("delay_sd_s")
+        mean = 0.5 * (lo + hi) if (mean_raw is None or mean_raw == "") else float(mean_raw)
+        sd = 0.75 if (sd_raw is None or sd_raw == "") else float(sd_raw)
+        if not (math.isfinite(mean) and math.isfinite(sd)):
+            raise ValueError("random_normal delay_mean_s and delay_sd_s must be finite numbers")
+        if sd <= 0.0:
+            raise ValueError(f"random_normal requires delay_sd_s > 0 (got {sd!r})")
+        sample = _sample_truncated_normal(rng, lo, hi, mean, sd)
+        return min(hi, max(lo, round(sample, 2)))
 
     # random_uniform
     lo = float(block_cfg.get("delay_min_s", 0.5))
@@ -750,7 +969,55 @@ def _sample_delay(block_cfg: dict, rng: np.random.Generator) -> float:
         raise ValueError(f"random_uniform requires 0 <= delay_min_s <= delay_max_s (got [{lo}, {hi}])")
     if hi == lo:
         return round(lo, 3)
-    return round(float(rng.uniform(lo, hi)), 2)
+    return min(hi, max(lo, round(float(rng.uniform(lo, hi)), 2)))
+
+
+def _resolve_trial_audio_fields(
+    tt: dict,
+    block_cfg: dict,
+    cues: dict | None,
+) -> tuple[int, float, str, bool]:
+    """Resolve optional `(beeps, beep_gap_s, voice_cue, grade_feedback)` for a trial.
+
+    Precedence: trial template override > block config > protocol `cues` (if enabled) > defaults.
+    """
+    cues_enabled = isinstance(cues, dict) and bool(cues.get("enabled", True))
+
+    beeps_raw = tt.get("beeps")
+    if beeps_raw is None or beeps_raw == "":
+        beeps_raw = block_cfg.get("beeps")
+    if beeps_raw is not None and beeps_raw != "":
+        beeps = int(beeps_raw)
+        if beeps not in (0, 1, 2):
+            raise ValueError(f"beeps must be 0, 1, or 2 (got {beeps_raw!r})")
+    elif cues_enabled and cues.get("beeps") is not None:
+        beeps = min(2, max(0, int(cues.get("beeps", 0))))
+    else:
+        beeps = 0
+
+    gap_raw = tt.get("beep_gap_s")
+    if gap_raw is None or gap_raw == "":
+        gap_raw = block_cfg.get("beep_gap_s")
+    if gap_raw is not None and gap_raw != "":
+        beep_gap_s = float(gap_raw)
+    elif cues_enabled and cues.get("interval_s") is not None:
+        beep_gap_s = float(cues.get("interval_s", 0.5))
+    else:
+        beep_gap_s = 0.5
+    if not math.isfinite(beep_gap_s) or beep_gap_s < 0.0:
+        raise ValueError(f"beep_gap_s must be finite and >= 0 (got {gap_raw!r})")
+
+    vc_raw = tt.get("voice_cue")
+    if vc_raw is None:
+        vc_raw = block_cfg.get("voice_cue")
+    voice_cue = str(vc_raw).strip() if vc_raw is not None else ""
+
+    gf_raw = tt.get("grade_feedback")
+    if gf_raw is None:
+        gf_raw = block_cfg.get("grade_feedback")
+    grade_feedback = bool(gf_raw) if gf_raw is not None else False
+
+    return beeps, beep_gap_s, voice_cue, grade_feedback
 
 
 def generate_block_trials(
@@ -758,6 +1025,7 @@ def generate_block_trials(
     trial_types: list[dict] | dict[str, dict],
     defaults: dict,
     rng: np.random.Generator,
+    cues: dict | None = None,
 ) -> list[dict]:
     """Generate concrete trial dicts for a single block."""
     default_order, by_id = _index_trial_types(trial_types)
@@ -806,6 +1074,16 @@ def generate_block_trials(
             trial["duration_s"] = round(float(tt["duration_s"]), 3)
         trial["trial_type"] = str(tt["id"])
         trial["delay_mode"] = delay_mode
+
+        beeps, beep_gap_s, voice_cue, grade_feedback = _resolve_trial_audio_fields(tt, block_cfg, cues)
+        if beeps > 0:
+            trial["beeps"] = beeps
+            trial["beep_gap_s"] = round(beep_gap_s, 3)
+        if voice_cue:
+            trial["voice_cue"] = voice_cue
+        if grade_feedback:
+            trial["grade_feedback"] = True
+
         trials.append(trial)
     return trials
 
@@ -835,7 +1113,7 @@ def build_protocol_spec(
 
     all_trials: list[dict] = []
     for blk in blocks:
-        all_trials.extend(generate_block_trials(blk, trial_types, clean_defs, rng))
+        all_trials.extend(generate_block_trials(blk, trial_types, clean_defs, rng, cues=cues))
 
     spec: dict = {
         "name": str(name).strip() or "experiment",
@@ -844,6 +1122,8 @@ def build_protocol_spec(
     }
     if cues is not None:
         spec["cues"] = copy.deepcopy(cues)
+    if any(t.get("grade_feedback") for t in all_trials):
+        spec["grade_feedback"] = True
     spec["builder"] = {
         "version": 1,
         "seed": seed_int,
@@ -871,7 +1151,7 @@ def build_per_block_specs(
 
     results: list[tuple[str, dict]] = []
     for idx, blk in enumerate(blocks, 1):
-        blk_trials = generate_block_trials(blk, trial_types, clean_defs, rng)
+        blk_trials = generate_block_trials(blk, trial_types, clean_defs, rng, cues=cues)
         if not blk_trials:
             continue
         blk_name = str(blk.get("name") or f"block{idx}").strip()
@@ -889,6 +1169,8 @@ def build_per_block_specs(
         }
         if cues is not None:
             spec["cues"] = copy.deepcopy(cues)
+        if any(t.get("grade_feedback") for t in blk_trials):
+            spec["grade_feedback"] = True
         spec["builder"] = {
             "version": 1,
             "seed": seed_int,
@@ -1016,9 +1298,25 @@ def infer_builder_config(spec: dict) -> dict:
                 "condition": blk_cond,
                 "seq": [],
                 "delays": [],
+                "delay_modes": [],
+                "beeps": [],
+                "beep_gaps": [],
+                "voice_cues": [],
+                "grade_flags": [],
             })
-        grouped_blocks[-1]["seq"].append(tid)
-        grouped_blocks[-1]["delays"].append(delay)
+        gb_cur = grouped_blocks[-1]
+        gb_cur["seq"].append(tid)
+        gb_cur["delays"].append(delay)
+        if t.get("delay_mode") in DELAY_MODES:
+            gb_cur["delay_modes"].append(str(t["delay_mode"]))
+        if t.get("beeps") is not None:
+            gb_cur["beeps"].append(int(t["beeps"]))
+        if t.get("beep_gap_s") is not None:
+            gb_cur["beep_gaps"].append(float(t["beep_gap_s"]))
+        if t.get("voice_cue"):
+            gb_cur["voice_cues"].append(str(t["voice_cue"]).strip())
+        if t.get("grade_feedback") is not None:
+            gb_cur["grade_flags"].append(bool(t["grade_feedback"]))
 
     blocks: list[dict] = []
     for gb in grouped_blocks:
@@ -1027,23 +1325,66 @@ def infer_builder_config(spec: dict) -> dict:
             counts[tid] = counts.get(tid, 0) + 1
         delays = gb["delays"]
         lo, hi = (min(delays), max(delays)) if delays else (0.0, 0.0)
-        if hi == 0.0:
-            delay_mode, delay_s, delay_min_s, delay_max_s = "none", 0.5, 0.5, 4.0
-        elif math.isclose(lo, hi, abs_tol=1e-6):
-            delay_mode, delay_s, delay_min_s, delay_max_s = "fixed", round(lo, 3), 0.5, 4.0
+        explicit_modes = set(gb["delay_modes"])
+        if len(explicit_modes) == 1:
+            dm_exp = next(iter(explicit_modes))
         else:
-            delay_mode, delay_s, delay_min_s, delay_max_s = "random_uniform", round(lo, 3), round(lo, 2), round(hi, 2)
+            dm_exp = ""
 
-        blocks.append({
+        blk_dict: dict = {
             "name": gb["name"],
             "condition": gb["condition"],
             "order_mode": _infer_order_mode(gb["seq"], counts),
-            "delay_mode": delay_mode,
-            "delay_s": delay_s,
-            "delay_min_s": delay_min_s,
-            "delay_max_s": delay_max_s,
             "counts": counts,
-        })
+        }
+        if dm_exp == "random_normal":
+            hi_norm = hi if hi > lo else round(lo + 1.0, 2)
+            blk_dict["delay_mode"] = "random_normal"
+            blk_dict["delay_s"] = round(lo, 3)
+            blk_dict["delay_min_s"] = round(lo, 2)
+            blk_dict["delay_max_s"] = round(hi_norm, 2)
+            blk_dict["delay_mean_s"] = round(float(np.mean(delays)), 2) if delays else round(0.5 * (lo + hi_norm), 2)
+            blk_dict["delay_sd_s"] = round(max(0.1, float(np.std(delays))), 2) if len(delays) > 1 else 0.75
+        elif dm_exp == "random_exponential":
+            hi_exp = hi if hi > lo else round(lo + 3.5, 2)
+            blk_dict["delay_mode"] = "random_exponential"
+            blk_dict["delay_s"] = round(lo, 3)
+            blk_dict["delay_min_s"] = round(lo, 2)
+            blk_dict["delay_max_s"] = round(hi_exp, 2)
+            mid_exp = 0.5 * (lo + hi_exp)
+            raw_med = float(np.median(delays)) if delays else (lo + 0.3 * (hi_exp - lo))
+            med_est = min(mid_exp - 0.05 * (hi_exp - lo), max(lo + 0.05 * (hi_exp - lo), raw_med))
+            lam_est = truncated_exp_lambda_from_median(med_est, lo, hi_exp)
+            blk_dict["delay_lambda"] = round(lam_est, 6)
+            blk_dict["delay_median_s"] = round(truncated_exp_median(lo, hi_exp, lam_est), 4)
+        elif hi == 0.0:
+            blk_dict["delay_mode"] = "none"
+            blk_dict["delay_s"] = 0.5
+            blk_dict["delay_min_s"] = 0.5
+            blk_dict["delay_max_s"] = 4.0
+        elif math.isclose(lo, hi, abs_tol=1e-6):
+            blk_dict["delay_mode"] = "fixed"
+            blk_dict["delay_s"] = round(lo, 3)
+            blk_dict["delay_min_s"] = 0.5
+            blk_dict["delay_max_s"] = 4.0
+        else:
+            blk_dict["delay_mode"] = "random_uniform"
+            blk_dict["delay_s"] = round(lo, 3)
+            blk_dict["delay_min_s"] = round(lo, 2)
+            blk_dict["delay_max_s"] = round(hi, 2)
+
+        if gb["beeps"]:
+            blk_dict["beeps"] = min(2, max(0, gb["beeps"][0]))
+        if gb["beep_gaps"]:
+            blk_dict["beep_gap_s"] = round(gb["beep_gaps"][0], 3)
+        if gb["voice_cues"]:
+            blk_dict["voice_cue"] = gb["voice_cues"][0]
+        if gb["grade_flags"]:
+            blk_dict["grade_feedback"] = any(gb["grade_flags"])
+        elif spec.get("grade_feedback"):
+            blk_dict["grade_feedback"] = True
+
+        blocks.append(blk_dict)
 
     return {
         "name": name,
@@ -1111,6 +1452,10 @@ def preset_predictability_2x2(seed: int = 0) -> dict:
                 "delay_s": 0.5,
                 "delay_min_s": 0.5,
                 "delay_max_s": 4.0,
+                "beeps": 2,
+                "beep_gap_s": 0.5,
+                "voice_cue": "",
+                "grade_feedback": False,
                 "counts": {"surge_ant_60": 10, "surge_post_60": 10},
             },
             {
@@ -1121,6 +1466,10 @@ def preset_predictability_2x2(seed: int = 0) -> dict:
                 "delay_s": 0.5,
                 "delay_min_s": 0.5,
                 "delay_max_s": 4.0,
+                "beeps": 2,
+                "beep_gap_s": 0.5,
+                "voice_cue": "",
+                "grade_feedback": False,
                 "counts": {"surge_ant_60": 10, "surge_post_60": 10},
             },
             {
@@ -1131,6 +1480,10 @@ def preset_predictability_2x2(seed: int = 0) -> dict:
                 "delay_s": 0.5,
                 "delay_min_s": 0.5,
                 "delay_max_s": 4.0,
+                "beeps": 2,
+                "beep_gap_s": 0.5,
+                "voice_cue": "",
+                "grade_feedback": False,
                 "counts": {"surge_ant_60": 10, "surge_post_60": 10},
             },
             {
@@ -1141,6 +1494,10 @@ def preset_predictability_2x2(seed: int = 0) -> dict:
                 "delay_s": 0.5,
                 "delay_min_s": 0.5,
                 "delay_max_s": 4.0,
+                "beeps": 2,
+                "beep_gap_s": 0.5,
+                "voice_cue": "",
+                "grade_feedback": False,
                 "counts": {"surge_ant_60": 10, "surge_post_60": 10},
             },
         ],
