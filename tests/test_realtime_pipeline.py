@@ -235,6 +235,28 @@ class TestRealtimeStack(unittest.TestCase):
             self.assertIsNone(pose.fault)
             self.assertIsNotNone(pose.pose)
             np.testing.assert_allclose(pose.pose[0], [0.9, 1.9, 0.0])
+
+            # Lock-free Kneel / Ready Position / Cancel / PlatformMode control fields
+            self.assertEqual(bus.platform_mode, "init")
+            self.assertEqual(pose.platform_mode, "init")
+            bus.platform_mode = "ready"
+            self.assertEqual(pose.platform_mode, "ready")
+            k1 = pose.request_kneel()
+            self.assertEqual(k1, 1)
+            self.assertEqual(bus.kneel_req, 1)
+            bus.kneel_ack = k1
+            self.assertEqual(pose.kneel_ack, 1)
+            l1 = pose.request_ready_position()
+            self.assertEqual(l1, 1)
+            self.assertEqual(bus.lift_req, 1)
+            bus.lift_ack = l1
+            self.assertEqual(pose.lift_ack, 1)
+            c1 = pose.cancel_platform_transition()
+            self.assertEqual(c1, 1)
+            self.assertEqual(bus.cancel_transition, 1)
+            for mode_name in ("ready", "kneeling", "knelt", "lifting", "held"):
+                bus.platform_mode = mode_name
+                self.assertEqual(pose.platform_mode, mode_name)
         finally:
             bus.close()
             bus.unlink()

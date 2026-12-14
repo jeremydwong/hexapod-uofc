@@ -27,8 +27,17 @@
         <button id="btn-start" class="btn btn-start" type="button" title="Start or Resume experiment trials (Shortcut: Space when idle/paused)">
           <span id="btn-start-lbl">Start</span> <kbd>Space</kbd>
         </button>
-        <button id="btn-stop" class="btn btn-stop" type="button" title="Stop after current trial / cancel CoP (Shortcut: Space when running)">
+        <button id="btn-pause" class="btn btn-pause" type="button" title="Mid-block Pause: finish current trial recovery and resume from next trial (Shortcut: P)" disabled>
+          <span id="btn-pause-lbl">Pause</span> <kbd>P</kbd>
+        </button>
+        <button id="btn-stop" class="btn btn-stop" type="button" title="Stop / Abort experiment, cancel CoP, or hold Kneel/Lift transition (Shortcut: Space when active)">
           Stop <kbd>Space</kbd>
+        </button>
+        <button id="btn-kneel" class="btn btn-kneel hidden" type="button" title="Lower platform to park for dismount/rest, or lift back to Ready Position">
+          <span id="btn-kneel-lbl">Kneel</span>
+        </button>
+        <button id="btn-kneel-park" class="btn btn-kneel btn-kneel-park hidden" type="button" title="Continue lowering from held position to park">
+          Kneel
         </button>
       </div>
 
@@ -116,9 +125,18 @@
         <input id="chk-pause-blocks" type="checkbox">
         <span>Pause blocks</span>
       </label>
+      <label class="meta-check" title="Play per-trial warning beeps and optional spoken direction cues (logged with Speedgoat timestamps)">
+        <input id="chk-audio-cues" type="checkbox">
+        <span>Audio cues</span>
+      </label>
+      <label class="meta-check" title="Compute and announce simple post-trial balance grade at start of return">
+        <input id="chk-grade-feedback" type="checkbox">
+        <span>Trial grades</span>
+      </label>
     </div>
 
     <div class="session-bar-right">
+      <span id="badge-grade" class="badge badge-grade hidden" title="Last trial postural response grade">Grade: --</span>
       <button id="btn-toggle-scope" class="btn-scope" type="button" title="Toggle live signal scope (DAC triggers, aux AI, or custom Python variables)">
         <span class="scope-dot"></span>Scope
       </button>

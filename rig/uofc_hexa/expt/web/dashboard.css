@@ -157,6 +157,18 @@ body {
   transform: scale(0.96);
 }
 
+.btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  filter: grayscale(0.55);
+  box-shadow: none !important;
+  animation: none !important;
+}
+
+.btn:disabled:active {
+  transform: none;
+}
+
 .btn kbd {
   font-family: var(--font-mono);
   font-size: 10px;
@@ -195,6 +207,89 @@ body {
 }
 .btn-cop.active .btn-dot {
   display: inline-block;
+}
+.btn-cop.stale {
+  border-color: #fbbf24;
+  color: #fef3c7;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.30);
+}
+
+.btn-pause {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.48);
+  color: #fde68a;
+}
+.btn-pause:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.32);
+  border-color: #fbbf24;
+  color: #ffffff;
+}
+.btn-pause.pausing {
+  background: rgba(245, 158, 11, 0.34);
+  border-color: #fbbf24;
+  color: #ffffff;
+  animation: pulse-warn 1.2s ease-in-out infinite;
+}
+
+.btn-kneel {
+  background: rgba(168, 85, 247, 0.18);
+  border-color: rgba(168, 85, 247, 0.48);
+  color: #e9d5ff;
+}
+.btn-kneel:hover:not(:disabled) {
+  background: rgba(168, 85, 247, 0.32);
+  border-color: #c084fc;
+  color: #ffffff;
+}
+.btn-kneel.knelt-ready {
+  background: rgba(20, 184, 166, 0.30);
+  border-color: #2dd4bf;
+  color: #ccfbf1;
+  box-shadow: 0 0 10px rgba(20, 184, 166, 0.30);
+}
+.btn-kneel.knelt-ready:hover:not(:disabled) {
+  background: rgba(20, 184, 166, 0.45);
+  color: #ffffff;
+}
+.btn-kneel.transitioning {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: #fbbf24;
+  color: #fef3c7;
+  opacity: 0.85;
+  filter: none;
+  animation: pulse-warn 1.1s ease-in-out infinite !important;
+}
+.btn-kneel-park {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+
+.badge-grade {
+  background: rgba(148, 163, 184, 0.15);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.30);
+  max-width: 190px;
+}
+.badge-grade.grade-excellent {
+  background: rgba(34, 197, 94, 0.20);
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.48);
+}
+.badge-grade.grade-good {
+  background: rgba(56, 189, 248, 0.20);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.48);
+}
+.badge-grade.grade-fair {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.50);
+}
+.badge-grade.grade-stepped {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.50);
 }
 
 .btn-start {
