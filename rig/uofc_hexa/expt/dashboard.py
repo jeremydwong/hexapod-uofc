@@ -62,7 +62,25 @@ FORCE_YLIM = {
 
 _COL = {f: i for i, f in enumerate(packet.FIELDS)}
 _AI0 = _COL["ai1"]
-_SUPPORTED_COMMANDS = frozenset({"measure_cop", "start", "stop", "close"})
+_SUPPORTED_COMMANDS = frozenset({
+    "measure_cop", "start", "pause", "stop", "kneel", "ready_position", "toggle_kneel", "close",
+})
+
+
+def _clean_last_grade(val) -> dict | None:
+    if not isinstance(val, dict):
+        return None
+    grade = str(val.get("grade") or "").strip()
+    if not grade:
+        return None
+    score_raw = val.get("score")
+    score = None if score_raw is None else _clean_int(score_raw, 0)
+    return {
+        "trial": _clean_int(val.get("trial"), 0),
+        "grade": grade,
+        "score": score,
+        "spoken_text": str(val.get("spoken_text") or grade),
+    }
 
 
 def _clean_float(val, ndigits: int | None = None, default: float | None = None) -> float | None:
@@ -204,9 +222,17 @@ def build_payload(
     trail_s: float = 5.0,
     status: str = "",
     cop_baseline_mm=None,
+    cop_baseline_stale: bool = False,
     cop_measuring: bool = False,
     running: bool = False,
     can_start: bool = False,
+    can_measure_cop: bool | None = None,
+    can_pause: bool = False,
+    can_kneel: bool = False,
+    can_ready_position: bool = False,
+    can_quit: bool = True,
+    has_relay: bool | None = None,
+    platform_mode: str | None = None,
     can_load_protocol: bool = False,
     protocol_name: str = "",
     protocol_path: str = "",
@@ -215,7 +241,14 @@ def build_payload(
     wake_active: bool = False,
     pause_between_blocks: bool = False,
     paused_between_blocks: bool = False,
+    paused_mid_run: bool = False,
+    pausing: bool = False,
     next_block_name: str = "",
+    next_trial_num: int = 0,
+    total_protocol_trials: int = 0,
+    audio_cues: bool = False,
+    grade_feedback: bool = False,
+    last_grade: dict | None = None,
     scope_registry: scope.ScopeRegistry | None = None,
     scope_channels: list[str] | tuple[str, ...] | None = None,
     include_history: bool = True,
@@ -230,6 +263,14 @@ def build_payload(
     clean_pose, dev_state = _extract_pose(pose_src)
     kneel_pressed = bool(lm.is_kneel_button_pressed(dev_state))
     clean_baseline = _clean_pair(cop_baseline_mm, 1)
+    clean_grade = _clean_last_grade(last_grade)
+    resolved_has_relay = (pose_src is not None) if has_relay is None else bool(has_relay)
+    if platform_mode is None:
+        resolved_pm = str(getattr(pose_src, "platform_mode", "ready") or "ready")
+    else:
+        resolved_pm = str(platform_mode or "ready")
+    pm_locked = resolved_pm in ("kneeling", "knelt", "lifting", "held")
+    resolved_can_measure = (not running and not cop_measuring and not pm_locked) if can_measure_cop is None else bool(can_measure_cop)
 
     rx_rate = _clean_float(getattr(rx, "rate", 0.0), 1, 0.0) if rx is not None else 0.0
     rx_lost = int(getattr(rx, "lost", 0) or 0) if rx is not None else 0
@@ -266,6 +307,7 @@ def build_payload(
                 "plate_cops_mm": [None, None],
                 "center_mm": [0.0, 0.0],
                 "cop_baseline_mm": clean_baseline,
+                "cop_baseline_stale": bool(cop_baseline_stale),
                 "radius_mm": 0.0,
                 "host_ok": False,
                 "n_loaded": 0,
@@ -278,6 +320,13 @@ def build_payload(
                 "cop_measuring": bool(cop_measuring),
                 "running": bool(running),
                 "can_start": bool(can_start),
+                "can_measure_cop": resolved_can_measure,
+                "can_pause": bool(can_pause),
+                "can_kneel": bool(can_kneel),
+                "can_ready_position": bool(can_ready_position),
+                "can_quit": bool(can_quit),
+                "has_relay": resolved_has_relay,
+                "platform_mode": resolved_pm,
                 "can_load_protocol": bool(can_load_protocol),
                 "protocol_name": str(protocol_name or ""),
                 "protocol_path": str(protocol_path or ""),
@@ -286,7 +335,14 @@ def build_payload(
                 "wake_active": bool(wake_active),
                 "pause_between_blocks": bool(pause_between_blocks),
                 "paused_between_blocks": bool(paused_between_blocks),
+                "paused_mid_run": bool(paused_mid_run),
+                "pausing": bool(pausing),
                 "next_block_name": str(next_block_name or ""),
+                "next_trial_num": int(next_trial_num or 0),
+                "total_protocol_trials": int(total_protocol_trials or 0),
+                "audio_cues": bool(audio_cues),
+                "grade_feedback": bool(grade_feedback),
+                "last_grade": clean_grade,
                 "scope_catalog_ver": scope_cat_ver,
             },
             "history": None,
@@ -327,6 +383,7 @@ def build_payload(
         "plate_cops_mm": plate_cops_mm,
         "center_mm": [_clean_float(s.center_x, 2, 0.0), _clean_float(s.center_y, 2, 0.0)],
         "cop_baseline_mm": clean_baseline,
+        "cop_baseline_stale": bool(cop_baseline_stale),
         "radius_mm": _clean_float(s.radius, 2, 0.0),
         "host_ok": bool(math.isfinite(float(s.host_ok)) and float(s.host_ok) != 0.0),
         "n_loaded": _clean_int(s.n_loaded, 0),
@@ -339,6 +396,13 @@ def build_payload(
         "cop_measuring": bool(cop_measuring),
         "running": bool(running),
         "can_start": bool(can_start),
+        "can_measure_cop": resolved_can_measure,
+        "can_pause": bool(can_pause),
+        "can_kneel": bool(can_kneel),
+        "can_ready_position": bool(can_ready_position),
+        "can_quit": bool(can_quit),
+        "has_relay": resolved_has_relay,
+        "platform_mode": resolved_pm,
         "can_load_protocol": bool(can_load_protocol),
         "protocol_name": str(protocol_name or ""),
         "protocol_path": str(protocol_path or ""),
@@ -347,7 +411,14 @@ def build_payload(
         "wake_active": bool(wake_active),
         "pause_between_blocks": bool(pause_between_blocks),
         "paused_between_blocks": bool(paused_between_blocks),
+        "paused_mid_run": bool(paused_mid_run),
+        "pausing": bool(pausing),
         "next_block_name": str(next_block_name or ""),
+        "next_trial_num": int(next_trial_num or 0),
+        "total_protocol_trials": int(total_protocol_trials or 0),
+        "audio_cues": bool(audio_cues),
+        "grade_feedback": bool(grade_feedback),
+        "last_grade": clean_grade,
         "scope_catalog_ver": scope_cat_ver,
     }
 
@@ -742,9 +813,17 @@ class DashboardServer:
         self._pushed_state: dict = {
             "status": "",
             "cop_baseline_mm": None,
+            "cop_baseline_stale": False,
             "cop_measuring": False,
             "running": False,
             "can_start": False,
+            "can_measure_cop": True,
+            "can_pause": False,
+            "can_kneel": False,
+            "can_ready_position": False,
+            "can_quit": True,
+            "has_relay": pose_src is not None,
+            "platform_mode": "ready",
             "can_load_protocol": bool(controls_enabled),
             "protocol_name": self.protocol_name,
             "protocol_path": self.protocol_path,
@@ -753,7 +832,14 @@ class DashboardServer:
             "wake_active": False,
             "pause_between_blocks": False,
             "paused_between_blocks": False,
+            "paused_mid_run": False,
+            "pausing": False,
             "next_block_name": "",
+            "next_trial_num": 0,
+            "total_protocol_trials": 0,
+            "audio_cues": False,
+            "grade_feedback": False,
+            "last_grade": None,
         }
         self._scope_channels: list[str] = []
         self._last_full_msg: str | None = None
@@ -841,9 +927,17 @@ class DashboardServer:
         *,
         status: str | None = None,
         cop_baseline_mm=...,
+        cop_baseline_stale: bool | None = None,
         cop_measuring: bool | None = None,
         running: bool | None = None,
         can_start: bool | None = None,
+        can_measure_cop: bool | None = None,
+        can_pause: bool | None = None,
+        can_kneel: bool | None = None,
+        can_ready_position: bool | None = None,
+        can_quit: bool | None = None,
+        has_relay: bool | None = None,
+        platform_mode: str | None = None,
         can_load_protocol: bool | None = None,
         protocol_name: str | None = None,
         protocol_path: str | None = None,
@@ -852,7 +946,14 @@ class DashboardServer:
         wake_active: bool | None = None,
         pause_between_blocks: bool | None = None,
         paused_between_blocks: bool | None = None,
+        paused_mid_run: bool | None = None,
+        pausing: bool | None = None,
         next_block_name: str | None = None,
+        next_trial_num: int | None = None,
+        total_protocol_trials: int | None = None,
+        audio_cues: bool | None = None,
+        grade_feedback: bool | None = None,
+        last_grade=...,
     ) -> None:
         """Optionally push UI status fields thread-safely (alternative to passing `status_fn`)."""
         with self._state_lock:
@@ -860,12 +961,28 @@ class DashboardServer:
                 self._pushed_state["status"] = str(status)
             if cop_baseline_mm is not ...:
                 self._pushed_state["cop_baseline_mm"] = cop_baseline_mm
+            if cop_baseline_stale is not None:
+                self._pushed_state["cop_baseline_stale"] = bool(cop_baseline_stale)
             if cop_measuring is not None:
                 self._pushed_state["cop_measuring"] = bool(cop_measuring)
             if running is not None:
                 self._pushed_state["running"] = bool(running)
             if can_start is not None:
                 self._pushed_state["can_start"] = bool(can_start)
+            if can_measure_cop is not None:
+                self._pushed_state["can_measure_cop"] = bool(can_measure_cop)
+            if can_pause is not None:
+                self._pushed_state["can_pause"] = bool(can_pause)
+            if can_kneel is not None:
+                self._pushed_state["can_kneel"] = bool(can_kneel)
+            if can_ready_position is not None:
+                self._pushed_state["can_ready_position"] = bool(can_ready_position)
+            if can_quit is not None:
+                self._pushed_state["can_quit"] = bool(can_quit)
+            if has_relay is not None:
+                self._pushed_state["has_relay"] = bool(has_relay)
+            if platform_mode is not None:
+                self._pushed_state["platform_mode"] = str(platform_mode)
             if can_load_protocol is not None:
                 self._pushed_state["can_load_protocol"] = bool(can_load_protocol)
             if protocol_name is not None:
@@ -884,8 +1001,22 @@ class DashboardServer:
                 self._pushed_state["pause_between_blocks"] = bool(pause_between_blocks)
             if paused_between_blocks is not None:
                 self._pushed_state["paused_between_blocks"] = bool(paused_between_blocks)
+            if paused_mid_run is not None:
+                self._pushed_state["paused_mid_run"] = bool(paused_mid_run)
+            if pausing is not None:
+                self._pushed_state["pausing"] = bool(pausing)
             if next_block_name is not None:
                 self._pushed_state["next_block_name"] = str(next_block_name)
+            if next_trial_num is not None:
+                self._pushed_state["next_trial_num"] = int(next_trial_num)
+            if total_protocol_trials is not None:
+                self._pushed_state["total_protocol_trials"] = int(total_protocol_trials)
+            if audio_cues is not None:
+                self._pushed_state["audio_cues"] = bool(audio_cues)
+            if grade_feedback is not None:
+                self._pushed_state["grade_feedback"] = bool(grade_feedback)
+            if last_grade is not ...:
+                self._pushed_state["last_grade"] = dict(last_grade) if isinstance(last_grade, dict) else None
 
     def set_scope_channels(self, channels: list[str] | tuple[str, ...]) -> list[str]:
         cleaned: list[str] = []
@@ -908,10 +1039,13 @@ class DashboardServer:
             res = self.status_fn()
             if isinstance(res, dict):
                 for key in (
-                    "status", "cop_baseline_mm", "cop_measuring", "running", "can_start",
+                    "status", "cop_baseline_mm", "cop_baseline_stale", "cop_measuring", "running",
+                    "can_start", "can_measure_cop", "can_pause", "can_kneel", "can_ready_position",
+                    "can_quit", "has_relay", "platform_mode",
                     "can_load_protocol", "protocol_name", "protocol_path", "subject",
                     "wake_motion", "wake_active", "pause_between_blocks", "paused_between_blocks",
-                    "next_block_name",
+                    "paused_mid_run", "pausing", "next_block_name", "next_trial_num",
+                    "total_protocol_trials", "audio_cues", "grade_feedback", "last_grade",
                 ):
                     if key in res:
                         state[key] = res[key]
@@ -928,9 +1062,17 @@ class DashboardServer:
             trail_s=self.trail_s,
             status=st.get("status", ""),
             cop_baseline_mm=st.get("cop_baseline_mm"),
+            cop_baseline_stale=bool(st.get("cop_baseline_stale", False)),
             cop_measuring=bool(st.get("cop_measuring", False)),
             running=bool(st.get("running", False)),
             can_start=bool(st.get("can_start", False)),
+            can_measure_cop=st.get("can_measure_cop"),
+            can_pause=bool(st.get("can_pause", False)),
+            can_kneel=bool(st.get("can_kneel", False)),
+            can_ready_position=bool(st.get("can_ready_position", False)),
+            can_quit=bool(st.get("can_quit", True)),
+            has_relay=st.get("has_relay"),
+            platform_mode=st.get("platform_mode"),
             can_load_protocol=bool(st.get("can_load_protocol", False)),
             protocol_name=str(st.get("protocol_name") or self.protocol_name),
             protocol_path=str(st.get("protocol_path") or self.protocol_path),
@@ -939,7 +1081,14 @@ class DashboardServer:
             wake_active=bool(st.get("wake_active", False)),
             pause_between_blocks=bool(st.get("pause_between_blocks", False)),
             paused_between_blocks=bool(st.get("paused_between_blocks", False)),
+            paused_mid_run=bool(st.get("paused_mid_run", False)),
+            pausing=bool(st.get("pausing", False)),
             next_block_name=str(st.get("next_block_name") or ""),
+            next_trial_num=int(st.get("next_trial_num") or 0),
+            total_protocol_trials=int(st.get("total_protocol_trials") or 0),
+            audio_cues=bool(st.get("audio_cues", False)),
+            grade_feedback=bool(st.get("grade_feedback", False)),
+            last_grade=st.get("last_grade"),
             scope_registry=self.scope_registry,
             scope_channels=st.get("scope_channels"),
             include_history=include_history,
@@ -994,6 +1143,10 @@ class DashboardServer:
                         self._pushed_state["wake_motion"] = bool(opts["wake_motion"])
                     if "pause_between_blocks" in opts:
                         self._pushed_state["pause_between_blocks"] = bool(opts["pause_between_blocks"])
+                    if "audio_cues" in opts:
+                        self._pushed_state["audio_cues"] = bool(opts["audio_cues"])
+                    if "grade_feedback" in opts:
+                        self._pushed_state["grade_feedback"] = bool(opts["grade_feedback"])
                 if callable(self.on_options):
                     try:
                         self.on_options(dict(opts))
@@ -1062,9 +1215,20 @@ class DashboardServer:
                     self.write(_dumps_json({"cancelled": True, "error": "Protocol controls are disabled"}))
                     return
                 st = srv._read_status_fields()
-                if not st.get("can_load_protocol", False) or st.get("running", False) or st.get("cop_measuring", False):
+                pm = str(st.get("platform_mode") or "ready")
+                if (
+                    not st.get("can_load_protocol", False)
+                    or st.get("running", False)
+                    or st.get("cop_measuring", False)
+                    or pm in ("kneeling", "knelt", "lifting", "held")
+                ):
                     self.set_status(409)
-                    self.write(_dumps_json({"cancelled": True, "error": "Stop the running protocol before browsing"}))
+                    err_msg = (
+                        "Lift platform to Ready Position before browsing"
+                        if pm in ("kneeling", "knelt", "lifting", "held")
+                        else "Stop the running protocol before browsing"
+                    )
+                    self.write(_dumps_json({"cancelled": True, "error": err_msg}))
                     return
                 if not srv._browse_lock.acquire(blocking=False):
                     self.set_status(409)

@@ -27,9 +27,17 @@ import numpy as np
 
 from uofc_hexa import vendor
 from uofc_hexa.expt import relay, rt_os
-from uofc_hexa.expt.fsm import S_FAULT
+from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_IDLE
 from uofc_hexa.expt.recorder import RELAY_REC_DTYPE, BinaryStreamWriter
-from uofc_hexa.expt.shm_bus import ShmBus
+from uofc_hexa.expt.shm_bus import (
+    PLATFORM_MODE_HELD,
+    PLATFORM_MODE_INIT,
+    PLATFORM_MODE_KNEELING,
+    PLATFORM_MODE_KNELT,
+    PLATFORM_MODE_LIFTING,
+    PLATFORM_MODE_READY,
+    ShmBus,
+)
 from uofc_hexa.hexapod import level_move as lm
 from uofc_hexa.hexapod import test_from_park as tfp
 
@@ -238,9 +246,22 @@ class MockDevice:
         p.accelerationProfile = self.accel_profile
         self.call("SendTopTablePosPhy", ct.byref(p))
 
+    def park(self, mode: int = 0) -> bool:
+        """Invoke ForceSeatDI_Park on the mock platform."""
+        return self._handle_park(mode) == b"\x01"
+
     def close(self) -> None:
         self.api = None
         self.closed = True
+
+
+def _park_device(device: lm.Device | MockDevice) -> bool:
+    """Invoke `device.park()` if available, else call `ForceSeatDI_Park(api, 0)` directly."""
+    if hasattr(device, "park") and callable(device.park):
+        return bool(device.park())
+    park_fn = device.lib.ForceSeatDI_Park
+    park_fn.restype, park_fn.argtypes = ct.c_char, [ct.c_void_p, ct.c_uint8]
+    return park_fn(device.api, 0) == b"\x01"
 
 
 def run_relay_worker(
@@ -344,6 +365,7 @@ def run_relay_worker(
                     raise ValueError("ForceSeatDI library path is required when mock_device=False")
                 device = lm.Device(library, ip, serial, run_byte, max_speed, accel_code, tfp.LIFT_BOUND_MM)
 
+            bus.platform_mode_code = PLATFORM_MODE_INIT
             _publish(ready_flag=0, alive_flag=1)
 
             # Prepare: lenient read, paused FullMatch precheck, lift to home
@@ -370,6 +392,7 @@ def run_relay_worker(
 
             log: list = []
             states: list = []
+            bus.platform_mode_code = PLATFORM_MODE_LIFTING
             tfp.stream(device, parked, np.zeros(3), lift_rate, "lift", t_fn, log, states, hold=lift_hold_s)
             device.bound = bound
             command = np.zeros(3, dtype=float)
@@ -394,6 +417,9 @@ def run_relay_worker(
             rate_count = 0
             rate_t = begin
 
+            mode = PLATFORM_MODE_READY
+            actually_parked = False
+            bus.platform_mode_code = mode
             streaming = True
             _publish(ready_flag=1, alive_flag=1)
 
@@ -402,6 +428,33 @@ def run_relay_worker(
             wake_t0 = 0.0
             wake_cur_req = int(bus.wake_ack)
             bus.wake_active = False
+
+            kneel_seen = int(bus.kneel_ack)
+            lift_seen = int(bus.lift_ack)
+            cancel_seen = int(bus.cancel_transition)
+            trans_start = np.zeros(3, dtype=float)
+            trans_end = np.zeros(3, dtype=float)
+            trans_t0 = 0.0
+            trans_dur = 0.0
+            trans_hold = 0.0
+            trans_far = False
+            trans_t_read: float | None = None
+
+            def _start_transition(new_mode: int, start_xyz: np.ndarray, end_xyz: np.ndarray, now_t: float) -> None:
+                nonlocal mode, trans_start, trans_end, trans_t0, trans_dur, trans_hold, trans_far, trans_t_read
+                device.bound = tfp.LIFT_BOUND_MM
+                trans_start = np.asarray(start_xyz, dtype=float).copy()
+                trans_end = np.asarray(end_xyz, dtype=float).copy()
+                trans_t0 = now_t
+                dist = float(np.max(np.abs(trans_end - trans_start)))
+                min_dur = 0.2 if mock_device else 3.0
+                trans_dur = max(min_dur, 1.875 * dist / max(float(lift_rate), 1.0))
+                trans_hold = 0.05 if mock_device else min(float(lift_hold_s), 1.0)
+                trans_far = dist > 5.0
+                trans_t_read = None
+                command[:] = trans_start
+                mode = new_mode
+                bus.platform_mode_code = new_mode
 
             k = 0
             while not bus.relay_stop:
@@ -423,8 +476,20 @@ def run_relay_worker(
                     xyz, r, st, err = tfp.soft_read(device, tilt_limit_deg)
                     if st is not None:
                         dev_state = int(st)
-                        if dev_state & (lm.STATE_PAUSED | lm.STATE_PARK_MASK):
+                        if mode == PLATFORM_MODE_READY and (dev_state & (lm.STATE_PAUSED | lm.STATE_PARK_MASK)):
                             raise RuntimeError(f"hexapod paused or parked during the run; {lm.format_state(dev_state)}")
+                        if mode == PLATFORM_MODE_LIFTING and (
+                            lm.is_kneel_button_pressed(dev_state)
+                            or (dev_state & lm.STATE_PARK_MASK) >= tfp.OPERATOR_PARK
+                        ):
+                            print(
+                                f"relay: operator park/KNEEL active during lift ({lm.format_state(dev_state)}); holding",
+                                file=sys.stderr,
+                            )
+                            actually_parked = False
+                            mode = PLATFORM_MODE_HELD
+                            bus.platform_mode_code = PLATFORM_MODE_HELD
+                            bus.lift_ack = lift_seen
                     if xyz is None:
                         if err != device.read_error:
                             print(
@@ -434,12 +499,14 @@ def run_relay_worker(
                             )
                             device.read_error = err
                         dead_since = dead_since or now
-                        if now - dead_since > tfp.READ_DEAD_S and not blind_msg:
+                        if mode == PLATFORM_MODE_READY and now - dead_since > tfp.READ_DEAD_S and not blind_msg:
                             blind_msg = f"platform readback dead {tfp.READ_DEAD_S:g} s (SDK error {err})"
                             print(f"relay: {blind_msg}; stopping after the current trial", file=sys.stderr)
                     else:
                         actual, rpy, dead_since, has_pose = xyz, r, None, 1
-                        if np.max(np.abs(actual)) > bound:
+                        if mode in (PLATFORM_MODE_KNEELING, PLATFORM_MODE_LIFTING):
+                            trans_t_read = now - trans_t0
+                        if mode == PLATFORM_MODE_READY and np.max(np.abs(actual)) > bound:
                             raise RuntimeError(f"reported pose {np.round(actual, 2)} outside ±{bound:g} mm")
                     read_err = int(err)
 
@@ -453,49 +520,189 @@ def run_relay_worker(
                 if recv_count != last_count:
                     last_count, last_new = recv_count, now
                 age = now - last_new
-                if age > _STALE_FAULT_S:
-                    raise RuntimeError(f"no state packets for {age:.2f} s")
 
                 if raw_pkt is not None and recv_count > 0:
                     _, _, sg_seq, sg_t, sg_state_f, _, sp0, sp1, sp2 = _PKT_SP_UNPACK(raw_pkt, 0)
                     sg_state_i = int(sg_state_f)
-                    if sg_state_i == S_FAULT:
-                        raise RuntimeError("Speedgoat FAULT (host link lost)")
                     sp = np.array([sp0, sp1, sp2], dtype=float)
                 else:
                     sg_seq = float("nan")
                     sg_t = float("nan")
                     sg_state_f = float("nan")
-                    sp = command.copy()
+                    sg_state_i = S_IDLE
+                    sp = np.zeros(3, dtype=float)
 
-                if not np.all(np.isfinite(sp)) or np.max(np.abs(sp)) > bound:
-                    raise RuntimeError(f"Speedgoat setpoint {np.round(sp, 2)} outside ±{bound:g} mm")
+                # Check Stop / cancel_transition request first (highest priority during KNEELING/LIFTING).
+                # Enters HELD mode and keeps actively streaming `command` at current height (no pause=True).
+                cancel_tok = bus.cancel_transition
+                if cancel_tok != cancel_seen:
+                    cancel_seen = cancel_tok
+                    if mode in (PLATFORM_MODE_KNEELING, PLATFORM_MODE_LIFTING):
+                        prev_mode = mode
+                        actually_parked = False
+                        mode = PLATFORM_MODE_HELD
+                        bus.platform_mode_code = PLATFORM_MODE_HELD
+                        if prev_mode == PLATFORM_MODE_KNEELING:
+                            bus.kneel_ack = kneel_seen
+                        else:
+                            bus.lift_ack = lift_seen
+                        print(f"relay: platform transition cancelled at {np.round(command, 2)} mm (HELD)")
 
-                # Handle optional gentle wake heave (`unpause_motion()`) requested before Start / Resume
-                req_tok = bus.wake_req
-                if not wake_running and req_tok != wake_cur_req:
-                    wake_running = True
-                    wake_t0 = now
-                    wake_cur_req = req_tok
-                    bus.wake_active = True
-                    print(f"relay: running unpause_motion() wake heave (+{WAKE_HEAVE_MM:g} mm, {wake_dur:g} s)")
-                if wake_running:
-                    el_w = now - wake_t0
-                    if el_w >= wake_dur:
-                        wake_running = False
-                        bus.wake_active = False
-                        bus.wake_ack = wake_cur_req
-                        print("relay: unpause_motion() wake heave complete")
+                # Check Kneel / Ready Position transition requests
+                if mode == PLATFORM_MODE_READY:
+                    k_tok = bus.kneel_req
+                    if k_tok != kneel_seen:
+                        kneel_seen = k_tok
+                        if wake_running:
+                            wake_running = False
+                            bus.wake_active = False
+                            bus.wake_ack = wake_cur_req
+                        actually_parked = False
+                        _start_transition(PLATFORM_MODE_KNEELING, command, target_park, now)
+                        print(f"relay: kneeling {np.round(trans_start, 2)} -> {np.round(trans_end, 2)} mm over {trans_dur:.2f} s")
+                    l_tok = bus.lift_req
+                    if l_tok != lift_seen:
+                        lift_seen = l_tok
+                        bus.lift_ack = lift_seen
+                elif mode in (PLATFORM_MODE_KNELT, PLATFORM_MODE_HELD):
+                    l_tok = bus.lift_req
+                    if l_tok != lift_seen:
+                        lift_seen = l_tok
+                        # Re-check liftable + tilt before lifting from KNELT or HELD
+                        lift_ok = True
+                        try:
+                            if mode == PLATFORM_MODE_KNELT:
+                                xyz_l, r_l, _, st_l = tfp.lenient_read(device, tilt_limit_deg=tilt_limit_deg)
+                                actual, rpy, dev_state, has_pose, read_err = xyz_l, r_l, int(st_l), 1, 0
+                            else:
+                                xyz_l, r_l, st_l, err_l = tfp.soft_read(device, tilt_limit_deg)
+                                if st_l is not None:
+                                    dev_state = int(st_l)
+                                if xyz_l is not None:
+                                    actual, rpy, has_pose = xyz_l, r_l, 1
+                                read_err = int(err_l)
+                            tfp.check_liftable(dev_state)
+                        except Exception as exc:
+                            print(f"relay: cannot lift to ready position — {exc}", file=sys.stderr)
+                            lift_ok = False
+                            bus.lift_ack = lift_seen
+                        if lift_ok:
+                            start_xyz = (
+                                actual.copy()
+                                if (mode == PLATFORM_MODE_KNELT and has_pose and np.all(np.isfinite(actual)))
+                                else command.copy()
+                            )
+                            start_xyz[2] = max(start_xyz[2], tfp.LOWEST_HEAVE_MM)
+                            actually_parked = False
+                            _start_transition(PLATFORM_MODE_LIFTING, start_xyz, np.zeros(3, dtype=float), now)
+                            print(f"relay: lifting {np.round(trans_start, 2)} -> [0, 0, 0] mm over {trans_dur:.2f} s")
+                    k_tok = bus.kneel_req
+                    if k_tok != kneel_seen:
+                        kneel_seen = k_tok
+                        if mode == PLATFORM_MODE_KNELT and actually_parked:
+                            bus.kneel_ack = kneel_seen
+                        else:
+                            start_xyz = command.copy()
+                            start_xyz[2] = max(start_xyz[2], tfp.LOWEST_HEAVE_MM)
+                            actually_parked = False
+                            _start_transition(PLATFORM_MODE_KNEELING, start_xyz, target_park, now)
+                            print(f"relay: kneeling from HELD {np.round(trans_start, 2)} -> {np.round(trans_end, 2)} mm")
+
+                # Execute per-mode cycle action (ignore Speedgoat sp whenever mode != READY!)
+                if mode == PLATFORM_MODE_READY:
+                    if age > _STALE_FAULT_S:
+                        raise RuntimeError(f"no state packets for {age:.2f} s")
+                    if raw_pkt is not None and recv_count > 0 and sg_state_i == S_FAULT:
+                        raise RuntimeError("Speedgoat FAULT (host link lost)")
+                    if not np.all(np.isfinite(sp)) or np.max(np.abs(sp)) > bound:
+                        raise RuntimeError(f"Speedgoat setpoint {np.round(sp, 2)} outside ±{bound:g} mm")
+
+                    # Handle optional gentle wake heave (`unpause_motion()`) requested before Start / Resume
+                    req_tok = bus.wake_req
+                    if not wake_running and req_tok != wake_cur_req:
+                        wake_running = True
+                        wake_t0 = now
+                        wake_cur_req = req_tok
+                        bus.wake_active = True
+                        print(f"relay: running unpause_motion() wake heave (+{WAKE_HEAVE_MM:g} mm, {wake_dur:g} s)")
+                    if wake_running:
+                        el_w = now - wake_t0
+                        if el_w >= wake_dur:
+                            wake_running = False
+                            bus.wake_active = False
+                            bus.wake_ack = wake_cur_req
+                            print("relay: unpause_motion() wake heave complete")
+                        else:
+                            heave_off = unpause_motion_heave_mm(el_w, wake_dur, WAKE_HEAVE_MM)
+                            sp = sp.copy()
+                            sp[2] = float(np.clip(sp[2] + heave_off, -bound, bound))
+
+                    if age <= _STALE_HOLD_S:
+                        step = _MAX_SLEW_MM_S * dt
+                        command = command + np.clip(sp - command, -step, step)
+
+                    device.send(command)
+                    ready_out = 1
+                elif mode == PLATFORM_MODE_KNEELING:
+                    t_tr = now - trans_t0
+                    ref = trans_start + (trans_end - trans_start) * lm.smoothstep(t_tr / trans_dur)
+                    step = float(lift_rate) * dt
+                    command = command + np.clip(ref - command, -step, step)
+                    device.send(command)
+                    if t_tr >= trans_dur + trans_hold:
+                        command = target_park.copy()
+                        device.send(target_park, pause=True)
+                        ok = _park_device(device)
+                        print(f"relay: kneel park request: {'ok' if ok else 'FAILED'}")
+                        actually_parked = True
+                        mode = PLATFORM_MODE_KNELT
+                        bus.platform_mode_code = PLATFORM_MODE_KNELT
+                        bus.kneel_ack = kneel_seen
+                    ready_out = 0
+                elif mode == PLATFORM_MODE_KNELT:
+                    # Stay alive & connected, reporting status/pose, NOT sending motion commands!
+                    ready_out = 0
+                elif mode == PLATFORM_MODE_HELD:
+                    # Actively hold current height (no pause=True so resume to Ready or Kneel is seamless)
+                    device.send(command)
+                    ready_out = 0
+                elif mode == PLATFORM_MODE_LIFTING:
+                    t_tr = now - trans_t0
+                    ref = trans_start + (trans_end - trans_start) * lm.smoothstep(t_tr / trans_dur)
+                    step = float(lift_rate) * dt
+                    command = command + np.clip(ref - command, -step, step)
+                    device.send(command)
+                    if (
+                        not mock_device
+                        and trans_far
+                        and t_tr > tfp.STALL_S
+                        and trans_t_read is not None
+                        and trans_t_read > tfp.STALL_S
+                        and np.max(np.abs(actual - trans_start)) < 1.0
+                    ):
+                        raise RuntimeError(f"Platform did not leave park after {tfp.STALL_S:g} s; {lm.format_state(dev_state)}")
+                    if t_tr >= trans_dur + trans_hold:
+                        command = np.zeros(3, dtype=float)
+                        # Require Speedgoat IDLE/DONE and |sp| < 0.5 mm before handing control back to READY
+                        sg_safe_handoff = (
+                            raw_pkt is None
+                            or recv_count == 0
+                            or (sg_state_i in (S_IDLE, S_DONE) and np.all(np.isfinite(sp)) and float(np.max(np.abs(sp))) < 0.5)
+                        )
+                        if sg_safe_handoff:
+                            device.bound = bound
+                            mode = PLATFORM_MODE_READY
+                            bus.platform_mode_code = PLATFORM_MODE_READY
+                            bus.lift_ack = lift_seen
+                            last_new = now
+                            print("relay: platform lifted to ready position (0, 0, 0)")
+                            ready_out = 1
+                        else:
+                            ready_out = 0
                     else:
-                        heave_off = unpause_motion_heave_mm(el_w, wake_dur, WAKE_HEAVE_MM)
-                        sp = sp.copy()
-                        sp[2] = float(np.clip(sp[2] + heave_off, -bound, bound))
-
-                if age <= _STALE_HOLD_S:
-                    step = _MAX_SLEW_MM_S * dt
-                    command = command + np.clip(sp - command, -step, step)
-
-                device.send(command)
+                        ready_out = 0
+                else:
+                    ready_out = 0
 
                 rate_count += 1
                 elapsed = now - rate_t
@@ -505,7 +712,7 @@ def run_relay_worker(
                     rate_t = now
 
                 rel_t = now - clock0
-                if writer is not None:
+                if writer is not None and mode != PLATFORM_MODE_KNELT:
                     writer.write_row(
                         sg_seq,
                         rel_t,
@@ -526,19 +733,24 @@ def run_relay_worker(
                         float(dev_state),
                         float(read_err),
                     )
-                _publish(ready_flag=1, alive_flag=1)
+                _publish(ready_flag=ready_out, alive_flag=1)
 
             streaming = False
             _publish(ready_flag=0, alive_flag=1)
 
-            # Clean shutdown: lower smoothly to park height and invoke ForceSeatDI_Park
-            device.bound = tfp.LIFT_BOUND_MM
-            tfp.stream(device, command, target_park, lift_rate, "lower", t_fn, log, states, hold=lift_hold_s)
-            device.send(target_park, pause=True)
-            park_fn = device.lib.ForceSeatDI_Park
-            park_fn.restype, park_fn.argtypes = ct.c_char, [ct.c_void_p, ct.c_uint8]
-            ok = park_fn(device.api, 0)  # FSDI_ParkMode_Normal
-            print(f"Hexapod park request: {'ok' if ok == b'\x01' else 'FAILED'}")
+            # Clean shutdown: skip redundant lowering if already knelt & parked
+            if mode == PLATFORM_MODE_KNELT and actually_parked:
+                print("Hexapod already knelt/parked; skipping shutdown lower")
+            else:
+                bus.platform_mode_code = PLATFORM_MODE_KNEELING
+                device.bound = tfp.LIFT_BOUND_MM
+                start_lower = command.copy()
+                start_lower[2] = max(start_lower[2], tfp.LOWEST_HEAVE_MM)
+                tfp.stream(device, start_lower, target_park, lift_rate, "lower", t_fn, log, states, hold=lift_hold_s)
+                device.send(target_park, pause=True)
+                ok = _park_device(device)
+                bus.platform_mode_code = PLATFORM_MODE_KNELT
+                print(f"Hexapod park request: {'ok' if ok else 'FAILED'}")
 
     except BaseException as error:
         fault_msg = str(error)

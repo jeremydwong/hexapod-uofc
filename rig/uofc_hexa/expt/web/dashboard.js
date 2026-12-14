@@ -82,7 +82,12 @@
     btnCop: document.getElementById("btn-cop"),
     btnStart: document.getElementById("btn-start"),
     btnStartLbl: document.getElementById("btn-start-lbl"),
+    btnPause: document.getElementById("btn-pause"),
+    btnPauseLbl: document.getElementById("btn-pause-lbl"),
     btnStop: document.getElementById("btn-stop"),
+    btnKneel: document.getElementById("btn-kneel"),
+    btnKneelLbl: document.getElementById("btn-kneel-lbl"),
+    btnKneelPark: document.getElementById("btn-kneel-park"),
     btnQuit: document.getElementById("btn-quit"),
     pillState: document.getElementById("pill-state"),
     valT: document.getElementById("val-t"),
@@ -119,6 +124,9 @@
     inpSubjLeg: document.getElementById("inp-subj-leg"),
     chkWakeMotion: document.getElementById("chk-wake-motion"),
     chkPauseBlocks: document.getElementById("chk-pause-blocks"),
+    chkAudioCues: document.getElementById("chk-audio-cues"),
+    chkGradeFeedback: document.getElementById("chk-grade-feedback"),
+    badgeGrade: document.getElementById("badge-grade"),
     btnToggleScope: document.getElementById("btn-toggle-scope"),
     scopePanel: document.getElementById("scope-panel"),
     scopeSelects: [
@@ -1573,8 +1581,14 @@
       geom.protocol_path = summary.protocol_path;
       populateProtocolSelect(geom.protocols, geom.protocol_path);
     }
+    const pm = String(summary.platform_mode || "ready");
+    const pmLocked = pm === "kneeling" || pm === "knelt" || pm === "lifting" || pm === "held";
+    const pmTransitioning = pm === "kneeling" || pm === "lifting";
+
     if (geom.controls_enabled) {
-      const canLoad = Boolean(summary.can_load_protocol && !summary.running && !summary.cop_measuring && !protocolBrowsePending);
+      const canLoad = Boolean(
+        summary.can_load_protocol && !summary.running && !summary.cop_measuring && !pmLocked && !protocolBrowsePending
+      );
       if (dom.selectProtocol) dom.selectProtocol.disabled = !canLoad;
       if (dom.btnBrowseProto) dom.btnBrowseProto.disabled = !canLoad;
       if (dom.btnReloadProto) dom.btnReloadProto.disabled = !canLoad;
@@ -1585,25 +1599,107 @@
       refreshScopeCatalog();
     }
 
-    // Button states (when controls enabled)
+    // Button states & strict platform lockout rules (when controls enabled)
     if (geom.controls_enabled) {
-      const pausedBlocks = Boolean(summary.paused_between_blocks);
+      const pausedAny = Boolean(summary.paused_between_blocks || summary.paused_mid_run);
       const waking = Boolean(summary.wake_active);
+      const pausing = Boolean(summary.pausing);
+      const canMeasure = !pmLocked && (typeof summary.can_measure_cop === "boolean"
+        ? summary.can_measure_cop
+        : (!summary.running && !summary.cop_measuring));
+      const canStartBtn = !pmLocked && Boolean(summary.can_start && !summary.running && !summary.cop_measuring);
+      const canPauseBtn = !pmLocked && Boolean(summary.can_pause);
+
+      dom.btnCop.disabled = !canMeasure && !summary.cop_measuring;
       dom.btnCop.classList.toggle("active", Boolean(summary.cop_measuring));
-      dom.btnStart.classList.toggle("ready", Boolean(summary.can_start && !summary.running && !summary.cop_measuring && !pausedBlocks));
-      dom.btnStart.classList.toggle("resume", Boolean(pausedBlocks && !summary.running && !summary.cop_measuring));
+      dom.btnCop.classList.toggle("stale", Boolean(summary.cop_baseline_stale && !summary.cop_measuring && !pmLocked));
+
+      dom.btnStart.disabled = !canStartBtn;
+      dom.btnStart.classList.toggle("ready", Boolean(canStartBtn && !pausedAny));
+      dom.btnStart.classList.toggle("resume", Boolean(canStartBtn && pausedAny));
       dom.btnStart.classList.toggle("waking", waking);
-      dom.btnStart.classList.toggle("dim", Boolean((summary.running && !waking) || summary.cop_measuring));
-      dom.btnStop.classList.toggle("active", Boolean(summary.running || summary.cop_measuring));
+      dom.btnStart.classList.toggle("dim", Boolean((summary.running && !waking) || summary.cop_measuring || pmLocked));
       if (dom.btnStartLbl) {
-        const lbl = waking ? "Waking..." : (pausedBlocks ? "Resume" : "Start");
+        const lbl = waking ? "Waking..." : (pausedAny ? "Resume" : "Start");
         setTextIfChanged(dom.btnStartLbl, lbl);
       }
+
+      if (dom.btnPause) {
+        dom.btnPause.disabled = !canPauseBtn;
+        dom.btnPause.classList.toggle("pausing", pausing);
+        if (dom.btnPauseLbl) {
+          setTextIfChanged(dom.btnPauseLbl, pausing ? "Pausing..." : "Pause");
+        }
+      }
+
+      dom.btnStop.disabled = false;
+      dom.btnStop.classList.toggle("active", Boolean(summary.running || summary.cop_measuring || pmTransitioning));
+
+      if (dom.btnQuit) {
+        dom.btnQuit.disabled = summary.can_quit === false || pmTransitioning;
+      }
+
+      // Kneel <-> Ready Position button (plus secondary Kneel button when HELD mid-height)
+      const hasRelay = summary.has_relay === true;
+      if (dom.btnKneel) {
+        dom.btnKneel.classList.toggle("hidden", !hasRelay);
+        if (hasRelay) {
+          let kLbl = "Kneel";
+          let kDisabled = !summary.can_kneel;
+          let isReadyAction = false;
+          if (pm === "kneeling") {
+            kLbl = "Kneeling...";
+            kDisabled = true;
+          } else if (pm === "knelt" || pm === "held") {
+            kLbl = "Ready Position";
+            kDisabled = !summary.can_ready_position;
+            isReadyAction = true;
+          } else if (pm === "lifting") {
+            kLbl = "Lifting...";
+            kDisabled = true;
+          }
+          dom.btnKneel.disabled = kDisabled;
+          dom.btnKneel.classList.toggle("knelt-ready", isReadyAction);
+          dom.btnKneel.classList.toggle("transitioning", pmTransitioning);
+          if (dom.btnKneelLbl) setTextIfChanged(dom.btnKneelLbl, kLbl);
+        }
+      }
+      if (dom.btnKneelPark) {
+        const showHoldPark = hasRelay && pm === "held";
+        dom.btnKneelPark.classList.toggle("hidden", !showHoldPark);
+        dom.btnKneelPark.disabled = !showHoldPark || !summary.can_kneel;
+      }
+
       if (dom.chkWakeMotion && document.activeElement !== dom.chkWakeMotion && typeof summary.wake_motion === "boolean") {
         dom.chkWakeMotion.checked = summary.wake_motion;
       }
       if (dom.chkPauseBlocks && document.activeElement !== dom.chkPauseBlocks && typeof summary.pause_between_blocks === "boolean") {
         dom.chkPauseBlocks.checked = summary.pause_between_blocks;
+      }
+      if (dom.chkAudioCues && document.activeElement !== dom.chkAudioCues && typeof summary.audio_cues === "boolean") {
+        dom.chkAudioCues.checked = summary.audio_cues;
+      }
+      if (dom.chkGradeFeedback && document.activeElement !== dom.chkGradeFeedback && typeof summary.grade_feedback === "boolean") {
+        dom.chkGradeFeedback.checked = summary.grade_feedback;
+      }
+    }
+
+    // Compact last-grade badge
+    if (dom.badgeGrade) {
+      const lg = summary.last_grade;
+      if (lg && lg.grade) {
+        const gText = "Grade: " + lg.grade + (isFiniteNum(lg.score) ? " (" + lg.score + ")" : "");
+        setTextIfChanged(dom.badgeGrade, gText);
+        const low = String(lg.grade).toLowerCase();
+        dom.badgeGrade.className = "badge badge-grade" + (
+          low === "excellent" ? " grade-excellent" :
+          low === "good" ? " grade-good" :
+          low === "fair" ? " grade-fair" :
+          (low === "stepped" || low === "poor") ? " grade-stepped" : ""
+        );
+        dom.badgeGrade.title = "Trial " + (lg.trial || "?") + " — " + gText;
+      } else {
+        dom.badgeGrade.classList.add("hidden");
       }
     }
 
@@ -1724,10 +1820,25 @@
     }
   }
 
-  dom.btnCop.addEventListener("click", () => sendCmd("measure_cop", dom.btnCop));
-  dom.btnStart.addEventListener("click", () => sendCmd("start", dom.btnStart));
+  dom.btnCop.addEventListener("click", () => { if (!dom.btnCop.disabled) sendCmd("measure_cop", dom.btnCop); });
+  dom.btnStart.addEventListener("click", () => { if (!dom.btnStart.disabled) sendCmd("start", dom.btnStart); });
+  if (dom.btnPause) {
+    dom.btnPause.addEventListener("click", () => { if (!dom.btnPause.disabled) sendCmd("pause", dom.btnPause); });
+  }
   dom.btnStop.addEventListener("click", () => sendCmd("stop", dom.btnStop));
-  dom.btnQuit.addEventListener("click", () => sendCmd("close", dom.btnQuit));
+  if (dom.btnKneel) {
+    dom.btnKneel.addEventListener("click", () => {
+      if (dom.btnKneel.disabled) return;
+      const pm = String((lastSummary && lastSummary.platform_mode) || "ready");
+      sendCmd((pm === "knelt" || pm === "held") ? "ready_position" : "kneel", dom.btnKneel);
+    });
+  }
+  if (dom.btnKneelPark) {
+    dom.btnKneelPark.addEventListener("click", () => {
+      if (!dom.btnKneelPark.disabled) sendCmd("kneel", dom.btnKneelPark);
+    });
+  }
+  dom.btnQuit.addEventListener("click", () => { if (!dom.btnQuit.disabled) sendCmd("close", dom.btnQuit); });
 
   dom.btnResetCam.addEventListener("click", () => {
     scene3d.resetCamera();
@@ -1782,7 +1893,7 @@
     inp.addEventListener("blur", sendSubjectMetadata);
   });
 
-  // Wake motion & Pause between blocks toggles
+  // Wake motion, Pause between blocks, Audio cues, & Trial grades toggles
   function sendRuntimeOptions() {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({
@@ -1790,6 +1901,8 @@
       options: {
         wake_motion: Boolean(dom.chkWakeMotion && dom.chkWakeMotion.checked),
         pause_between_blocks: Boolean(dom.chkPauseBlocks && dom.chkPauseBlocks.checked),
+        audio_cues: Boolean(dom.chkAudioCues && dom.chkAudioCues.checked),
+        grade_feedback: Boolean(dom.chkGradeFeedback && dom.chkGradeFeedback.checked),
       },
     }));
   }
@@ -1798,6 +1911,12 @@
   }
   if (dom.chkPauseBlocks) {
     dom.chkPauseBlocks.addEventListener("change", () => { sendRuntimeOptions(); dom.chkPauseBlocks.blur(); });
+  }
+  if (dom.chkAudioCues) {
+    dom.chkAudioCues.addEventListener("change", () => { sendRuntimeOptions(); dom.chkAudioCues.blur(); });
+  }
+  if (dom.chkGradeFeedback) {
+    dom.chkGradeFeedback.addEventListener("change", () => { sendRuntimeOptions(); dom.chkGradeFeedback.blur(); });
   }
 
   // Optional Scope controls
@@ -1838,13 +1957,18 @@
 
     if (ev.code === "KeyM") {
       ev.preventDefault();
-      sendCmd("measure_cop", dom.btnCop);
+      if (!dom.btnCop.disabled) sendCmd("measure_cop", dom.btnCop);
+    } else if (ev.code === "KeyP") {
+      ev.preventDefault();
+      if (dom.btnPause && !dom.btnPause.disabled) sendCmd("pause", dom.btnPause);
     } else if (ev.code === "Space") {
       ev.preventDefault();
-      const isActive = Boolean(lastSummary && (lastSummary.running || lastSummary.cop_measuring));
+      const pm = String((lastSummary && lastSummary.platform_mode) || "ready");
+      const pmTrans = pm === "kneeling" || pm === "lifting";
+      const isActive = Boolean(pmTrans || (lastSummary && (lastSummary.running || lastSummary.cop_measuring)));
       if (isActive) {
         sendCmd("stop", dom.btnStop);
-      } else {
+      } else if (!dom.btnStart.disabled) {
         sendCmd("start", dom.btnStart);
       }
     }

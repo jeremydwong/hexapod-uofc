@@ -57,17 +57,18 @@ class _MockConnection:
         pass
 
 
-def _dispatch_tornado_get(app, path: str) -> tuple[int, dict[str, str], bytes]:
-    """Run a Tornado Application GET request completely in-process without opening sockets."""
+def _dispatch_tornado_request(app, path: str, method: str = "GET", body: bytes = b"") -> tuple[int, dict[str, str], bytes]:
+    """Run a Tornado Application request completely in-process without opening sockets."""
 
     async def _run():
         conn = _MockConnection()
         req = HTTPServerRequest(
-            method="GET",
+            method=method,
             uri=path,
             version="HTTP/1.1",
             host="127.0.0.1:7070",
             connection=conn,
+            body=body,
         )
         delegate = app.find_handler(req)
         res = delegate.execute()
@@ -77,6 +78,11 @@ def _dispatch_tornado_get(app, path: str) -> tuple[int, dict[str, str], bytes]:
         return conn.status_code, conn.headers, bytes(conn.body)
 
     return asyncio.run(_run())
+
+
+def _dispatch_tornado_get(app, path: str) -> tuple[int, dict[str, str], bytes]:
+    """Run a Tornado Application GET request completely in-process without opening sockets."""
+    return _dispatch_tornado_request(app, path, method="GET")
 
 
 def _populate_shm_1khz(bus: ShmBus, n_rows: int = 1500, *, state: float = 1.0) -> None:
@@ -297,7 +303,11 @@ class TestDashboardServerRoutesAndWS(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(headers.get("cache-control"), "no-store")
         html = body.decode("utf-8")
-        for marker in ("cv-cop", "scene3d-wrap", "kneel-banner", "btn-start", "/web/dashboard.js", "/web/three.min.js"):
+        for marker in (
+            "cv-cop", "scene3d-wrap", "kneel-banner", "btn-start", "btn-pause",
+            "btn-kneel", "btn-kneel-park", "chk-audio-cues", "chk-grade-feedback",
+            "badge-grade", "/web/dashboard.js", "/web/three.min.js",
+        ):
             self.assertIn(marker, html)
 
         # GET /api/geometry
@@ -937,16 +947,13 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
                 protocol_picker=fake_picker,
                 on_protocol_load=loaded_paths.append,
                 open_window=False,
-                bind=True,
-            ).start()
+                bind=False,
+            )
+            app = srv.make_app()
             try:
                 def _post_browse():
-                    req = urllib.request.Request(f"{srv.url}api/protocols/browse", data=b"", method="POST")
-                    try:
-                        with urllib.request.urlopen(req, timeout=5.0) as resp:
-                            return resp.status, json.loads(resp.read().decode("utf-8"))
-                    except urllib.error.HTTPError as err:
-                        return err.code, json.loads(err.read().decode("utf-8"))
+                    code, _hdrs, raw = _dispatch_tornado_request(app, "/api/protocols/browse", method="POST")
+                    return code, json.loads(raw.decode("utf-8"))
 
                 # 1. Valid selection -> 200, loads protocol, remembers directory
                 code, body = _post_browse()
@@ -978,8 +985,482 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
                 code, body = _post_browse()
                 self.assertEqual(code, 409)
                 self.assertEqual(len(picker_calls), calls_before)
+
+                # 5. Locked while knelt -> 409 Conflict and picker NOT invoked
+                srv.set_state(running=False, can_load_protocol=True, platform_mode="knelt")
+                code, body = _post_browse()
+                self.assertEqual(code, 409)
+                self.assertIn("Ready Position", body["error"])
+                self.assertEqual(len(picker_calls), calls_before)
             finally:
                 srv.close()
+
+    def test_kneel_ready_state_machine_and_lockout_rules(self):
+        from uofc_hexa.expt.fsm import S_RETURN
+
+        trials = [
+            {"axis": 1, "distance_mm": 40.0, "peak_speed_mm_s": 200.0, "random_s": 0.5,
+             "thresh_seconds_cop_stable": 1.0, "cop_radius_mm": 30.0, "cop_sd_mm": 10.0, "max_wait_s": 5.0},
+        ]
+
+        def _make_state(state_code, tr_num=1):
+            vals = {f: 0.0 for f in packet.FIELDS}
+            vals.update({
+                "magic": packet.MAGIC, "version": packet.VERSION, "t": 2.0,
+                "state": float(state_code), "trial": float(tr_num),
+                "n_trials": float(len(trials)), "n_loaded": float(len(trials)),
+                "n_rejected": 0.0, "table_sum": command.table_sum(trials), "host_ok": 1.0,
+                "ai3": 0.35, "ai9": 0.35,
+            })
+            return packet.State(*[vals[f] for f in packet.FIELDS])
+
+        class _FakePlatformRelay:
+            def __init__(self):
+                self.ready = True
+                self.fault = None
+                self.blind = None
+                self.platform_mode = "ready"
+                self.pose = (np.zeros(3), np.zeros(3), lm.STATE_REF_RUN_DONE)
+                self.wake_ack = 0
+                self.wake_active = False
+                self.kneel_reqs = 0
+                self.lift_reqs = 0
+                self.cancel_reqs = 0
+
+            def request_wake(self):
+                self.wake_ack += 1
+                return self.wake_ack
+
+            def request_kneel(self):
+                self.kneel_reqs += 1
+                self.platform_mode = "kneeling"
+                self.ready = False
+                return self.kneel_reqs
+
+            def request_ready_position(self):
+                self.lift_reqs += 1
+                self.platform_mode = "lifting"
+                self.ready = False
+                return self.lift_reqs
+
+            def cancel_platform_transition(self):
+                self.cancel_reqs += 1
+                self.platform_mode = "held"
+                self.ready = False
+                return self.cancel_reqs
+
+        rx = SimpleNamespace(
+            last=_make_state(S_IDLE),
+            bad=0,
+            sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)),
+            snapshot=lambda _n=None: np.zeros((10, len(packet.FIELDS)), dtype="<f8"),
+        )
+        cmd = SimpleNamespace(start_flag=False)
+        relay_stub = _FakePlatformRelay()
+        cop_est = audio.CoPBaselineEstimator(countdown_s=1, measure_s=1.0, audio=False)
+        session = run_expt.Session(
+            rx, cmd, trials, False, False, relay=relay_stub, cop_est=cop_est,
+            wake_motion=False, no_audio=True,
+        )
+
+        # Idle + Ready: Kneel allowed, Start/MeasureCoP/Reload allowed, Quit allowed
+        session.poll()
+        ui = session.ui_state()
+        self.assertEqual(ui["platform_mode"], "ready")
+        self.assertTrue(ui["has_relay"])
+        self.assertTrue(ui["can_kneel"])
+        self.assertFalse(ui["can_ready_position"])
+        self.assertTrue(ui["can_start"])
+        self.assertTrue(ui["can_measure_cop"])
+        self.assertTrue(ui["can_load_protocol"])
+        self.assertTrue(ui["can_quit"])
+
+        # Blocked during active trial (S_RETURN)
+        rx.last = _make_state(S_RETURN)
+        self.assertFalse(session.can_kneel())
+        self.assertFalse(session.kneel())
+        rx.last = _make_state(S_IDLE)
+
+        # Request Kneel -> KNEELING: ALL controls locked out EXCEPT Stop (Quit disabled mid-transition!)
+        self.assertTrue(session.kneel())
+        self.assertEqual(relay_stub.kneel_reqs, 1)
+        session.poll()
+        ui_k = session.ui_state()
+        self.assertEqual(ui_k["platform_mode"], "kneeling")
+        self.assertFalse(ui_k["can_start"])
+        self.assertFalse(ui_k["can_measure_cop"])
+        self.assertFalse(ui_k["can_pause"])
+        self.assertFalse(ui_k["can_load_protocol"])
+        self.assertFalse(ui_k["can_kneel"])
+        self.assertFalse(ui_k["can_ready_position"])
+        self.assertFalse(ui_k["can_quit"])
+        # Server-side interlock refuses Start, Measure CoP, Wake, Pause
+        session.start()
+        self.assertFalse(cmd.start_flag)
+        session.measure_cop()
+        self.assertFalse(cop_est.active)
+        self.assertFalse(session.unpause_check())
+
+        # Stop during KNEELING -> HELD mode (both Ready Position and Kneel offered; other controls still locked!)
+        session.stop()
+        self.assertEqual(relay_stub.cancel_reqs, 1)
+        session.poll()
+        ui_h = session.ui_state()
+        self.assertEqual(ui_h["platform_mode"], "held")
+        self.assertTrue(ui_h["can_ready_position"])
+        self.assertTrue(ui_h["can_kneel"])
+        self.assertFalse(ui_h["can_start"])
+        self.assertFalse(ui_h["can_measure_cop"])
+        self.assertFalse(ui_h["can_load_protocol"])
+        self.assertTrue(ui_h["can_quit"])
+
+        # Complete kneel from HELD -> KNELT
+        self.assertTrue(session.kneel())
+        relay_stub.platform_mode = "knelt"
+        session.poll()
+        ui_knelt = session.ui_state()
+        self.assertEqual(ui_knelt["platform_mode"], "knelt")
+        self.assertTrue(ui_knelt["can_ready_position"])
+        self.assertFalse(ui_knelt["can_kneel"])
+        self.assertFalse(ui_knelt["can_start"])
+        self.assertFalse(ui_knelt["can_measure_cop"])
+        self.assertFalse(ui_knelt["can_load_protocol"])
+        self.assertTrue(ui_knelt["can_quit"])
+
+        # Hardware 0xB2 yellow KNEEL button blocks Ready Position with clear error
+        relay_stub.pose = (np.array([0.0, 0.0, -165.0]), np.zeros(3), lm.STATE_KNEEL_BUTTON)
+        self.assertFalse(session.ready_position())
+        self.assertIn("yellow KNEEL button", session.status)
+
+        # Release 0xB2 -> Ready Position lifts back to READY & marks CoP baseline stale!
+        relay_stub.pose = (np.array([0.0, 0.0, -165.0]), np.zeros(3), lm.STATE_REF_RUN_DONE | 0x20)
+        self.assertTrue(session.ready_position())
+        self.assertEqual(relay_stub.lift_reqs, 1)
+        session.poll()
+        self.assertEqual(session.ui_state()["platform_mode"], "lifting")
+        self.assertFalse(session.ui_state()["can_quit"])
+
+        relay_stub.platform_mode = "ready"
+        relay_stub.ready = True
+        session.poll()
+        ui_ready = session.ui_state()
+        self.assertEqual(ui_ready["platform_mode"], "ready")
+        self.assertTrue(ui_ready["cop_baseline_stale"])
+        self.assertTrue(ui_ready["can_start"])
+        self.assertTrue(ui_ready["can_measure_cop"])
+        self.assertTrue(ui_ready["can_load_protocol"])
+
+        # Payload serialization check with all new fields
+        payload = dashboard.build_payload(rx, relay_stub, **ui_ready)
+        encoded = json.dumps(payload, allow_nan=False)
+        decoded = json.loads(encoded)
+        self.assertEqual(decoded["summary"]["platform_mode"], "ready")
+        self.assertTrue(decoded["summary"]["cop_baseline_stale"])
+
+    def test_mid_block_pause_resume_next_trial_and_segments(self):
+        from uofc_hexa.expt.fsm import S_HOMED, S_RETURN, S_WAIT_COP
+
+        trials = [
+            {"axis": 1, "distance_mm": 40.0, "peak_speed_mm_s": 200.0, "random_s": 0.5,
+             "thresh_seconds_cop_stable": 1.0, "cop_radius_mm": 30.0, "cop_sd_mm": 10.0, "max_wait_s": 5.0},
+            {"axis": 1, "distance_mm": -40.0, "peak_speed_mm_s": 200.0, "random_s": 0.5,
+             "thresh_seconds_cop_stable": 1.0, "cop_radius_mm": 30.0, "cop_sd_mm": 10.0, "max_wait_s": 5.0},
+            {"axis": 2, "distance_mm": 30.0, "peak_speed_mm_s": 200.0, "random_s": 0.5,
+             "thresh_seconds_cop_stable": 1.0, "cop_radius_mm": 30.0, "cop_sd_mm": 10.0, "max_wait_s": 5.0},
+            {"axis": 2, "distance_mm": -30.0, "peak_speed_mm_s": 200.0, "random_s": 0.5,
+             "thresh_seconds_cop_stable": 1.0, "cop_radius_mm": 30.0, "cop_sd_mm": 10.0, "max_wait_s": 5.0},
+        ]
+
+        def _make_state(state_code, tr_num, cur_trials, t_val):
+            vals = {f: 0.0 for f in packet.FIELDS}
+            vals.update({
+                "magic": packet.MAGIC, "version": packet.VERSION, "t": float(t_val),
+                "state": float(state_code), "trial": float(tr_num), "t_state": 0.2,
+                "n_trials": float(len(cur_trials)), "n_loaded": float(len(cur_trials)),
+                "n_rejected": 0.0, "table_sum": command.table_sum(cur_trials), "host_ok": 1.0,
+            })
+            return packet.State(*[vals[f] for f in packet.FIELDS])
+
+        rx = SimpleNamespace(
+            last=_make_state(S_IDLE, 1, trials, 1.0),
+            bad=0,
+            sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)),
+        )
+        cmd = SimpleNamespace(start_flag=False)
+        tq: queue.SimpleQueue = queue.SimpleQueue()
+        session = run_expt.Session(
+            rx, cmd, trials, False, False, trial_queue=tq, wake_motion=False, no_audio=True,
+        )
+
+        # Start full 4-trial protocol
+        session.start()
+        self.assertTrue(cmd.start_flag)
+        # Enter Trial 1 WAIT_COP -> click Pause! Must NOT drop start_flag yet (don't cut recovery short!)
+        rx.last = _make_state(S_WAIT_COP, 1, trials, 3.0)
+        session.poll()
+        self.assertTrue(session.ui_state()["can_pause"])
+        self.assertTrue(session.pause())
+        self.assertTrue(session.pause_requested)
+        self.assertTrue(cmd.start_flag)  # still True while in WAIT_COP!
+
+        # Trial 1 enters S_RETURN -> poll() drops start_flag = False
+        rx.last = _make_state(S_RETURN, 1, trials, 5.0)
+        session.poll()
+        self.assertFalse(cmd.start_flag)
+
+        # Speedgoat finishes RETURN, increments tr -> 2, enters S_IDLE -> Session reloads trials[1:] (3 left)
+        rx.last = _make_state(S_IDLE, 2, trials, 6.0)
+        session.poll()
+        self.assertTrue(session.paused_mid_run)
+        self.assertEqual(session.active_start_idx, 1)
+        self.assertEqual(len(session.trials), 3)
+        pushed = tq.get_nowait()
+        self.assertEqual(len(pushed), 3)
+        self.assertEqual(pushed[0]["distance_mm"], -40.0)  # Trial 2!
+        self.assertEqual(session.ui_state()["next_trial_num"], 2)
+
+        # Speedgoat finishes loading slice -> Resume starts Trial 2 (local trial 1)
+        rx.last = _make_state(S_IDLE, 1, pushed, 6.5)
+        session.poll()
+        self.assertTrue(session.ui_state()["can_start"])
+        session.start()
+        self.assertTrue(cmd.start_flag)
+        self.assertFalse(session.paused_mid_run)
+
+        # Pause during S_HOMED on local trial 2 (global trial 3) -> drops start_flag immediately -> resumes at global trial 3!
+        rx.last = _make_state(S_HOMED, 2, pushed, 10.0)
+        session.poll()
+        self.assertTrue(session.pause())
+        self.assertFalse(cmd.start_flag)  # immediate drop in S_HOMED!
+        rx.last = _make_state(S_IDLE, 2, pushed, 10.1)
+        session.poll()
+        self.assertTrue(session.paused_mid_run)
+        self.assertEqual(session.active_start_idx, 2)  # global Trial 3 (0-based index 2)!
+        pushed2 = tq.get_nowait()
+        self.assertEqual(len(pushed2), 2)
+
+        # Full Stop while paused -> restores full 4-trial protocol ready to start fresh
+        session.stop()
+        self.assertFalse(session.paused_mid_run)
+        self.assertEqual(session.active_start_idx, 0)
+        self.assertEqual(len(session.trials), 4)
+        restored = tq.get_nowait()
+        self.assertEqual(len(restored), 4)
+
+        # Verify segments logged cleanly
+        segs = session.get_segments()
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0]["start_global_idx"], 0)
+        self.assertEqual(segs[0]["end_reason"], "paused")
+        self.assertFalse(segs[0]["incomplete"])
+        self.assertEqual(segs[1]["start_global_idx"], 1)
+        self.assertEqual(segs[1]["end_reason"], "paused")
+
+    def test_audio_cues_and_grading_hooks_at_return_start(self):
+        from uofc_hexa.expt.fsm import S_HOMED, S_RETURN, S_WAIT_COP
+
+        spec = {
+            "name": "cue_grade_proto",
+            "defaults": {
+                "random_s": 1.2, "peak_speed_mm_s": 200, "thresh_seconds_cop_stable": 1.0,
+                "cop_radius_mm": 30, "cop_sd_mm": 10, "max_wait_s": 3.0,
+                "beeps": 2, "beep_gap_s": 0.5, "voice_cue": "auto", "grade_feedback": True,
+            },
+            "trials": [{"axis": "surge", "distance_mm": 50.0}],
+        }
+        _, trials = run_expt.protocol.validate_spec(spec)
+
+        cue_calls: list[dict] = []
+        spoken_calls: list[str] = []
+        grade_calls: list[dict] = []
+
+        class _MockVoice:
+            def speak(self, text):
+                spoken_calls.append(text)
+                return {"text": text, "source": "mock"}
+
+        class _MockScheduler:
+            def __init__(self):
+                self.enabled = True
+                self.events: list[dict] = []
+
+            def on_state(self, state, trial_idx, t_state, sg_t, trial_spec, *, entry_sg_t=None):
+                cue_calls.append({
+                    "state": state, "trial_idx": trial_idx, "t_state": t_state,
+                    "sg_t": sg_t, "entry_sg_t": entry_sg_t, "trial_spec": trial_spec,
+                })
+                return []
+
+            def record_grade_event(self, trial_idx, sg_t, label):
+                self.events.append({"trial": trial_idx, "kind": "grade", "sg_t": sg_t, "label": label})
+
+        def _mock_grade(seg, onset_sg_t, *, arrival_sg_t=None, return_sg_t=None, trial_num=1, trial_spec=None, cop_baseline_mm=None):
+            grade_calls.append({
+                "len": len(seg), "onset_sg_t": onset_sg_t, "arrival_sg_t": arrival_sg_t,
+                "return_sg_t": return_sg_t, "trial_num": trial_num,
+            })
+            return {"trial_num": trial_num, "grade": "Excellent", "score": 92, "spoken_text": "Excellent"}
+
+        def _make_state(state_code, sg_t, t_state):
+            vals = {f: 0.0 for f in packet.FIELDS}
+            vals.update({
+                "magic": packet.MAGIC, "version": packet.VERSION, "t": sg_t,
+                "state": float(state_code), "trial": 1.0, "t_state": t_state,
+                "n_trials": 1.0, "n_loaded": 1.0, "n_rejected": 0.0,
+                "table_sum": command.table_sum(trials), "host_ok": 1.0,
+            })
+            return packet.State(*[vals[f] for f in packet.FIELDS])
+
+        rx = SimpleNamespace(
+            last=_make_state(S_IDLE, 1.0, 0.0),
+            bad=0,
+            sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)),
+            snapshot=lambda n=None: np.zeros((100, len(packet.FIELDS)), dtype="<f8"),
+        )
+        cmd = SimpleNamespace(start_flag=False)
+        sched = _MockScheduler()
+        session = run_expt.Session(
+            rx, cmd, trials, False, False,
+            protocol_name="cue_grade_proto", protocol_spec=spec,
+            wake_motion=False, no_audio=False,
+            voice_engine=_MockVoice(), cue_scheduler=sched, grade_fn=_mock_grade,
+        )
+        # Auto-enabled from protocol_spec!
+        self.assertTrue(session.audio_cues)
+        self.assertTrue(session.grade_feedback)
+
+        session.start()
+        rx.last = _make_state(S_HOMED, 2.05, 0.05)
+        session.poll()
+        self.assertEqual(len(cue_calls), 1)
+        self.assertAlmostEqual(cue_calls[0]["entry_sg_t"], 2.0, places=5)
+        self.assertEqual(cue_calls[0]["trial_spec"]["beeps"], 2)
+
+        rx.last = _make_state(S_MOVETGT, 3.32, 0.02)
+        session.poll()
+        rx.last = _make_state(S_WAIT_COP, 3.85, 0.05)
+        session.poll()
+        self.assertEqual(len(grade_calls), 0)  # NOT graded yet during WAIT_COP!
+
+        # First S_RETURN sample triggers grading EXACTLY ONCE with accurate onset/arrival/return timestamps
+        rx.last = _make_state(S_RETURN, 5.12, 0.02)
+        session.poll()
+        rx.last = _make_state(S_RETURN, 5.50, 0.40)
+        session.poll()
+        self.assertEqual(len(grade_calls), 1)
+        self.assertAlmostEqual(grade_calls[0]["onset_sg_t"], 3.30, places=4)
+        self.assertAlmostEqual(grade_calls[0]["arrival_sg_t"], 3.80, places=4)
+        self.assertAlmostEqual(grade_calls[0]["return_sg_t"], 5.10, places=4)
+        self.assertEqual(spoken_calls, ["Excellent"])
+        self.assertEqual(session.last_grade["grade"], "Excellent")
+        self.assertEqual(session.last_grade["score"], 92)
+        self.assertEqual(len(session.trial_grades), 1)
+        self.assertEqual(len(session.get_audio_events()), 1)
+
+    def test_relay_worker_mock_kneel_park_lift_and_cancel_to_held(self):
+        import time
+        from uofc_hexa.expt import relay_worker
+        from uofc_hexa.expt.shm_bus import ShmPoseView
+
+        trials = [
+            {"axis": 1, "distance_mm": 40.0, "peak_speed_mm_s": 200.0, "random_s": 0.5,
+             "thresh_seconds_cop_stable": 1.0, "cop_radius_mm": 30.0, "cop_sd_mm": 10.0, "max_wait_s": 2.0},
+        ]
+        bus = ShmBus.create(window_s=2.0, ring_capacity=500)
+        pose_view = ShmPoseView(bus)
+        stop_feeder = threading.Event()
+
+        def _feed_idle_packets():
+            seq = 0
+            while not stop_feeder.is_set():
+                seq += 1
+                raw = packet.pack({
+                    "magic": packet.MAGIC, "version": packet.VERSION,
+                    "seq": float(seq), "t": seq * 0.01, "state": float(S_IDLE),
+                    "host_ok": 1.0, "sp_sway": 0.0, "sp_surge": 0.0, "sp_heave": 0.0,
+                })
+                bus.write_state(
+                    raw, host_mono_s=time.monotonic(), received=seq, lost=0, bad=0,
+                    rate_hz=100.0, max_gap_ms=10.0, seq_gaps=0, cmd_sent=1, io_alive=1,
+                )
+                time.sleep(0.01)
+
+        feeder = threading.Thread(target=_feed_idle_packets, daemon=True)
+        feeder.start()
+        worker = threading.Thread(
+            target=relay_worker.run_relay_worker,
+            kwargs={
+                "shm_name": bus.name,
+                "ring_capacity": bus.ring_capacity,
+                "trials": trials,
+                "lift_rate": 600.0,
+                "rate_hz": 100.0,
+                "read_every": 1,
+                "mock_device": True,
+                "lift_hold_s": 0.05,
+                "disable_gc": False,
+            },
+            daemon=True,
+        )
+        worker.start()
+
+        def _wait_for(pred, timeout_s=8.0):
+            t0 = time.perf_counter()
+            while time.perf_counter() - t0 < timeout_s:
+                if pred():
+                    return True
+                time.sleep(0.02)
+            return False
+
+        try:
+            # 1. Initial lift reaches READY
+            self.assertTrue(_wait_for(lambda: pose_view.ready and pose_view.platform_mode == "ready"))
+            self.assertIsNone(pose_view.fault)
+
+            # 2. Kneel -> smoothly lowers & parks -> KNELT (alive, not ready, heave near -165 mm, parked state bit)
+            tok_k = pose_view.request_kneel()
+            self.assertTrue(_wait_for(lambda: pose_view.kneel_ack == tok_k and pose_view.platform_mode == "knelt"))
+            self.assertFalse(pose_view.ready)
+            self.assertTrue(pose_view.alive)
+            self.assertIsNone(pose_view.fault)
+            p_knelt = pose_view.pose
+            self.assertIsNotNone(p_knelt)
+            self.assertLess(float(p_knelt[0][2]), -150.0)
+            self.assertTrue(bool(p_knelt[2] & lm.STATE_PARK_MASK))
+
+            # 3. Ready Position -> lifts smoothly back to (0, 0, 0) -> READY
+            tok_l = pose_view.request_ready_position()
+            self.assertTrue(_wait_for(lambda: pose_view.lift_ack == tok_l and pose_view.platform_mode == "ready"))
+            self.assertTrue(pose_view.ready)
+            p_home = pose_view.pose
+            self.assertIsNotNone(p_home)
+            self.assertAlmostEqual(float(p_home[0][2]), 0.0, delta=5.0)
+
+            # 4. Stop during KNEELING -> HELD mid-height!
+            pose_view.request_kneel()
+            self.assertTrue(_wait_for(lambda: pose_view.platform_mode == "kneeling"))
+            time.sleep(0.1)
+            pose_view.cancel_platform_transition()
+            self.assertTrue(_wait_for(lambda: pose_view.platform_mode == "held"))
+            self.assertFalse(pose_view.ready)
+            self.assertIsNone(pose_view.fault)
+
+            # 5. Resume Kneel from HELD -> KNELT, then Quit skips redundant lower & exits cleanly!
+            tok_k2 = pose_view.request_kneel()
+            self.assertTrue(_wait_for(lambda: pose_view.kneel_ack == tok_k2 and pose_view.platform_mode == "knelt"))
+            t_stop = time.perf_counter()
+            bus.relay_stop = True
+            worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive())
+            self.assertLess(time.perf_counter() - t_stop, 2.0)  # skipped redundant lower!
+            self.assertIsNone(pose_view.fault)
+        finally:
+            bus.relay_stop = True
+            stop_feeder.set()
+            worker.join(timeout=5.0)
+            feeder.join(timeout=2.0)
+            bus.close()
+            bus.unlink()
 
 
 if __name__ == "__main__":

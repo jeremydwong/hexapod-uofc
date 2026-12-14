@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 from datetime import datetime, timezone
+import inspect
 import json
 import math
 import multiprocessing as mp
@@ -61,6 +62,56 @@ from uofc_hexa.hexapod import test_from_park as tfp
 SPEEDGOAT_DIR = Path(__file__).resolve().parents[2] / "speedgoat"
 _TERMINAL_STATES = (S_IDLE, S_DONE, S_FAULT)
 _ACTIVE_TTL_STATES = (S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN)
+
+
+def _get_voice_engine_cls():
+    return getattr(audio, "VoiceCueEngine", None)
+
+
+def _get_cue_scheduler_cls():
+    return getattr(audio, "TrialCueScheduler", None)
+
+
+def _get_grade_fn():
+    try:
+        from uofc_hexa.expt import grading
+        return getattr(grading, "grade_trial_response", None)
+    except ImportError:
+        return None
+
+
+def _protocol_has_audio_cues(spec: dict | None) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    sources = [spec]
+    if isinstance(spec.get("defaults"), dict):
+        sources.append(spec["defaults"])
+    for key in ("trials", "blocks"):
+        items = spec.get(key)
+        if isinstance(items, list):
+            sources.extend(it for it in items if isinstance(it, dict))
+    for src in sources:
+        try:
+            if int(src.get("beeps") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        if str(src.get("voice_cue") or "").strip():
+            return True
+    return False
+
+
+def _protocol_has_grade_feedback(spec: dict | None) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    sources = [spec]
+    if isinstance(spec.get("defaults"), dict):
+        sources.append(spec["defaults"])
+    for key in ("trials", "blocks"):
+        items = spec.get(key)
+        if isinstance(items, list):
+            sources.extend(it for it in items if isinstance(it, dict))
+    return any(bool(src.get("grade_feedback")) for src in sources)
 
 
 class _TeeStream:
@@ -236,6 +287,12 @@ class Session:
         subject_out_path: Path | str | None = None,
         wake_motion: bool = True,
         pause_between_blocks: bool = False,
+        audio_cues: bool | None = None,
+        grade_feedback: bool | None = None,
+        no_audio: bool = False,
+        voice_engine=None,
+        cue_scheduler=None,
+        grade_fn=None,
     ):
         self.rx, self.cmd, self.trials, self.relay = rx, cmd, list(trials), relay
         self.all_trials = list(trials)
@@ -243,10 +300,49 @@ class Session:
         self.active_start_idx = 0
         self.active_block_idx = 0
         self.paused_between_blocks = False
+        self.paused_mid_run = False
+        self.pause_requested = False
         self._pausing_for_block_idx: int | None = None
+        self._pause_dropped_in_return = False
+        self._reset_full_on_idle = False
+        self._stopped_mid_trial = False
         self.wake_motion = bool(wake_motion)
         self.pause_between_blocks = bool(pause_between_blocks)
         self._wake_token: int | None = None
+        self._kneel_token: int | None = None
+        self._lift_token: int | None = None
+        self.cop_baseline_stale = False
+        self._prev_platform_mode: str = "ready" if relay is None else str(
+            getattr(relay, "platform_mode", "ready" if getattr(relay, "ready", False) else "init")
+        )
+        self.no_audio = bool(no_audio)
+        self.audio_cues = _protocol_has_audio_cues(protocol_spec) if audio_cues is None else bool(audio_cues)
+        self.grade_feedback = _protocol_has_grade_feedback(protocol_spec) if grade_feedback is None else bool(grade_feedback)
+        if voice_engine is not None:
+            self.voice_engine = voice_engine
+        else:
+            ve_cls = _get_voice_engine_cls()
+            self.voice_engine = ve_cls(enabled=not self.no_audio) if ve_cls is not None else None
+        if cue_scheduler is not None:
+            self.cue_scheduler = cue_scheduler
+        else:
+            cs_cls = _get_cue_scheduler_cls()
+            self.cue_scheduler = (
+                cs_cls(voice_engine=self.voice_engine, enabled=(self.audio_cues and not self.no_audio))
+                if cs_cls is not None
+                else None
+            )
+        self._grade_fn = grade_fn if callable(grade_fn) else _get_grade_fn()
+        self.trial_grades: list[dict] = []
+        self.last_grade: dict | None = None
+        self._local_audio_events: list[dict] = []
+        self.segments: list[dict] = []
+        self._active_segment: dict | None = None
+        self._active_trial_onset_sg_t: float | None = None
+        self._active_trial_arrival_sg_t: float | None = None
+        self._active_trial_global_num: int | None = None
+        self._active_trial_graded: bool = False
+        self._prev_fsm_state: int | None = None
         self.cop_est = cop_est
         self.cop_out_path = Path(cop_out_path) if cop_out_path is not None else None
         self._last_saved_cop_ts = None
@@ -270,8 +366,80 @@ class Session:
         self.done_at = None
         self.status = "waiting for the Speedgoat"
 
+    @property
+    def platform_mode(self) -> str:
+        """Current hexapod platform mode: 'init', 'ready', 'kneeling', 'knelt', 'lifting', or 'held'."""
+        if self.relay is None:
+            return "ready"
+        return str(getattr(self.relay, "platform_mode", "ready" if getattr(self.relay, "ready", False) else "init"))
+
+    @property
+    def platform_locked(self) -> bool:
+        """True while the hexapod is kneeling, knelt/parked, lifting, or held (non-Stop controls locked out)."""
+        return self.relay is not None and self.platform_mode in ("kneeling", "knelt", "lifting", "held")
+
+    def get_audio_events(self) -> list[dict]:
+        """Return JSON-serializable list of logged per-trial audio cue / grade events."""
+        if self.cue_scheduler is not None and hasattr(self.cue_scheduler, "events"):
+            return list(self.cue_scheduler.events)
+        return list(self._local_audio_events)
+
+    def get_audio_trial_timing(self) -> list[dict]:
+        """Return JSON-serializable list of per-trial foreperiod / gate-delay timing diagnostics."""
+        if self.cue_scheduler is not None and hasattr(self.cue_scheduler, "trial_timing"):
+            return list(self.cue_scheduler.trial_timing)
+        return []
+
+    def get_segments(self) -> list[dict]:
+        """Return JSON-serializable list of run segments (mapping local Speedgoat slices -> global trials)."""
+        out = [dict(seg) for seg in self.segments]
+        if self._active_segment is not None:
+            cur = dict(self._active_segment)
+            s = self.rx.last
+            if s is not None and math.isfinite(float(s.t)) and cur.get("sg_t_end") is None:
+                cur["sg_t_end"] = round(float(s.t), 6)
+            out.append(cur)
+        return out
+
+    def _begin_segment(self) -> None:
+        s = self.rx.last
+        sg_t = round(float(s.t), 6) if (s is not None and math.isfinite(float(s.t))) else None
+        self._active_segment = {
+            "start_global_idx": int(self.active_start_idx),
+            "n_trials": int(len(self.trials)),
+            "sg_t_start": sg_t,
+            "sg_t_end": None,
+            "end_reason": "running",
+            "incomplete": False,
+        }
+
+    def _close_segment(self, end_reason: str, *, incomplete: bool = False) -> None:
+        if self._active_segment is None:
+            return
+        s = self.rx.last
+        sg_t = round(float(s.t), 6) if (s is not None and math.isfinite(float(s.t))) else None
+        seg = dict(self._active_segment)
+        seg["sg_t_end"] = sg_t
+        seg["end_reason"] = str(end_reason)
+        seg["incomplete"] = bool(incomplete)
+        self.segments.append(seg)
+        self._active_segment = None
+
+    def _trial_spec_for_global_idx(self, global_idx: int) -> dict | None:
+        if global_idx < 0 or global_idx >= len(self.all_trials):
+            return None
+        merged: dict[str, Any] = {}
+        if isinstance(self.protocol_spec, dict):
+            if isinstance(self.protocol_spec.get("defaults"), dict):
+                merged.update(self.protocol_spec["defaults"])
+            raw_trials = self.protocol_spec.get("trials")
+            if isinstance(raw_trials, list) and global_idx < len(raw_trials) and isinstance(raw_trials[global_idx], dict):
+                merged.update(raw_trials[global_idx])
+        merged.update(self.all_trials[global_idx])
+        return merged
+
     def set_options(self, opts: dict) -> None:
-        """Update live GUI runtime options (`wake_motion`, `pause_between_blocks`)."""
+        """Update live GUI runtime options (`wake_motion`, `pause_between_blocks`, `audio_cues`, `grade_feedback`)."""
         if not isinstance(opts, dict):
             return
         if "wake_motion" in opts:
@@ -280,6 +448,14 @@ class Session:
         if "pause_between_blocks" in opts:
             self.pause_between_blocks = bool(opts["pause_between_blocks"])
             print(f"Option updated: Pause between blocks = {'ON' if self.pause_between_blocks else 'OFF'}")
+        if "audio_cues" in opts:
+            self.audio_cues = bool(opts["audio_cues"])
+            if self.cue_scheduler is not None and hasattr(self.cue_scheduler, "enabled"):
+                self.cue_scheduler.enabled = bool(self.audio_cues and not self.no_audio)
+            print(f"Option updated: Audio cues = {'ON' if self.audio_cues else 'OFF'}")
+        if "grade_feedback" in opts:
+            self.grade_feedback = bool(opts["grade_feedback"])
+            print(f"Option updated: Trial grades = {'ON' if self.grade_feedback else 'OFF'}")
 
     def _find_span_for_global_trial(self, global_idx: int) -> dict | None:
         for sp in self.block_spans:
@@ -294,8 +470,12 @@ class Session:
         return ""
 
     def can_load_protocol(self) -> bool:
-        """True only when idle/done and not measuring CoP or running wake motion."""
+        """True only when idle/done, platform ready, and not measuring CoP or running wake motion."""
+        if self.platform_locked:
+            return False
         if self._wake_token is not None:
+            return False
+        if self.pause_requested or self._pausing_for_block_idx is not None:
             return False
         if self.cop_est is not None and self.cop_est.active:
             return False
@@ -305,6 +485,153 @@ class Session:
         if s is not None and int(s.state) not in (S_IDLE, S_DONE):
             return False
         return True
+
+    def can_kneel(self) -> bool:
+        """True when the hexapod is ready at home (idle/paused/done) or held mid-height."""
+        if self.relay is None or not hasattr(self.relay, "request_kneel"):
+            return False
+        if self.relay.fault:
+            return False
+        pm = self.platform_mode
+        if pm == "held":
+            return True
+        if pm != "ready":
+            return False
+        if self._wake_token is not None:
+            return False
+        if self.pause_requested or self._pausing_for_block_idx is not None:
+            return False
+        if self.cop_est is not None and self.cop_est.active:
+            return False
+        if self.cmd.start_flag:
+            return False
+        s = self.rx.last
+        if s is not None and int(s.state) not in (S_IDLE, S_DONE):
+            return False
+        return True
+
+    def can_ready_position(self) -> bool:
+        """True when the hexapod is knelt/parked or held mid-height and can lift back to home."""
+        if self.relay is None or not hasattr(self.relay, "request_ready_position"):
+            return False
+        if self.relay.fault:
+            return False
+        return self.platform_mode in ("knelt", "held")
+
+    def kneel(self) -> bool:
+        """Lower the hexapod smoothly to park height and park (staying connected for rest/dismount)."""
+        if not self.can_kneel():
+            self.status = "Kneel blocked: only allowed while idle, paused, or done"
+            print(self.status)
+            return False
+        if not self.no_audio:
+            try:
+                audio.beep(520.0, 140)
+            except Exception:
+                pass
+        self._kneel_token = int(self.relay.request_kneel())
+        self.status = "Hexapod kneeling (lowering to park)..."
+        print("Kneel requested: smoothly lowering to park height")
+        return True
+
+    def ready_position(self) -> bool:
+        """Lift the hexapod smoothly from park/held height back to ready position (0, 0, 0)."""
+        if not self.can_ready_position():
+            self.status = "Ready Position ignored: platform is not knelt or held"
+            print(self.status)
+            return False
+        pose = getattr(self.relay, "pose", None)
+        if pose is not None and lm.is_kneel_button_pressed(pose[2]):
+            self.status = "Cannot lift: release the yellow KNEEL button on the PS-SBR remote first"
+            print(self.status)
+            return False
+        if not self.no_audio:
+            try:
+                audio.beep(780.0, 140)
+            except Exception:
+                pass
+        self._lift_token = int(self.relay.request_ready_position())
+        self.status = "Hexapod lifting to ready position..."
+        print("Ready Position requested: smoothly lifting to home (0, 0, 0)")
+        return True
+
+    def toggle_kneel(self) -> bool:
+        """Toggle between Kneel and Ready Position based on current platform_mode."""
+        pm = self.platform_mode
+        if pm in ("knelt", "held"):
+            return self.ready_position()
+        if pm == "ready":
+            return self.kneel()
+        return False
+
+    def can_pause(self) -> bool:
+        """True while a protocol is actively running and platform is ready."""
+        if self.platform_locked:
+            return False
+        if self._wake_token is not None:
+            return False
+        if self.pause_requested or self._pausing_for_block_idx is not None:
+            return False
+        if self.cop_est is not None and self.cop_est.active:
+            return False
+        s = self.rx.last
+        st = None if s is None else int(s.state)
+        return bool(self.cmd.start_flag or (st is not None and st in _ACTIVE_TTL_STATES))
+
+    def pause(self) -> bool:
+        """Mid-block pause: latch pause_requested so current trial's recovery finishes cleanly.
+
+        - In S_HOMED: drop start_flag immediately -> HOMED->IDLE without perturbation (resume at k).
+        - In S_MOVETGT / S_WAIT_COP: keep start_flag=True until S_RETURN starts, then drop (resume at k+1).
+        - In S_RETURN: drop start_flag immediately -> finish RETURN->IDLE (resume at k+1).
+        """
+        if not self.can_pause():
+            self.status = "Pause ignored: no protocol is currently running"
+            print(self.status)
+            return False
+        s = self.rx.last
+        st = int(s.state) if s is not None else S_IDLE
+        cur_trial = max(1, int(s.trial)) if s is not None else 1
+        self.pause_requested = True
+        self._pausing_for_block_idx = None
+        self._reset_full_on_idle = False
+        if st in (S_HOMED, S_IDLE):
+            self._pause_dropped_in_return = False
+            self.cmd.start_flag = False
+            self.status = "Pausing (cancelling pre-perturbation wait)..."
+            print(f"Pause requested in {packet.STATES.get(st, st)} (trial {self.active_start_idx + cur_trial}/{len(self.all_trials)}): "
+                  "dropping Start immediately")
+        elif st == S_RETURN:
+            self._pause_dropped_in_return = True
+            self.cmd.start_flag = False
+            self.status = "Pausing after current trial returns home..."
+            print(f"Pause requested in RETURN (trial {self.active_start_idx + cur_trial}/{len(self.all_trials)}): "
+                  "dropping Start to idle after return")
+        else:
+            # S_MOVETGT or S_WAIT_COP: wait until S_RETURN begins so WAIT_COP recovery is not cut short!
+            self._pause_dropped_in_return = False
+            self.status = "Pause queued: finishing current trial recovery before pausing..."
+            print(f"Pause queued in {packet.STATES.get(st, st)} (trial {self.active_start_idx + cur_trial}/{len(self.all_trials)}): "
+                  "will drop Start when RETURN begins")
+        return True
+
+    def _restore_full_protocol(self) -> None:
+        """Restore the full trial list (from Trial 1) onto Speedgoat after a full Stop/abort."""
+        changed = (self.active_start_idx != 0) or (len(self.trials) != len(self.all_trials))
+        self.trials = list(self.all_trials)
+        self.active_start_idx = 0
+        self.active_block_idx = 0
+        self.paused_between_blocks = False
+        self.paused_mid_run = False
+        self.pause_requested = False
+        self._pausing_for_block_idx = None
+        self._pause_dropped_in_return = False
+        self._reset_full_on_idle = False
+        self.expected = command.table_sum(self.trials)
+        self.started = False
+        self.done_at = None
+        if changed and self.trial_queue is not None:
+            self.trial_queue.put(list(self.all_trials))
 
     def set_subject(self, raw_subject: dict) -> dict:
         """Update subject metadata (name, height_cm, leg_length_cm) and persist to raw_dir."""
@@ -319,10 +646,14 @@ class Session:
     def reload_protocol(self, path_str: str | Path) -> tuple[bool, str]:
         """Force-reload a protocol JSON from disk and push its trial table to Speedgoat.
 
-        Only permitted when the experiment is idle or complete (never while running).
+        Only permitted when the experiment is idle or complete (never while running or knelt).
         """
         if not self.can_load_protocol():
-            msg = "Protocol reload blocked: stop the running protocol first"
+            msg = (
+                "Protocol reload blocked: lift platform to Ready Position first"
+                if self.platform_locked
+                else "Protocol reload blocked: stop the running protocol first"
+            )
             self.status = msg
             print(msg)
             return False, msg
@@ -352,12 +683,29 @@ class Session:
         self.active_start_idx = 0
         self.active_block_idx = 0
         self.paused_between_blocks = False
+        self.paused_mid_run = False
+        self.pause_requested = False
         self._pausing_for_block_idx = None
+        self._pause_dropped_in_return = False
+        self._reset_full_on_idle = False
+        self._stopped_mid_trial = False
         self._wake_token = None
         self.expected = command.table_sum(self.trials)
         self.protocol_name = new_name
         self.protocol_path = str(resolved.resolve())
         self.protocol_spec = new_spec
+        self.audio_cues = _protocol_has_audio_cues(new_spec)
+        self.grade_feedback = _protocol_has_grade_feedback(new_spec)
+        if self.cue_scheduler is not None:
+            if hasattr(self.cue_scheduler, "enabled"):
+                self.cue_scheduler.enabled = bool(self.audio_cues and not self.no_audio)
+            if hasattr(self.cue_scheduler, "reset"):
+                self.cue_scheduler.reset()
+        self.last_grade = None
+        self._active_trial_onset_sg_t = None
+        self._active_trial_arrival_sg_t = None
+        self._active_trial_global_num = None
+        self._active_trial_graded = False
         self.started = False
         self.done_at = None
         self.protocol_history.append({
@@ -381,6 +729,10 @@ class Session:
     def measure_cop(self):
         if self.cop_est is None:
             return
+        if self.platform_locked:
+            self.status = "Measure CoP blocked: lift platform to Ready Position first"
+            print(self.status)
+            return
         s = self.rx.last
         if s is None:
             self.status = "Measure CoP: waiting for Speedgoat stream"
@@ -398,6 +750,8 @@ class Session:
         Returns True if wake motion was started (caller should wait for wake_ack in `poll()`),
         or False if no wake motion is needed and Start can be asserted immediately.
         """
+        if self.platform_locked:
+            return False
         if not self.wake_motion:
             return False
         if self.relay is None or not hasattr(self.relay, "request_wake"):
@@ -410,6 +764,10 @@ class Session:
         return True
 
     def start(self):
+        if self.platform_locked:
+            self.status = "Start blocked: lift platform to Ready Position first"
+            print(self.status)
+            return
         if self._wake_token is not None:
             self.status = "Wake motion in progress..."
             return
@@ -418,7 +776,7 @@ class Session:
             print(self.status)
             return
         s = self.rx.last
-        relay_ok = self.relay is None or (self.relay.ready and not self.relay.fault and not self.relay.blind)
+        relay_ok = self.relay is None or (self.relay.ready and not self.relay.fault and not self.relay.blind and self.platform_mode == "ready")
         if s is None:
             print("Start ignored: no state packets from Speedgoat yet")
             return
@@ -433,26 +791,63 @@ class Session:
             return
         if self.unpause_check():
             return
-        resuming = self.paused_between_blocks
+        resuming = self.paused_between_blocks or self.paused_mid_run
+        if self.cop_baseline_stale:
+            print("Note: CoP baseline was marked stale after Kneel->Ready (Speedgoat cop_center_auto re-centres on Start/Resume)")
+            self.cop_baseline_stale = False
         self.paused_between_blocks = False
+        self.paused_mid_run = False
+        self.pause_requested = False
         self._pausing_for_block_idx = None
+        self._pause_dropped_in_return = False
+        self._reset_full_on_idle = False
+        self._stopped_mid_trial = False
+        self._begin_segment()
         self.cmd.start_flag, self.started, self.done_at = True, True, None
         print("Resume sent" if resuming else "Start sent")
 
     def stop(self):
+        # 1. Stop during a Kneel / Ready Position transition aborts into HELD mode safely
+        if self.relay is not None and self.platform_mode in ("kneeling", "lifting"):
+            if hasattr(self.relay, "cancel_platform_transition"):
+                self.relay.cancel_platform_transition()
+            self._kneel_token = None
+            self._lift_token = None
+            self.status = "Platform transition held — choose Ready Position or Kneel"
+            print(self.status)
+            return
+        # 2. Stop during wake motion cancels wake (keeps any paused resume point intact)
         if self._wake_token is not None:
             self._wake_token = None
             self.status = "Wake motion cancelled"
             print("Wake motion cancelled before Start")
+            return
+        # 3. Stop during CoP measurement cancels CoP
         if self.cop_est is not None and self.cop_est.active:
             self.cop_est.cancel()
+            return
+        # 4. Full Stop / Abort: end active run immediately or abandon paused state and reset to full protocol
         self._pausing_for_block_idx = None
-        if self.cmd.start_flag:
+        self.pause_requested = False
+        self._pause_dropped_in_return = False
+        s = self.rx.last
+        actively_running = bool(self.cmd.start_flag or (s is not None and int(s.state) not in _TERMINAL_STATES))
+        if actively_running:
             self.cmd.start_flag = False
+            self.paused_between_blocks = False
+            self.paused_mid_run = False
+            self._stopped_mid_trial = True
+            if self.active_start_idx > 0 or len(self.trials) != len(self.all_trials):
+                self._reset_full_on_idle = True
             print("Stop sent: the Speedgoat finishes the current trial's return, then idles")
+        elif self.paused_between_blocks or self.paused_mid_run or self.active_start_idx > 0 or len(self.trials) != len(self.all_trials):
+            self._restore_full_protocol()
+            self.status = "Stopped — reset to full protocol (press Start to begin fresh)"
+            print(self.status)
 
     def _enter_block_pause(self, next_block_idx: int) -> None:
         """Load the next block's remaining trials onto Speedgoat and pause for Resume."""
+        self._close_segment("block_pause", incomplete=False)
         prev_name = self.block_spans[next_block_idx - 1]["name"] if next_block_idx > 0 else "block"
         nxt = self.block_spans[next_block_idx]
         remaining = list(self.all_trials[nxt["start"]:])
@@ -461,7 +856,10 @@ class Session:
         self.active_block_idx = next_block_idx
         self.expected = command.table_sum(self.trials)
         self.paused_between_blocks = True
+        self.paused_mid_run = False
+        self.pause_requested = False
         self._pausing_for_block_idx = None
+        self._pause_dropped_in_return = False
         self.started = False
         self.done_at = None
         if self.trial_queue is not None:
@@ -472,16 +870,214 @@ class Session:
         )
         print(self.status)
 
+    def _enter_mid_run_pause(self, s) -> None:
+        """Stage remaining trials from next_idx onto Speedgoat and enter mid-run paused state."""
+        self._close_segment("paused", incomplete=False)
+        local_trial = max(1, int(s.trial))
+        if self._pause_dropped_in_return and local_trial >= len(self.trials):
+            next_global = self.active_start_idx + len(self.trials)
+        else:
+            next_global = self.active_start_idx + local_trial - 1
+        self.pause_requested = False
+        self._pause_dropped_in_return = False
+        if next_global >= len(self.all_trials):
+            self.paused_mid_run = False
+            self.paused_between_blocks = False
+            self.done_at = self.done_at or time.perf_counter()
+            self.status = "done"
+            print("All trials completed during pause")
+            return
+        remaining = list(self.all_trials[next_global:])
+        self.trials = remaining
+        self.active_start_idx = next_global
+        span = self._find_span_for_global_trial(next_global)
+        if span is not None:
+            self.active_block_idx = max(0, int(span["index"]) - 1)
+        self.expected = command.table_sum(self.trials)
+        self.paused_mid_run = True
+        self.paused_between_blocks = False
+        self.started = False
+        self.done_at = None
+        if self.trial_queue is not None:
+            self.trial_queue.put(list(remaining))
+        self.status = (
+            f"Paused — press Resume for Trial {next_global + 1}/{len(self.all_trials)} "
+            f"({len(remaining)} left)"
+        )
+        print(self.status)
+
+    def _call_cue_scheduler(self, st: int, trial_idx: int, t_state: float, sg_t: float, tspec: dict | None, entry_sg_t: float) -> None:
+        fn = self.cue_scheduler.on_state
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_entry = "entry_sg_t" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            accepts_entry = False
+        if accepts_entry:
+            fn(st, trial_idx, t_state, sg_t, tspec, entry_sg_t=entry_sg_t)
+        else:
+            fn(st, trial_idx, t_state, sg_t, tspec)
+
+    def _call_grade_fn(
+        self,
+        seg,
+        onset_sg_t: float,
+        *,
+        arrival_sg_t: float | None,
+        return_sg_t: float | None,
+        trial_num: int,
+        trial_spec: dict | None,
+        cop_baseline_mm,
+    ):
+        fn = self._grade_fn
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            params = {}
+            has_varkw = False
+        kwargs: dict[str, Any] = {
+            "trial_num": trial_num,
+            "trial_spec": trial_spec,
+            "cop_baseline_mm": cop_baseline_mm,
+        }
+        if has_varkw or "arrival_sg_t" in params:
+            kwargs["arrival_sg_t"] = arrival_sg_t
+        if has_varkw or "return_sg_t" in params:
+            kwargs["return_sg_t"] = return_sg_t
+        return fn(seg, onset_sg_t, **kwargs)
+
+    def _poll_audio_and_grading(self, s) -> None:
+        """Drive per-trial audio cue scheduler and post-trial balance grading (non-blocking)."""
+        st = int(s.state)
+        sg_t = float(s.t)
+        t_state = float(s.t_state)
+        if not (math.isfinite(sg_t) and math.isfinite(t_state)):
+            self._prev_fsm_state = st
+            return
+        entry_sg_t = sg_t - max(0.0, t_state)
+        local_trial = max(1, int(s.trial))
+        global_idx = self.active_start_idx + local_trial - 1
+        global_trial_num = global_idx + 1
+        tspec = self._trial_spec_for_global_idx(global_idx)
+
+        # 1. Per-trial audio cues (2 warning beeps + optional spoken direction cue)
+        if self.cue_scheduler is not None and self.started and st in _ACTIVE_TTL_STATES:
+            try:
+                if hasattr(self.cue_scheduler, "enabled"):
+                    self.cue_scheduler.enabled = bool(self.audio_cues and not self.no_audio)
+                self._call_cue_scheduler(st, global_trial_num, t_state, sg_t, tspec, entry_sg_t)
+            except Exception as exc:
+                print(f"audio cue scheduler error: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+        # 2. Track perturbation onset (MOVETGT) and arrival (WAIT_COP) for post-trial grading
+        if st == S_MOVETGT and (self._prev_fsm_state != S_MOVETGT or self._active_trial_global_num != global_trial_num):
+            self._active_trial_onset_sg_t = entry_sg_t
+            self._active_trial_arrival_sg_t = None
+            self._active_trial_global_num = global_trial_num
+            self._active_trial_graded = False
+        elif st == S_WAIT_COP and self._active_trial_global_num == global_trial_num and self._active_trial_arrival_sg_t is None:
+            self._active_trial_arrival_sg_t = entry_sg_t
+
+        # 3. Grade at S_RETURN start (first seen for trial k, never colliding with next trial's S_HOMED beeps!)
+        if (
+            st == S_RETURN
+            and self._prev_fsm_state != S_RETURN
+            and self._grade_fn is not None
+            and self.grade_feedback
+            and not self._stopped_mid_trial
+            and not self._active_trial_graded
+            and self._active_trial_onset_sg_t is not None
+            and self._active_trial_global_num is not None
+        ):
+            self._active_trial_graded = True
+            onset_t = self._active_trial_onset_sg_t
+            arrival_t = self._active_trial_arrival_sg_t
+            return_t = entry_sg_t
+            graded_num = self._active_trial_global_num
+            graded_spec = self._trial_spec_for_global_idx(graded_num - 1)
+            snap_fn = getattr(self.rx, "snapshot", None)
+            seg = snap_fn(6000) if callable(snap_fn) else None
+            if seg is not None and len(seg) > 0:
+                cop_base = None if self.cop_baseline_stale else (self.cop_est.center_mm if self.cop_est is not None else None)
+                try:
+                    res = self._call_grade_fn(
+                        seg,
+                        onset_t,
+                        arrival_sg_t=arrival_t,
+                        return_sg_t=return_t,
+                        trial_num=graded_num,
+                        trial_spec=graded_spec,
+                        cop_baseline_mm=cop_base,
+                    )
+                    if isinstance(res, dict):
+                        entry = dict(res)
+                        entry.setdefault("trial_num", graded_num)
+                        entry.setdefault("onset_sg_t", round(float(onset_t), 6))
+                        self.trial_grades.append(entry)
+                        grade_lbl = str(entry.get("grade") or "")
+                        score_val = entry.get("score")
+                        spoken = str(entry.get("spoken_text") or "")
+                        self.last_grade = {
+                            "trial": graded_num,
+                            "grade": grade_lbl,
+                            "score": int(score_val) if score_val is not None else None,
+                            "spoken_text": spoken,
+                        }
+                        if not self.no_audio and spoken and grade_lbl not in ("Invalid", "Unloaded", "Quiet stance"):
+                            if self.cue_scheduler is not None and hasattr(self.cue_scheduler, "speak_grade_feedback"):
+                                try:
+                                    self.cue_scheduler.speak_grade_feedback(graded_num, sg_t, spoken)
+                                except Exception:
+                                    pass
+                            else:
+                                if self.voice_engine is not None:
+                                    try:
+                                        self.voice_engine.speak(spoken)
+                                    except Exception:
+                                        pass
+                                if self.cue_scheduler is not None and hasattr(self.cue_scheduler, "record_grade_event"):
+                                    try:
+                                        self.cue_scheduler.record_grade_event(graded_num, sg_t, spoken)
+                                    except Exception:
+                                        pass
+                                else:
+                                    self._local_audio_events.append({
+                                        "trial": graded_num,
+                                        "kind": "grade",
+                                        "sg_t": round(float(sg_t), 6),
+                                        "host_t": time.monotonic(),
+                                        "t_state": round(float(t_state), 4),
+                                        "label": spoken,
+                                    })
+                        print(f"Trial {graded_num} grade: {grade_lbl}"
+                              + (f" ({score_val})" if score_val is not None else ""))
+                except Exception as exc:
+                    print(f"trial grading error: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+        self._prev_fsm_state = st
+
     def poll(self):
         cop_msg = self.cop_est.poll(self.rx) if self.cop_est is not None else ""
         if (self.cop_est is not None and self.cop_est.result is not None
-                and self.cop_out_path is not None
                 and self.cop_est.result.get("measured_utc") != self._last_saved_cop_ts):
             self._last_saved_cop_ts = self.cop_est.result.get("measured_utc")
-            try:
-                self.cop_out_path.write_text(json.dumps(self.cop_est.result, indent=2) + "\n", encoding="utf-8")
-            except OSError:
-                pass
+            self.cop_baseline_stale = False
+            if self.cop_out_path is not None:
+                try:
+                    self.cop_out_path.write_text(json.dumps(self.cop_est.result, indent=2) + "\n", encoding="utf-8")
+                except OSError:
+                    pass
+
+        # Track Kneel/Held -> Ready transition to mark CoP baseline stale
+        pm = self.platform_mode
+        if self._prev_platform_mode in ("kneeling", "knelt", "lifting", "held") and pm == "ready":
+            self.cop_baseline_stale = True
+            print("Platform returned to Ready Position — CoP baseline marked stale (re-measure CoP recommended)")
+        self._prev_platform_mode = pm
+
         s = self.rx.last
         if s is None:
             self.status = (f"no state packets on UDP {self.rx.sock.getsockname()[1]}"
@@ -489,25 +1085,43 @@ class Session:
             return
         st = int(s.state)
 
+        self._poll_audio_and_grading(s)
+
         # Complete pending wake motion -> assert Start automatically as soon as heave finishes
         if self._wake_token is not None:
-            if self.relay is not None and (self.relay.fault or self.relay.blind):
+            if self.relay is not None and (self.relay.fault or self.relay.blind or self.platform_locked):
                 self._wake_token = None
             elif self.relay is None or int(self.relay.wake_ack) == self._wake_token:
                 self._wake_token = None
-                resuming = self.paused_between_blocks
+                resuming = self.paused_between_blocks or self.paused_mid_run
+                if self.cop_baseline_stale:
+                    print("Note: CoP baseline was marked stale after Kneel->Ready (Speedgoat cop_center_auto re-centres on Start/Resume)")
+                    self.cop_baseline_stale = False
                 self.paused_between_blocks = False
+                self.paused_mid_run = False
+                self.pause_requested = False
                 self._pausing_for_block_idx = None
+                self._pause_dropped_in_return = False
+                self._reset_full_on_idle = False
+                self._stopped_mid_trial = False
+                self._begin_segment()
                 self.cmd.start_flag, self.started, self.done_at = True, True, None
                 print("Wake motion complete — Resume sent" if resuming else "Wake motion complete — Start sent")
             else:
                 self.status = "Wake motion: gentle heave (±5 mm, ~2 s)..."
                 return
 
+        # Deferred mid-block Pause: if pause was requested during MOVETGT/WAIT_COP, drop Start once S_RETURN begins
+        if self.pause_requested and self.cmd.start_flag and st == S_RETURN:
+            self._pause_dropped_in_return = True
+            self.cmd.start_flag = False
+            print("Pause: trial entered RETURN — dropping Start so Speedgoat idles cleanly after return")
+
         # Auto-pause between blocks: when the last trial of a non-final block enters RETURN,
         # pull Start = 0 so Speedgoat finishes returning home and stops cleanly before the next block.
         if (self.pause_between_blocks and self.cmd.start_flag
                 and self._pausing_for_block_idx is None
+                and not self.pause_requested
                 and len(self.block_spans) > 1
                 and st == S_RETURN):
             global_idx = self.active_start_idx + max(1, int(s.trial)) - 1
@@ -521,10 +1135,23 @@ class Session:
 
         if self.relay is not None and self.relay.fault:
             self.cmd.start_flag = False
+            self._close_segment("fault", incomplete=True)
             self.status = f"HEXAPOD RELAY FAULT, platform paused: {self.relay.fault}"
         elif self.relay is not None and self.relay.blind:
             self.cmd.start_flag = False  # Speedgoat finishes this trial's return, then idles
             self.status = f"{self.relay.blind}: stopped after this trial; close the window to lower and park"
+        elif self.relay is not None and pm == "kneeling":
+            self.cmd.start_flag = False
+            self.status = "Hexapod kneeling (lowering to park)..."
+        elif self.relay is not None and pm == "knelt":
+            self.cmd.start_flag = False
+            self.status = "Hexapod parked (knelt) — press Ready Position to lift"
+        elif self.relay is not None and pm == "held":
+            self.cmd.start_flag = False
+            self.status = "Hexapod held mid-height — press Ready Position or Kneel"
+        elif self.relay is not None and pm == "lifting":
+            self.cmd.start_flag = False
+            self.status = "Hexapod lifting to ready position..."
         elif self.relay is not None and not self.relay.ready:
             self.status = "hexapod preparing (path check / lifting to home)..."
         elif int(s.n_rejected):
@@ -533,27 +1160,52 @@ class Session:
             self.status = f"loading table {int(s.n_loaded)}/{len(self.trials)}"
         elif st == S_FAULT:
             self.cmd.start_flag = False
+            self._close_segment("fault", incomplete=True)
             self.status = "FAULT (host link lost): stop and restart the app on the Speedgoat"
         elif self.cop_est is not None and self.cop_est.active:
             self.status = cop_msg
+        elif self.pause_requested and st in (S_IDLE, S_DONE):
+            self._enter_mid_run_pause(s)
         elif self._pausing_for_block_idx is not None and st in (S_IDLE, S_DONE):
             self._enter_block_pause(self._pausing_for_block_idx)
+        elif self._reset_full_on_idle and st in (S_IDLE, S_DONE):
+            self._close_segment("stopped", incomplete=self._stopped_mid_trial)
+            self._stopped_mid_trial = False
+            self._restore_full_protocol()
+            self.status = "stopped — reset to full protocol"
+        elif self.pause_requested:
+            self.status = (
+                "Pausing after current trial returns home..."
+                if not self.cmd.start_flag
+                else "Pause queued: finishing current trial recovery before pausing..."
+            )
         elif not self.started:
-            if self.paused_between_blocks:
-                nxt_lbl = self._next_block_label()
+            if self.paused_mid_run:
+                stale_note = " (re-measure CoP)" if self.cop_baseline_stale else ""
                 self.status = (
-                    f"Paused between blocks — press Resume for {nxt_lbl}"
-                    if nxt_lbl else "Paused between blocks — press Resume"
+                    f"Paused — press Resume for Trial {self.active_start_idx + 1}/{len(self.all_trials)} "
+                    f"({len(self.trials)} left){stale_note}"
+                )
+            elif self.paused_between_blocks:
+                nxt_lbl = self._next_block_label()
+                stale_note = " (re-measure CoP)" if self.cop_baseline_stale else ""
+                self.status = (
+                    f"Paused between blocks — press Resume for {nxt_lbl}{stale_note}"
+                    if nxt_lbl else f"Paused between blocks — press Resume{stale_note}"
                 )
             else:
                 if self.auto_start:
                     self.start()
-                if self.cop_est is not None and self.cop_est.result is not None:
+                if self.cop_baseline_stale:
+                    self.status = "Hexapod ready — CoP baseline stale; press Measure CoP or Start"
+                elif self.cop_est is not None and self.cop_est.result is not None:
                     self.status = f"{cop_msg} — press Start"
                 else:
                     self.status = "table loaded: press Measure CoP or Start"
         elif st == S_DONE or (st == S_IDLE and not self.cmd.start_flag):
             self.cmd.start_flag = False
+            self._close_segment("done" if st == S_DONE else "stopped", incomplete=(st != S_DONE and self._stopped_mid_trial))
+            self._stopped_mid_trial = False
             self.done_at = self.done_at or time.perf_counter()
             if self.status not in ("done", "stopped"):
                 self.status = "done" if st == S_DONE else "stopped"
@@ -568,24 +1220,48 @@ class Session:
         cop_measuring = bool(self.cop_est is not None and self.cop_est.active)
         wake_active = bool(self._wake_token is not None)
         cop_baseline_mm = self.cop_est.center_mm if self.cop_est is not None else None
-        relay_ok = self.relay is None or (self.relay.ready and not self.relay.fault and not self.relay.blind)
+        pm = self.platform_mode
+        platform_locked = self.platform_locked
+        relay_ok = self.relay is None or (self.relay.ready and not self.relay.fault and not self.relay.blind and pm == "ready")
         st = None if s is None else int(s.state)
+        pausing = bool(self.pause_requested or self._pausing_for_block_idx is not None)
         can_start = bool(
             s is not None
+            and not platform_locked
             and not cop_measuring
             and not wake_active
+            and not pausing
             and self.loaded(s)
             and st in (S_IDLE, S_DONE)
             and relay_ok
             and not self.cmd.start_flag
         )
+        can_measure_cop = bool(
+            self.cop_est is not None
+            and s is not None
+            and not platform_locked
+            and not cop_measuring
+            and not wake_active
+            and not pausing
+            and st in (S_IDLE, S_DONE)
+            and not self.cmd.start_flag
+        )
         running = bool(wake_active or self.cmd.start_flag or (st is not None and st not in _TERMINAL_STATES))
+        can_quit = pm not in ("kneeling", "lifting")
         return {
             "status": self.status,
             "cop_baseline_mm": cop_baseline_mm,
+            "cop_baseline_stale": self.cop_baseline_stale,
             "cop_measuring": cop_measuring,
             "running": running,
             "can_start": can_start,
+            "can_measure_cop": can_measure_cop,
+            "can_pause": self.can_pause(),
+            "can_kneel": self.can_kneel(),
+            "can_ready_position": self.can_ready_position(),
+            "can_quit": can_quit,
+            "has_relay": self.relay is not None,
+            "platform_mode": pm,
             "can_load_protocol": self.can_load_protocol(),
             "protocol_name": self.protocol_name,
             "protocol_path": self.protocol_path,
@@ -594,7 +1270,14 @@ class Session:
             "wake_active": wake_active,
             "pause_between_blocks": self.pause_between_blocks,
             "paused_between_blocks": self.paused_between_blocks,
+            "paused_mid_run": self.paused_mid_run,
+            "pausing": pausing,
             "next_block_name": self._next_block_label() if self.paused_between_blocks else "",
+            "next_trial_num": (self.active_start_idx + 1) if (self.paused_mid_run or self.paused_between_blocks) else 0,
+            "total_protocol_trials": len(self.all_trials),
+            "audio_cues": self.audio_cues,
+            "grade_feedback": self.grade_feedback,
+            "last_grade": dict(self.last_grade) if isinstance(self.last_grade, dict) else None,
         }
 
 
@@ -622,8 +1305,16 @@ def drain_commands(cmd_queue: queue.SimpleQueue[Any], session: Session, dash_srv
             session.measure_cop()
         elif item == "start":
             session.start()
+        elif item == "pause":
+            session.pause()
         elif item == "stop":
             session.stop()
+        elif item == "kneel":
+            session.kneel()
+        elif item == "ready_position":
+            session.ready_position()
+        elif item == "toggle_kneel":
+            session.toggle_kneel()
         elif item == "close":
             close_req = True
     return close_req
@@ -761,6 +1452,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="run a gentle ~2 s heave wake motion before Start/Resume (default: on)")
     parser.add_argument("--pause-between-blocks", action=argparse.BooleanOptionalAction, default=False,
                         help="auto-pause at block boundaries so Start toggles to Resume (default: off)")
+    parser.add_argument("--audio-cues", action=argparse.BooleanOptionalAction, default=None,
+                        help="enable/disable per-trial audio cues (default: auto from protocol)")
+    parser.add_argument("--grade-feedback", action=argparse.BooleanOptionalAction, default=None,
+                        help="enable/disable post-trial postural grading & spoken feedback (default: auto from protocol)")
     parser.add_argument("--no-log-file", action="store_true", help="do not duplicate terminal output to a .log file")
     parser.add_argument("--scene", action=argparse.BooleanOptionalAction, default=None,
                         help="legacy --ui matplotlib only: separate three.js 3D scene in the browser "
@@ -962,6 +1657,9 @@ def main(argv: list[str] | None = None):
                 subject_out_path=subject_json,
                 wake_motion=bool(args.wake_motion),
                 pause_between_blocks=bool(args.pause_between_blocks),
+                audio_cues=args.audio_cues,
+                grade_feedback=args.grade_feedback,
+                no_audio=bool(args.no_audio),
             )
             last_status = None
             ctrl_bar = None
@@ -1130,7 +1828,10 @@ def main(argv: list[str] | None = None):
             read_failures = 0
             relay_fault = None
             if relay_proc is not None:
-                print("Lowering and parking the hexapod (relay process)")
+                if relay_view is not None and relay_view.platform_mode == "knelt":
+                    print("Hexapod already knelt/parked; closing relay process")
+                else:
+                    print("Lowering and parking the hexapod (relay process)")
                 relay_worker.stop_relay_worker(bus, relay_proc)
                 if relay_view is not None:
                     read_failures = relay_view.read_failures
@@ -1172,6 +1873,10 @@ def main(argv: list[str] | None = None):
                         extra_meta={
                             "protocol_history": session.protocol_history if session is not None else [],
                             "log_file": None if args.no_log_file else str(final_log_path),
+                            "segments": session.get_segments() if session is not None else [],
+                            "audio_events": session.get_audio_events() if session is not None else [],
+                            "audio_trial_timing": session.get_audio_trial_timing() if session is not None else [],
+                            "trial_grades": list(session.trial_grades) if session is not None else [],
                         },
                         export_csv=bool(args.export_csv),
                         trim_idle=not args.keep_idle,

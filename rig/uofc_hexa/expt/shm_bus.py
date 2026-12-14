@@ -43,6 +43,29 @@ N_TRIALS_OFF = 20  # int32 (<i)
 WAKE_REQ_OFF = 24  # uint32 (<I): incremented by UI/Session to trigger unpause wake heave
 WAKE_ACK_OFF = 28  # uint32 (<I): set to wake_req by relay_worker once wake heave finishes
 WAKE_ACTIVE_OFF = 32  # uint8 (B): 1 while relay_worker is executing wake heave, 0 otherwise
+KNEEL_REQ_OFF = 36  # uint32 (<I): incremented by UI/Session to smoothly lower & park (kneel)
+KNEEL_ACK_OFF = 40  # uint32 (<I): set to kneel_req by relay_worker once knelt/parked or cancelled
+LIFT_REQ_OFF = 44  # uint32 (<I): incremented by UI/Session to smoothly lift back to home (ready position)
+LIFT_ACK_OFF = 48  # uint32 (<I): set to lift_req by relay_worker once at home or cancelled
+CANCEL_TRANSITION_OFF = 52  # uint32 (<I): incremented by Stop to abort an active lower/lift transition safely
+PLATFORM_MODE_OFF = 56  # uint32 (<I): 0=INIT, 1=READY, 2=KNEELING, 3=KNELT, 4=LIFTING, 5=HELD
+
+PLATFORM_MODE_INIT = 0
+PLATFORM_MODE_READY = 1
+PLATFORM_MODE_KNEELING = 2
+PLATFORM_MODE_KNELT = 3
+PLATFORM_MODE_LIFTING = 4
+PLATFORM_MODE_HELD = 5
+
+PLATFORM_MODE_NAMES: dict[int, str] = {
+    PLATFORM_MODE_INIT: "init",
+    PLATFORM_MODE_READY: "ready",
+    PLATFORM_MODE_KNEELING: "kneeling",
+    PLATFORM_MODE_KNELT: "knelt",
+    PLATFORM_MODE_LIFTING: "lifting",
+    PLATFORM_MODE_HELD: "held",
+}
+PLATFORM_MODE_CODES: dict[str, int] = {v: k for k, v in PLATFORM_MODE_NAMES.items()}
 
 STATE_SEQ_OFF = 64
 STATE_RAW_OFF = 72
@@ -59,6 +82,7 @@ RELAY_PAYLOAD_END = RELAY_PAYLOAD_OFF + RELAY_STRUCT.size  # 1168 <= 1280
 RING_WRITTEN_OFF = 1280
 RING_DATA_OFF = 1344
 
+assert PLATFORM_MODE_OFF + 4 <= STATE_SEQ_OFF
 assert STATE_META_END <= RELAY_SEQ_OFF
 assert RELAY_PAYLOAD_END <= RING_WRITTEN_OFF
 assert RING_DATA_OFF % 64 == 0
@@ -306,6 +330,89 @@ class ShmBus:
     @wake_active.setter
     def wake_active(self, value: bool) -> None:
         self._shm.buf[WAKE_ACTIVE_OFF] = 1 if value else 0
+
+    @property
+    def kneel_req(self) -> int:
+        return struct.unpack_from("<I", self._shm.buf, KNEEL_REQ_OFF)[0]
+
+    @kneel_req.setter
+    def kneel_req(self, value: int) -> None:
+        struct.pack_into("<I", self._shm.buf, KNEEL_REQ_OFF, int(value) & 0xFFFFFFFF)
+
+    def request_kneel(self) -> int:
+        nxt = (self.kneel_req + 1) & 0xFFFFFFFF
+        if nxt == 0:
+            nxt = 1
+        self.kneel_req = nxt
+        return nxt
+
+    @property
+    def kneel_ack(self) -> int:
+        return struct.unpack_from("<I", self._shm.buf, KNEEL_ACK_OFF)[0]
+
+    @kneel_ack.setter
+    def kneel_ack(self, value: int) -> None:
+        struct.pack_into("<I", self._shm.buf, KNEEL_ACK_OFF, int(value) & 0xFFFFFFFF)
+
+    @property
+    def lift_req(self) -> int:
+        return struct.unpack_from("<I", self._shm.buf, LIFT_REQ_OFF)[0]
+
+    @lift_req.setter
+    def lift_req(self, value: int) -> None:
+        struct.pack_into("<I", self._shm.buf, LIFT_REQ_OFF, int(value) & 0xFFFFFFFF)
+
+    def request_ready_position(self) -> int:
+        nxt = (self.lift_req + 1) & 0xFFFFFFFF
+        if nxt == 0:
+            nxt = 1
+        self.lift_req = nxt
+        return nxt
+
+    @property
+    def lift_ack(self) -> int:
+        return struct.unpack_from("<I", self._shm.buf, LIFT_ACK_OFF)[0]
+
+    @lift_ack.setter
+    def lift_ack(self, value: int) -> None:
+        struct.pack_into("<I", self._shm.buf, LIFT_ACK_OFF, int(value) & 0xFFFFFFFF)
+
+    @property
+    def cancel_transition(self) -> int:
+        return struct.unpack_from("<I", self._shm.buf, CANCEL_TRANSITION_OFF)[0]
+
+    @cancel_transition.setter
+    def cancel_transition(self, value: int) -> None:
+        struct.pack_into("<I", self._shm.buf, CANCEL_TRANSITION_OFF, int(value) & 0xFFFFFFFF)
+
+    def cancel_platform_transition(self) -> int:
+        nxt = (self.cancel_transition + 1) & 0xFFFFFFFF
+        if nxt == 0:
+            nxt = 1
+        self.cancel_transition = nxt
+        return nxt
+
+    @property
+    def platform_mode_code(self) -> int:
+        return struct.unpack_from("<I", self._shm.buf, PLATFORM_MODE_OFF)[0]
+
+    @platform_mode_code.setter
+    def platform_mode_code(self, value: int) -> None:
+        struct.pack_into("<I", self._shm.buf, PLATFORM_MODE_OFF, int(value) & 0xFFFFFFFF)
+
+    @property
+    def platform_mode(self) -> str:
+        return PLATFORM_MODE_NAMES.get(self.platform_mode_code, "init")
+
+    @platform_mode.setter
+    def platform_mode(self, value: int | str) -> None:
+        if isinstance(value, str):
+            code = PLATFORM_MODE_CODES.get(value.strip().lower())
+            if code is None:
+                raise ValueError(f"Unknown platform_mode {value!r}")
+            self.platform_mode_code = code
+        else:
+            self.platform_mode_code = int(value)
 
     # --- Latest state slot (single writer: IO worker) ---
 
@@ -657,6 +764,31 @@ class ShmPoseView:
     @property
     def wake_active(self) -> bool:
         return self._bus.wake_active
+
+    def request_kneel(self) -> int:
+        return self._bus.request_kneel()
+
+    def request_ready_position(self) -> int:
+        return self._bus.request_ready_position()
+
+    def cancel_platform_transition(self) -> int:
+        return self._bus.cancel_platform_transition()
+
+    @property
+    def kneel_ack(self) -> int:
+        return self._bus.kneel_ack
+
+    @property
+    def lift_ack(self) -> int:
+        return self._bus.lift_ack
+
+    @property
+    def platform_mode_code(self) -> int:
+        return self._bus.platform_mode_code
+
+    @property
+    def platform_mode(self) -> str:
+        return self._bus.platform_mode
 
     @property
     def alive(self) -> bool:
