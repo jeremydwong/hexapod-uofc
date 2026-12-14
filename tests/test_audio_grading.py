@@ -571,6 +571,47 @@ class TestPostTrialGrading(unittest.TestCase):
         avg_ms = (time.perf_counter() - t0) * 1000.0 / 20.0
         self.assertLess(avg_ms, 5.0)
 
+    def test_dimensionless_subject_scaling_modes_and_cumulative_summary(self):
+        # Small person (150 cm -> L=90 mm) with 27 mm excursion == tall person (200 cm -> L=120 mm) with 36 mm
+        seg_small, arr1, ret1 = _make_trial_seg(peak_ap_mm=27.0, wait_s=1.5, fz_right_base=260.0, fz_left_base=260.0)
+        seg_tall, arr2, ret2 = _make_trial_seg(peak_ap_mm=36.0, wait_s=1.5, fz_right_base=440.0, fz_left_base=440.0)
+        r_small = grading.grade_trial_response(
+            seg_small, 10.0, arrival_sg_t=arr1, return_sg_t=ret1, trial_num=1,
+            trial_spec={"axis": "surge", "distance_mm": 60.0},
+            subject={"height_cm": 150.0},
+            score_mode="cop",
+        )
+        r_tall = grading.grade_trial_response(
+            seg_tall, 10.0, arrival_sg_t=arr2, return_sg_t=ret2, trial_num=2,
+            trial_spec={"axis": "surge", "distance_mm": 60.0},
+            subject={"height_cm": 200.0},
+            score_mode="cop",
+        )
+        self.assertAlmostEqual(r_small["l_axis_mm"], 90.0, delta=0.1)
+        self.assertAlmostEqual(r_tall["l_axis_mm"], 120.0, delta=0.1)
+        self.assertAlmostEqual(r_small["cop_deviation_nd"], r_tall["cop_deviation_nd"], delta=0.01)
+        self.assertEqual(r_small["score"], r_tall["score"])
+        self.assertAlmostEqual(r_small["mass_kg"], 520.0 / 9.80665, delta=1.0)
+
+        # Time-only mode scores fast return high even with larger CoP deviation, and slow return low
+        seg_fast, af, rf = _make_trial_seg(peak_ap_mm=50.0, wait_s=1.1)
+        seg_slow, as_, rs = _make_trial_seg(peak_ap_mm=10.0, wait_s=3.4)
+        r_fast = grading.grade_trial_response(
+            seg_fast, 10.0, arrival_sg_t=af, return_sg_t=rf, trial_num=3, score_mode="time"
+        )
+        r_slow = grading.grade_trial_response(
+            seg_slow, 10.0, arrival_sg_t=as_, return_sg_t=rs, trial_num=4, score_mode="time"
+        )
+        self.assertGreater(r_fast["score"], 90)
+        self.assertLess(r_slow["score"], 35)
+
+        # Cumulative summary sums max CoP deviation and return time cleanly across valid trials
+        summ = grading.summarize_trial_grades([r_small, r_tall, {"grade": "Invalid", "score": 0}])
+        self.assertEqual(summ["n_graded"], 2)
+        self.assertAlmostEqual(summ["sum_cop_deviation_mm"], r_small["peak_cop_excursion_mm"] + r_tall["peak_cop_excursion_mm"], delta=0.1)
+        self.assertAlmostEqual(summ["sum_return_time_s"], r_small["t_settle_s"] + r_tall["t_settle_s"], delta=0.02)
+        self.assertEqual(summ["mean_score"], float(r_small["score"]))
+
 
 if __name__ == "__main__":
     unittest.main()

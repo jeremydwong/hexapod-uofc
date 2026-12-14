@@ -947,6 +947,8 @@ class Session:
             kwargs["arrival_sg_t"] = arrival_sg_t
         if has_varkw or "return_sg_t" in params:
             kwargs["return_sg_t"] = return_sg_t
+        if has_varkw or "subject" in params:
+            kwargs["subject"] = dict(self.subject) if isinstance(self.subject, dict) else None
         return fn(seg, onset_sg_t, **kwargs)
 
     def _poll_audio_and_grading(self, s) -> None:
@@ -1020,11 +1022,24 @@ class Session:
                         grade_lbl = str(entry.get("grade") or "")
                         score_val = entry.get("score")
                         spoken = str(entry.get("spoken_text") or "")
+                        summary_info: dict[str, Any] = {}
+                        try:
+                            from uofc_hexa.expt import grading as _grading_mod
+                            summary_info = _grading_mod.summarize_trial_grades(self.trial_grades)
+                        except Exception:
+                            summary_info = {}
+                        self.grade_summary = summary_info
                         self.last_grade = {
                             "trial": graded_num,
                             "grade": grade_lbl,
                             "score": int(score_val) if score_val is not None else None,
                             "spoken_text": spoken,
+                            "cop_deviation_nd": entry.get("cop_deviation_nd"),
+                            "return_time_s": entry.get("t_settle_s"),
+                            "mean_score": summary_info.get("mean_score"),
+                            "sum_cop_mm": summary_info.get("sum_cop_deviation_mm"),
+                            "sum_return_s": summary_info.get("sum_return_time_s"),
+                            "n_graded": summary_info.get("n_graded"),
                         }
                         if not self.no_audio and spoken and grade_lbl not in ("Invalid", "Unloaded", "Quiet stance"):
                             if self.cue_scheduler is not None and hasattr(self.cue_scheduler, "speak_grade_feedback"):
@@ -1877,6 +1892,7 @@ def main(argv: list[str] | None = None):
                             "audio_events": session.get_audio_events() if session is not None else [],
                             "audio_trial_timing": session.get_audio_trial_timing() if session is not None else [],
                             "trial_grades": list(session.trial_grades) if session is not None else [],
+                            "grade_summary": dict(getattr(session, "grade_summary", None) or {}),
                         },
                         export_csv=bool(args.export_csv),
                         trim_idle=not args.keep_idle,

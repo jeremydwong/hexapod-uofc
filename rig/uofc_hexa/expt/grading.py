@@ -202,6 +202,141 @@ def find_trial_markers(
     return out
 
 
+_G_ACCEL = 9.80665
+_DEFAULT_HEIGHT_M = 1.75
+_LEG_HEIGHT_RATIO = 0.53  # Winter anthropometrics: leg length ≈ 0.53 * standing height
+_SURGE_HEIGHT_SCALE = 0.060  # ≈ 105 mm for 175 cm person (~foot-length CoP margin)
+_SWAY_HEIGHT_SCALE = 0.035   # ≈ 61 mm for 175 cm person
+_TIME_REF_PENDULUM_MULT = 10.0  # T_ref = 10 * sqrt(L_leg / g) ≈ 3.07 s for 175 cm person
+
+
+def compute_subject_scales(
+    subject: dict[str, Any] | None,
+    baseline_fz_n: float,
+    trial_spec: dict[str, Any] | None,
+    thr: dict[str, float],
+) -> dict[str, float | None]:
+    """Compute dimensionless anthropometric CoP length & pendulum time scales from Subject metadata + Fz.
+
+    Fair across small and tall participants:
+      - CoP deviation scales with standing height `H` (or `leg_length / 0.53`), matching foot-length scaling.
+      - Return time scales with Hof's inverted-pendulum time constant `tau_0 = sqrt(L_leg / g)`.
+      - Body mass `m = baseline_fz / g` is logged alongside height & leg length for downstream analysis.
+    """
+    height_m: float | None = None
+    leg_m: float | None = None
+    if isinstance(subject, dict):
+        h_cm = subject.get("height_cm")
+        if h_cm is not None:
+            try:
+                hv = float(h_cm)
+                if math.isfinite(hv) and 50.0 <= hv <= 260.0:
+                    height_m = hv / 100.0
+            except (TypeError, ValueError):
+                pass
+        l_cm = subject.get("leg_length_cm")
+        if l_cm is not None:
+            try:
+                lv = float(l_cm)
+                if math.isfinite(lv) and 25.0 <= lv <= 160.0:
+                    leg_m = lv / 100.0
+            except (TypeError, ValueError):
+                pass
+
+    if height_m is None and leg_m is not None:
+        height_m = leg_m / _LEG_HEIGHT_RATIO
+    eff_height_m = height_m if height_m is not None else _DEFAULT_HEIGHT_M
+    eff_leg_m = leg_m if leg_m is not None else (_LEG_HEIGHT_RATIO * eff_height_m)
+    mass_kg = (baseline_fz_n / _G_ACCEL) if (math.isfinite(baseline_fz_n) and baseline_fz_n >= _MIN_LOADED_FZ_N) else None
+
+    is_sway = False
+    if isinstance(trial_spec, dict):
+        axis = trial_spec.get("axis")
+        axis_str = str(axis).strip().lower() if axis is not None else ""
+        is_sway = axis in (2, 2.0) or axis_str == "sway"
+
+    # Explicit override always wins; else scale with subject height when provided; else fixed defaults.
+    l_axis_mm = _resolve_axis_scale_mm(trial_spec, thr)
+    has_explicit_override = (
+        (isinstance(trial_spec, dict) and trial_spec.get("l_axis_mm") is not None)
+        or ("l_axis_mm" in thr)
+    )
+    if not has_explicit_override and height_m is not None:
+        l_axis_mm = (_SWAY_HEIGHT_SCALE if is_sway else _SURGE_HEIGHT_SCALE) * height_m * 1000.0
+
+    tau_pendulum_s = math.sqrt(max(0.25, eff_leg_m) / _G_ACCEL)
+    t_ref_s = _TIME_REF_PENDULUM_MULT * tau_pendulum_s
+    return {
+        "height_m": height_m,
+        "leg_length_m": leg_m,
+        "mass_kg": mass_kg,
+        "l_axis_mm": max(1.0, float(l_axis_mm)),
+        "tau_pendulum_s": tau_pendulum_s,
+        "t_ref_s": t_ref_s,
+    }
+
+
+def summarize_trial_grades(trial_grades: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute cumulative session/block sums & means of CoP deviation, return time, and scores."""
+    valid = [
+        g for g in (trial_grades or [])
+        if isinstance(g, dict) and str(g.get("grade") or "") not in ("", "Invalid", "Unloaded", "Quiet stance")
+    ]
+    n = len(valid)
+    if n == 0:
+        return {
+            "n_graded": 0,
+            "n_stepped": 0,
+            "sum_cop_deviation_mm": 0.0,
+            "mean_cop_deviation_mm": None,
+            "max_cop_deviation_mm": None,
+            "sum_cop_deviation_nd": 0.0,
+            "mean_cop_deviation_nd": None,
+            "sum_return_time_s": 0.0,
+            "mean_return_time_s": None,
+            "max_return_time_s": None,
+            "sum_return_time_nd": 0.0,
+            "mean_return_time_nd": None,
+            "sum_score": 0,
+            "mean_score": None,
+            "summary_grade": "",
+        }
+
+    cops_mm = [float(g["peak_cop_excursion_mm"]) for g in valid if g.get("peak_cop_excursion_mm") is not None]
+    cops_nd = [float(g["cop_deviation_nd"]) for g in valid if g.get("cop_deviation_nd") is not None]
+    rets_s = [float(g["t_settle_s"]) for g in valid if g.get("t_settle_s") is not None]
+    rets_nd = [float(g["return_time_nd"]) for g in valid if g.get("return_time_nd") is not None]
+    scores = [int(g["score"]) for g in valid if g.get("score") is not None]
+    n_stepped = sum(1 for g in valid if g.get("stepped"))
+    mean_score = (sum(scores) / len(scores)) if scores else None
+    if mean_score is None:
+        summary_grade = ""
+    elif mean_score >= DEFAULT_GRADE_THRESHOLDS["excellent_score"]:
+        summary_grade = "Excellent"
+    elif mean_score >= DEFAULT_GRADE_THRESHOLDS["good_score"]:
+        summary_grade = "Good"
+    else:
+        summary_grade = "Fair"
+
+    return {
+        "n_graded": n,
+        "n_stepped": n_stepped,
+        "sum_cop_deviation_mm": round(sum(cops_mm), 2),
+        "mean_cop_deviation_mm": round(sum(cops_mm) / len(cops_mm), 2) if cops_mm else None,
+        "max_cop_deviation_mm": round(max(cops_mm), 2) if cops_mm else None,
+        "sum_cop_deviation_nd": round(sum(cops_nd), 4),
+        "mean_cop_deviation_nd": round(sum(cops_nd) / len(cops_nd), 4) if cops_nd else None,
+        "sum_return_time_s": round(sum(rets_s), 3),
+        "mean_return_time_s": round(sum(rets_s) / len(rets_s), 3) if rets_s else None,
+        "max_return_time_s": round(max(rets_s), 3) if rets_s else None,
+        "sum_return_time_nd": round(sum(rets_nd), 4),
+        "mean_return_time_nd": round(sum(rets_nd) / len(rets_nd), 4) if rets_nd else None,
+        "sum_score": int(sum(scores)),
+        "mean_score": round(mean_score, 1) if mean_score is not None else None,
+        "summary_grade": summary_grade,
+    }
+
+
 def grade_trial_response(
     seg: np.ndarray,
     onset_sg_t: float,
@@ -211,6 +346,8 @@ def grade_trial_response(
     trial_num: int = 1,
     trial_spec: dict[str, Any] | None = None,
     cop_baseline_mm: tuple[float, float] | None = None,
+    subject: dict[str, Any] | None = None,
+    score_mode: str = "combined",
     thresholds: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Grade one trial's postural recovery from 1 kHz Speedgoat packets around perturbation onset.
@@ -245,7 +382,15 @@ def grade_trial_response(
     onset = float(onset_sg_t)
     tnum = int(trial_num)
     quiet = _is_quiet_stance_trial(trial_spec)
-    l_axis = _resolve_axis_scale_mm(trial_spec, thr)
+    raw_mode = (
+        str(trial_spec.get("grade_mode")).strip().lower()
+        if isinstance(trial_spec, dict) and trial_spec.get("grade_mode")
+        else str(score_mode or "combined").strip().lower()
+    )
+    mode = raw_mode if raw_mode in ("combined", "cop", "time") else "combined"
+    scales = compute_subject_scales(subject, float("nan"), trial_spec, thr)
+    l_axis = float(scales["l_axis_mm"] or 100.0)
+    t_ref_s = float(scales["t_ref_s"] or 3.0)
 
     def _make_result(
         *,
@@ -266,23 +411,38 @@ def grade_trial_response(
         packet_loss_pct: float = 0.0,
         window_end_sg_t: float | None = None,
         invalid_reason: str | None = None,
+        cop_nd: float | None = None,
+        ret_nd: float | None = None,
+        score_cop: int | None = None,
+        score_time: int | None = None,
+        mass_kg: float | None = None,
     ) -> dict[str, Any]:
+        combined_nd = (cop_nd + ret_nd) if (cop_nd is not None and ret_nd is not None) else None
         res: dict[str, Any] = {
             "trial": tnum,
             "onset_sg_t": round(onset, 6),
             "grade": grade,
             "score": int(score),
+            "score_mode": mode,
+            "score_cop": int(score_cop) if score_cop is not None else None,
+            "score_time": int(score_time) if score_time is not None else None,
             "spoken_text": spoken_text,
             "stepped": bool(stepped),
             "peak_cop_excursion_mm": round(peak_exc, 2) if peak_exc is not None else None,
+            "cop_deviation_nd": round(cop_nd, 4) if cop_nd is not None else None,
             "peak_cop_ap_mm": round(peak_ap, 2) if peak_ap is not None else None,
             "peak_cop_ml_mm": round(peak_ml, 2) if peak_ml is not None else None,
             "settle_sd_mm": round(settle_sd, 2) if settle_sd is not None else None,
             "baseline_fz_N": round(baseline_fz, 2) if math.isfinite(baseline_fz) else 0.0,
+            "mass_kg": round(mass_kg, 2) if (mass_kg is not None and math.isfinite(mass_kg)) else None,
+            "height_m": round(float(scales["height_m"]), 3) if scales["height_m"] is not None else None,
             "min_fz_N": round(min_fz, 2) if (min_fz is not None and math.isfinite(min_fz)) else None,
             "baseline_cop_mm": [round(float(base_cop[0]), 2), round(float(base_cop[1]), 2)] if base_cop is not None else None,
             "l_axis_mm": round(l_axis, 2),
+            "t_ref_s": round(t_ref_s, 3),
             "t_settle_s": round(t_settle_s, 4) if t_settle_s is not None else None,
+            "return_time_nd": round(ret_nd, 4) if ret_nd is not None else None,
+            "combined_cost_nd": round(combined_nd, 4) if combined_nd is not None else None,
             "timed_out": bool(timed_out),
             "packet_loss_pct": round(packet_loss_pct, 2),
             "window_end_sg_t": round(window_end_sg_t, 6) if window_end_sg_t is not None else None,
@@ -551,10 +711,22 @@ def grade_trial_response(
                     stepped = True
                     break
 
-    # 5. Score & band classification
-    base_score = int(round(100.0 * float(np.clip(1.0 - peak_exc / l_axis, 0.0, 1.0))))
-    settle_penalty = min(20, int(round(10.0 * max(0.0, (t_settle_s or 0.0) - 1.0))))
-    score = max(0, min(100, base_score - settle_penalty))
+    # 5. Dimensionless CoP deviation + dimensionless return time -> score & band classification
+    scales_with_fz = compute_subject_scales(subject, baseline_fz, trial_spec, thr)
+    mass_kg = scales_with_fz["mass_kg"]
+    cop_nd = float(peak_exc / max(l_axis, 1e-6))
+    ret_nd = float(max(0.0, t_settle_s or 0.0) / max(t_ref_s, 1e-6))
+    score_cop = int(round(100.0 * float(np.clip(1.0 - cop_nd, 0.0, 1.0))))
+    score_time = int(round(100.0 * float(np.clip(1.0 - ret_nd, 0.0, 1.0))))
+
+    if mode == "cop":
+        score = score_cop
+    elif mode == "time":
+        score = score_time
+    else:
+        # Simple combined dimensionless rubric: CoP excursion + 0.30 * return time
+        score = int(round(100.0 * float(np.clip(1.0 - (cop_nd + 0.30 * ret_nd), 0.0, 1.0))))
+    score = max(0, min(100, score))
 
     exc_score = float(thr.get("excellent_score", 80.0))
     good_score = float(thr.get("good_score", 55.0))
@@ -592,4 +764,9 @@ def grade_trial_response(
         timed_out=timed_out,
         packet_loss_pct=packet_loss_pct,
         window_end_sg_t=post_end_t,
+        cop_nd=cop_nd,
+        ret_nd=ret_nd,
+        score_cop=score_cop,
+        score_time=score_time,
+        mass_kg=mass_kg,
     )

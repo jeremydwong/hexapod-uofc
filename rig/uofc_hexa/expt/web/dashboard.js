@@ -1688,7 +1688,8 @@
     if (dom.badgeGrade) {
       const lg = summary.last_grade;
       if (lg && lg.grade) {
-        const gText = "Grade: " + lg.grade + (isFiniteNum(lg.score) ? " (" + lg.score + ")" : "");
+        const avgPart = (isFiniteNum(lg.mean_score) && lg.n_graded > 1) ? (" | Avg " + Math.round(lg.mean_score)) : "";
+        const gText = "Grade: " + lg.grade + (isFiniteNum(lg.score) ? " (" + lg.score + ")" : "") + avgPart;
         setTextIfChanged(dom.badgeGrade, gText);
         const low = String(lg.grade).toLowerCase();
         dom.badgeGrade.className = "badge badge-grade" + (
@@ -1697,7 +1698,10 @@
           low === "fair" ? " grade-fair" :
           (low === "stepped" || low === "poor") ? " grade-stepped" : ""
         );
-        dom.badgeGrade.title = "Trial " + (lg.trial || "?") + " — " + gText;
+        const sumTip = (isFiniteNum(lg.sum_cop_mm) && isFiniteNum(lg.sum_return_s))
+          ? (" | Session sum (" + (lg.n_graded || 1) + " trials): CoP " + lg.sum_cop_mm.toFixed(1) + " mm, Return " + lg.sum_return_s.toFixed(2) + " s")
+          : "";
+        dom.badgeGrade.title = "Trial " + (lg.trial || "?") + " — " + gText + sumTip;
       } else {
         dom.badgeGrade.classList.add("hidden");
       }

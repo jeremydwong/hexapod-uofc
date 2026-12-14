@@ -654,8 +654,12 @@ def run_relay_worker(
                         device.send(target_park, pause=True)
                         ok = _park_device(device)
                         print(f"relay: kneel park request: {'ok' if ok else 'FAILED'}")
+                        xyz_p, r_p, st_p, err_p = tfp.soft_read(device, tilt_limit_deg)
+                        if err_p == 0:
+                            actual, rpy, dev_state, read_err = xyz_p, r_p, st_p, 0
                         actually_parked = True
                         mode = PLATFORM_MODE_KNELT
+                        _publish(ready_flag=0, alive_flag=1)
                         bus.platform_mode_code = PLATFORM_MODE_KNELT
                         bus.kneel_ack = kneel_seen
                     ready_out = 0

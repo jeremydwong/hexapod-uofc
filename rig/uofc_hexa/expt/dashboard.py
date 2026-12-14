@@ -80,6 +80,12 @@ def _clean_last_grade(val) -> dict | None:
         "grade": grade,
         "score": score,
         "spoken_text": str(val.get("spoken_text") or grade),
+        "cop_deviation_nd": _clean_float(val.get("cop_deviation_nd"), 3),
+        "return_time_s": _clean_float(val.get("return_time_s"), 2),
+        "mean_score": _clean_float(val.get("mean_score"), 1),
+        "sum_cop_mm": _clean_float(val.get("sum_cop_mm"), 1),
+        "sum_return_s": _clean_float(val.get("sum_return_s"), 2),
+        "n_graded": _clean_int(val.get("n_graded"), 0) if val.get("n_graded") is not None else None,
     }
 
 
