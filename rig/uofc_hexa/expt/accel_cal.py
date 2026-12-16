@@ -1,0 +1,912 @@
+"""Accelerometer & unloaded plate-inertia calibration (pre- & post-experiment mount verification).
+
+Uses rest-to-rest horizontal sweeps (e.g. `experiments/accel_cal_sweep.json`, empty force plates)
+to fit:
+  1. `S_ms2_per_v` (2x3): maps demeaned `[ai13, ai14, ai15]` volts -> platform `[a_sway, a_surge]` (m/s²),
+     calibrated in the **displacement domain** by double-integrating the 1 kHz accelerometer across
+     each rest-to-rest move and fitting directly against the actual SDK pose readbacks (no noisy
+     second differentiation of 20 Hz first-order-hold pose!).
+  2. `pose_lag_ms`: exact ForceSeatDI pose readback lag (ms) behind physical 1 kHz motion.
+  3. `K_right` / `K_left` (6x3 per plate): exact unloaded plate-top inertial cancellation matrices
+     mapping `[ai13, ai14, ai15]` volts -> `[Fx, Fy, Fz (N), Mx, My, Mz (N*m)]` on the hardware-synced
+     1 kHz Speedgoat clock (zero lag shifting needed).
+  4. Pre- vs. Post-experiment comparison (`compare_calibrations`): checks mount rotation angle
+     (`Δθ°`), per-axis gain drift (`%`), quiet DC offset shift (`mV`), pose lag shift (`ms`), and
+     cross-validated force cancellation (`K_pre` applied to `post` unloaded data) to confirm the
+     accelerometer did not slip or tilt during the session.
+
+Usage:
+    uv run hexapod-accel-cal pre_cal.npz
+    uv run hexapod-accel-cal pre_cal.npz --post post_cal.npz
+    uv run hexapod-accel-cal pre_cal.npz --out path/to/accel_cal.json
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import textwrap
+from typing import Any
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+from uofc_hexa.expt import forces, protocol, review
+from uofc_hexa.expt.fsm import S_MOVETGT, S_RETURN
+
+AUX_CHANNELS = ("ai13", "ai14", "ai15")
+LOAD_NAMES = ("Fx_N", "Fy_N", "Fz_N", "Mx_Nm", "My_Nm", "Mz_Nm")
+BERTEC_GAINS = np.asarray(forces.GAINS, dtype=np.float64)
+
+
+def _cumtrapz(y: np.ndarray, t: np.ndarray) -> np.ndarray:
+    """Cumulative trapezoidal integral along axis 0 (same shape as `y`, starting at 0)."""
+    out = np.zeros_like(y, dtype=np.float64)
+    if len(t) < 2:
+        return out
+    dt = np.diff(t)
+    if y.ndim == 2:
+        out[1:] = np.cumsum(0.5 * (y[:-1] + y[1:]) * dt[:, None], axis=0)
+    else:
+        out[1:] = np.cumsum(0.5 * (y[:-1] + y[1:]) * dt)
+    return out
+
+
+def _detect_aux_channels(data: np.ndarray, col: dict[str, int], t_rel: np.ndarray, quiet_mask: np.ndarray) -> dict[str, Any]:
+    """Inspect `ai13..ai15`, flag dead/railed channels, and return active mask & channel stats."""
+    if not all(ch in col for ch in AUX_CHANNELS):
+        raise ValueError("Recording does not contain v3 auxiliary accelerometer channels (ai13..ai15).")
+
+    info: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+    active_mask = np.zeros(3, dtype=bool)
+
+    for j, ch in enumerate(AUX_CHANNELS):
+        sig = data[:, col[ch]].astype(np.float64)
+        q = sig[quiet_mask] if int(np.sum(quiet_mask)) >= 50 else sig
+        base_v = float(np.median(q))
+        sig_min, sig_max = float(np.min(sig)), float(np.max(sig))
+        sig_std = float(np.std(sig))
+        poly = np.polyfit(t_rel[quiet_mask], sig[quiet_mask], 1) if int(np.sum(quiet_mask)) >= 100 else np.array([0.0, base_v])
+        drift_mv_min = float(poly[0] * 60.0 * 1000.0)
+        quiet_rms_mv = float(np.std(sig[quiet_mask] - np.polyval(poly, t_rel[quiet_mask])) * 1000.0) if int(np.sum(quiet_mask)) >= 50 else float(sig_std * 1000.0)
+
+        # Detect dead/unconnected or supply-railed channels (e.g. -5.12 V rail or pinned > 2.95 V)
+        railed = (base_v > 2.95) or (base_v < -4.90) or (sig_std < 1e-4)
+        # Also detect channels with massive unphysical downward glitches while pegged high
+        if railed:
+            reason = (
+                f"unplugged/negative rail ({base_v:+.2f} V)" if base_v < -4.90
+                else (f"pinned near +3.3 V rail ({base_v:+.2f} V)" if base_v > 2.95 else "flat / zero variance")
+            )
+            warnings.append(f"{ch} excluded from fit: {reason}")
+        else:
+            active_mask[j] = True
+            if abs(drift_mv_min) > 8.0:
+                warnings.append(f"{ch} shows slow baseline drift ({drift_mv_min:+.1f} mV/min); per-move detrending applied")
+
+        info[ch] = {
+            "active": bool(active_mask[j]),
+            "baseline_v": round(base_v, 5),
+            "quiet_rms_mv": round(quiet_rms_mv, 3),
+            "drift_mv_min": round(drift_mv_min, 2),
+            "min_v": round(sig_min, 4),
+            "max_v": round(sig_max, 4),
+            "std_v": round(sig_std, 5),
+        }
+
+    if not bool(np.any(active_mask)):
+        raise ValueError("No live non-railed accelerometer channels found on ai13..ai15.")
+    return {"channels": info, "active_mask": active_mask, "warnings": warnings}
+
+
+def _extract_fresh_pose_samples(
+    z: Any,
+    t_sg: np.ndarray,
+    pose_1k: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Extract unique fresh ForceSeatDI pose readback timestamps & `[sway, surge]` (mm) without FOH artifacts."""
+    if "relay" in z and len(z["relay"]) > 5 and "relay_fields" in z:
+        relay = z["relay"].astype(np.float64)
+        rfields = [str(f) for f in z["relay_fields"]]
+        rcol = {f: i for i, f in enumerate(rfields)}
+        if all(k in rcol for k in ("sg_t", "act_sway", "act_surge", "read_err")):
+            r_t = relay[:, rcol["sg_t"]]
+            r_xy = np.column_stack([relay[:, rcol["act_sway"]], relay[:, rcol["act_surge"]]])
+            r_err = relay[:, rcol["read_err"]]
+            ok = np.isfinite(r_t) & np.all(np.isfinite(r_xy), axis=1) & (r_err == 0.0)
+            r_t = r_t[ok]
+            r_xy = r_xy[ok]
+            if len(r_t) >= 5:
+                # Keep every fresh poll where pose actually updated, plus anchor points every ~50 ms while still
+                keep = [0]
+                last_t = float(r_t[0])
+                for i in range(1, len(r_t)):
+                    if r_t[i] <= last_t + 1e-6:
+                        continue
+                    changed = bool(np.any(np.abs(r_xy[i] - r_xy[keep[-1]]) > 1e-6))
+                    if changed or (r_t[i] - last_t >= 0.049):
+                        keep.append(i)
+                        last_t = float(r_t[i])
+                idx = np.asarray(keep, dtype=int)
+                return r_t[idx], r_xy[idx], "relay_fresh_polls"
+
+    # Fallback: subsample pose_1khz_mm cleanly (every 10 ms)
+    valid = np.all(np.isfinite(pose_1k[:, :2]), axis=1)
+    idx = np.flatnonzero(valid)[::10]
+    return t_sg[idx], pose_1k[idx, :2], "pose_1khz_subsampled"
+
+
+def _extract_move_segments(
+    t: np.ndarray,
+    state: np.ndarray,
+    sp_sw: np.ndarray,
+    sp_su: np.ndarray,
+    pose_1k: np.ndarray,
+    *,
+    pre_pad_s: float = 0.15,
+    post_pad_s: float = 0.35,
+) -> list[dict[str, Any]]:
+    """Find every clean rest-to-rest horizontal move (both `S_MOVETGT` and `S_RETURN`), skipping soft-starts."""
+    n = len(t)
+    moves: list[dict[str, Any]] = []
+    i = 0
+    while i < n:
+        st_i = int(state[i])
+        if st_i not in (S_MOVETGT, S_RETURN):
+            i += 1
+            continue
+        j = i + 1
+        while j < n and int(state[j]) == st_i:
+            j += 1
+        # Move runs from index i to j-1
+        end_idx = j - 1
+        d_sw = float(sp_sw[end_idx] - sp_sw[i])
+        d_su = float(sp_su[end_idx] - sp_su[i])
+        amp = max(abs(d_sw), abs(d_su))
+        dur_s = float(t[end_idx] - t[i])
+        if amp >= 10.0 and dur_s >= 0.15:
+            # Check arrival tracking error at +250 ms after move end to exclude idle soft-starts
+            chk = min(n - 1, end_idx + 250)
+            arr_err = 0.0
+            if np.all(np.isfinite(pose_1k[chk, :2])):
+                arr_err = float(max(abs(sp_sw[chk] - pose_1k[chk, 0]), abs(sp_su[chk] - pose_1k[chk, 1])))
+            soft_start = arr_err > 12.0
+
+            # Trim pre/post windows so they don't cross into adjacent moves
+            t_start = float(t[i])
+            t_end = float(t[end_idx])
+            win_start = max(float(t[0]), t_start - pre_pad_s)
+            win_end = min(float(t[-1]), t_end + post_pad_s)
+
+            # Avoid overlapping next move if next move starts early
+            k_next = j
+            while k_next < n and int(state[k_next]) not in (S_MOVETGT, S_RETURN):
+                k_next += 1
+            if k_next < n:
+                win_end = min(win_end, float(t[k_next]) - 0.02)
+            # Avoid overlapping previous move
+            if moves:
+                win_start = max(win_start, moves[-1]["t_end"] + 0.05)
+
+            if win_end - win_start > dur_s + 0.15:
+                axis = "surge" if abs(d_su) >= abs(d_sw) else "sway"
+                moves.append({
+                    "kind": "pert" if st_i == S_MOVETGT else "return",
+                    "axis": axis,
+                    "d_sway_mm": round(d_sw, 2),
+                    "d_surge_mm": round(d_su, 2),
+                    "duration_s": round(dur_s, 4),
+                    "t_start": t_start,
+                    "t_end": t_end,
+                    "win_start": win_start,
+                    "win_end": win_end,
+                    "arr_err_mm": round(arr_err, 2),
+                    "soft_start": soft_start,
+                })
+        i = j
+    return moves
+
+
+def _double_integrate_move(
+    t_seg: np.ndarray,
+    ai_seg: np.ndarray,
+    t_start: float,
+    t_end: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Zero-baseline & double-integrate 1 kHz accelerometer across a rest-to-rest move.
+
+    Returns `(ai_zeroed, D_acc)` where `D_acc` has shape `(M, 3)` in `V * s^2` (such that
+    `D_acc @ S.T` predicts relative platform displacement in meters!).
+    """
+    pre = t_seg < (t_start - 0.005)
+    # Quiet tail at the end of the segment (platform has physically stopped ~150 ms after nominal t_end)
+    post = t_seg > max(t_end + 0.15, t_seg[-1] - 0.10)
+
+    if int(np.sum(pre)) >= 10 and int(np.sum(post)) >= 10:
+        t0_m = float(np.mean(t_seg[pre]))
+        t1_m = float(np.mean(t_seg[post]))
+        a0 = np.mean(ai_seg[pre], axis=0)
+        a1 = np.mean(ai_seg[post], axis=0)
+        slope = (a1 - a0) / max(t1_m - t0_m, 1e-6)
+        base = a0[None, :] + (t_seg - t0_m)[:, None] * slope[None, :]
+    elif int(np.sum(pre)) >= 5:
+        base = np.mean(ai_seg[pre], axis=0)[None, :]
+    else:
+        base = np.mean(ai_seg[: min(20, len(ai_seg))], axis=0)[None, :]
+
+    ai_z = ai_seg - base
+    # First integral -> velocity (V * s), then enforce rest-to-rest v(pre)=0, v(post)=0
+    v_raw = _cumtrapz(ai_z, t_seg)
+    if int(np.sum(pre)) >= 5 and int(np.sum(post)) >= 5:
+        t0_v = float(np.mean(t_seg[pre]))
+        t1_v = float(np.mean(t_seg[post]))
+        v0 = np.mean(v_raw[pre], axis=0)
+        v1 = np.mean(v_raw[post], axis=0)
+        v_slope = (v1 - v0) / max(t1_v - t0_v, 1e-6)
+        v_clean = v_raw - (v0[None, :] + (t_seg - t0_v)[:, None] * v_slope[None, :])
+    else:
+        v_clean = v_raw
+
+    # Clamp pre-move velocity to 0 so displacement starts cleanly at 0 before t_start
+    v_clean[t_seg < t_start] = 0.0
+    d_acc = _cumtrapz(v_clean, t_seg)
+    return ai_z, d_acc
+
+
+def calibrate_from_npz(
+    npz_path: str | Path,
+    *,
+    max_lag_ms: int = 200,
+) -> dict[str, Any]:
+    """Fit accelerometer-to-platform calibration `S`, pose lag `Δt_pose`, and unloaded `K_plate`."""
+    path = Path(npz_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Calibration recording not found: {path}")
+
+    with np.load(path, allow_pickle=False) as z:
+        fields = [str(f) for f in z["fields"]]
+        col = {f: i for i, f in enumerate(fields)}
+        data = z["data"].astype(np.float64)
+        t = z["t"].astype(np.float64) if "t" in z else data[:, col["t"]].astype(np.float64)
+        t_rel = t - t[0] if len(t) else np.zeros(0)
+        pose_1k = (
+            z["pose_1khz_mm"].astype(np.float64)
+            if ("pose_1khz_mm" in z and len(z["pose_1khz_mm"]) == len(t))
+            else np.full((len(t), 3), np.nan)
+        )
+        meta = json.loads(str(z["meta_json"])) if "meta_json" in z else {}
+        t_pose, xy_pose_mm, pose_source = _extract_fresh_pose_samples(z, t, pose_1k)
+
+    if len(t) < 200:
+        raise ValueError("Recording is too short for calibration (< 200 samples).")
+
+    state = np.rint(data[:, col["state"]]).astype(int)
+    sp_sw = data[:, col["sp_sway"]].astype(np.float64)
+    sp_su = data[:, col["sp_surge"]].astype(np.float64)
+
+    quiet_mask = (state != S_MOVETGT) & (state != S_RETURN)
+    aux_info = _detect_aux_channels(data, col, t_rel, quiet_mask)
+    active_mask = aux_info["active_mask"]
+    active_cols = np.flatnonzero(active_mask)
+    warnings = list(aux_info["warnings"])
+
+    ai_aux_all = np.column_stack([data[:, col[ch]] for ch in AUX_CHANNELS])
+    F_r = data[:, [col[f"ai{i}"] for i in range(1, 7)]] * BERTEC_GAINS[None, :]
+    F_l = data[:, [col[f"ai{i}"] for i in range(7, 13)]] * BERTEC_GAINS[None, :]
+    fz_median_n = float(np.median(F_r[:, 2] + F_l[:, 2]))
+    unloaded = abs(fz_median_n) < 100.0
+    if not unloaded:
+        warnings.append(
+            f"Plates appear LOADED (median Fz = {fz_median_n:.0f} N); K_plate will include human/load mass! "
+            "Run accel_cal_sweep.json with empty plates for pure plate-inertia cancellation."
+        )
+
+    all_moves = _extract_move_segments(t, state, sp_sw, sp_su, pose_1k)
+    clean_moves = [m for m in all_moves if not m["soft_start"]]
+    skipped_soft = len(all_moves) - len(clean_moves)
+    if skipped_soft > 0:
+        warnings.append(f"Excluded {skipped_soft} soft-start move(s) with > 12 mm arrival error from calibration fit.")
+    if not clean_moves:
+        raise ValueError("No clean rest-to-rest surge/sway moves found in recording.")
+
+    axes_excited = sorted({m["axis"] for m in clean_moves})
+    if len(axes_excited) < 2:
+        warnings.append(f"Only {axes_excited[0]} moves found; run both surge and sway for full 2D orientation calibration.")
+
+    # Precompute per-move double-integrated accel basis `D_acc` & fresh pose observations
+    move_data: list[dict[str, Any]] = []
+    for mv in clean_moves:
+        m_mask = (t >= mv["win_start"] - 1e-9) & (t <= mv["win_end"] + 1e-9)
+        t_seg = t[m_mask]
+        if len(t_seg) < 50:
+            continue
+        ai_z, d_acc = _double_integrate_move(t_seg, ai_aux_all[m_mask], mv["t_start"], mv["t_end"])
+
+        # Fresh SDK pose samples inside this move's window (relative to pre-move rest pose)
+        p_pre_mask = (t_pose >= mv["win_start"]) & (t_pose <= mv["t_start"] + 0.02)
+        p_win_mask = (t_pose >= mv["t_start"]) & (t_pose <= mv["win_end"])
+        if int(np.sum(p_win_mask)) < 4:
+            continue
+        if int(np.sum(p_pre_mask)) >= 1:
+            p0 = np.median(xy_pose_mm[p_pre_mask], axis=0)
+        else:
+            p0 = xy_pose_mm[np.flatnonzero(p_win_mask)[0]]
+        t_p = t_pose[p_win_mask]
+        dp_m = (xy_pose_mm[p_win_mask] - p0[None, :]) / 1000.0  # meters [sway, surge]
+
+        # Commanded displacement relative to t_start (for actuation-lag cross-check)
+        cmd_xy_m = np.column_stack([sp_sw[m_mask] - sp_sw[m_mask][0], sp_su[m_mask] - sp_su[m_mask][0]]) / 1000.0
+
+        move_data.append({
+            "meta": mv,
+            "t_seg": t_seg,
+            "ai_z": ai_z,
+            "d_acc": d_acc,
+            "t_p": t_p,
+            "dp_m": dp_m,
+            "cmd_xy_m": cmd_xy_m,
+            "f_r": F_r[m_mask],
+            "f_l": F_l[m_mask],
+        })
+
+    if not move_data:
+        raise ValueError("Could not align any move segments with hexapod pose readbacks.")
+
+    def _fit_for_lag(lag_ms: float) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+        lag_s = lag_ms / 1000.0
+        X_rows = []
+        Y_rows = []
+        for md in move_data:
+            t_q = md["t_p"] - lag_s
+            t_seg = md["t_seg"]
+            # Evaluate D_acc at physical time t_q = t_pose - lag
+            cols_interp = np.column_stack([
+                np.interp(t_q, t_seg, md["d_acc"][:, c], left=0.0, right=md["d_acc"][-1, c])
+                for c in active_cols
+            ])
+            X_rows.append(cols_interp)
+            Y_rows.append(md["dp_m"])
+        X = np.vstack(X_rows)
+        Y = np.vstack(Y_rows)
+        # Solve X @ W ≈ Y  (W has shape (n_active, 2))
+        W, *_ = np.linalg.lstsq(X, Y, rcond=None)
+        Y_hat = X @ W
+        err_mm = (Y - Y_hat) * 1000.0
+        rms_mm = float(np.sqrt(np.mean(err_mm**2)))
+        S = np.zeros((2, 3), dtype=np.float64)
+        S[:, active_cols] = W.T  # rows: [sway, surge], cols: [ai13, ai14, ai15]
+        return rms_mm, S, Y * 1000.0, Y_hat * 1000.0
+
+    # Coarse 2 ms scan then fine 1 ms scan over [0, max_lag_ms]
+    coarse_lags = list(range(0, int(max_lag_ms) + 1, 2))
+    lag_curve_ms: list[int] = []
+    lag_curve_rms: list[float] = []
+    best_lag = 0
+    best_rms = float("inf")
+    for L in coarse_lags:
+        rms_L, _, _, _ = _fit_for_lag(float(L))
+        lag_curve_ms.append(L)
+        lag_curve_rms.append(rms_L)
+        if rms_L < best_rms:
+            best_rms = rms_L
+            best_lag = L
+
+    for L in range(max(0, best_lag - 3), min(int(max_lag_ms), best_lag + 3) + 1):
+        rms_L, _, _, _ = _fit_for_lag(float(L))
+        if rms_L < best_rms:
+            best_rms = rms_L
+            best_lag = L
+
+    pose_rms_mm, S_ms2_per_v, Y_obs_mm, Y_pred_mm = _fit_for_lag(float(best_lag))
+
+    # Per-axis fit R² and sensitivity (mV/g)
+    r2_per_axis: dict[str, float | None] = {}
+    sens_mv_per_g: dict[str, float | None] = {}
+    for ax_i, ax_name in ((0, "sway"), (1, "surge")):
+        if ax_name in axes_excited:
+            y_true = Y_obs_mm[:, ax_i]
+            y_hat = Y_pred_mm[:, ax_i]
+            ss_tot = float(np.sum((y_true - np.mean(y_true))**2))
+            ss_res = float(np.sum((y_true - y_hat)**2))
+            r2_per_axis[ax_name] = round(1.0 - ss_res / max(ss_tot, 1e-12), 4)
+            norm_s = float(np.linalg.norm(S_ms2_per_v[ax_i]))
+            sens_mv_per_g[ax_name] = round((9.80665 / norm_s) * 1000.0, 1) if norm_s > 1e-6 else None
+        else:
+            r2_per_axis[ax_name] = None
+            sens_mv_per_g[ax_name] = None
+
+    # Actuation lag cross-check (commanded sp -> physical accel)
+    best_cmd_lag = 0
+    best_cmd_rms = float("inf")
+    for L in range(0, 121, 2):
+        lag_s = L / 1000.0
+        errs = []
+        for md in move_data:
+            t_seg = md["t_seg"]
+            pred_m = md["d_acc"] @ S_ms2_per_v.T
+            # Shift commanded displacement forward by lag_s: cmd(t - lag_s) ≈ pred(t)
+            cmd_shifted = np.column_stack([
+                np.interp(t_seg - lag_s, t_seg, md["cmd_xy_m"][:, c], left=0.0, right=md["cmd_xy_m"][-1, c])
+                for c in (0, 1)
+            ])
+            errs.append((cmd_shifted - pred_m) * 1000.0)
+        rms_c = float(np.sqrt(np.mean(np.vstack(errs)**2)))
+        if rms_c < best_cmd_rms:
+            best_cmd_rms = rms_c
+            best_cmd_lag = L
+
+    # ── Unloaded Force-Plate Inertial Matrix K_plate (6x3 per plate, zero lag shift!) ──
+    X_f_rows = []
+    Yr_rows = []
+    Yl_rows = []
+    for md in move_data:
+        t_seg = md["t_seg"]
+        pre = t_seg < (md["meta"]["t_start"] - 0.005)
+        fr0 = np.mean(md["f_r"][pre], axis=0) if int(np.sum(pre)) >= 5 else md["f_r"][0]
+        fl0 = np.mean(md["f_l"][pre], axis=0) if int(np.sum(pre)) >= 5 else md["f_l"][0]
+        X_f_rows.append(md["ai_z"][:, active_cols])
+        Yr_rows.append(md["f_r"] - fr0[None, :])
+        Yl_rows.append(md["f_l"] - fl0[None, :])
+
+    X_f = np.vstack(X_f_rows)
+    Y_r = np.vstack(Yr_rows)
+    Y_l = np.vstack(Yl_rows)
+    Y_tot = Y_r + Y_l
+
+    Wr, *_ = np.linalg.lstsq(X_f, Y_r, rcond=None)
+    Wl, *_ = np.linalg.lstsq(X_f, Y_l, rcond=None)
+    K_right = np.zeros((6, 3), dtype=np.float64)
+    K_left = np.zeros((6, 3), dtype=np.float64)
+    K_right[:, active_cols] = Wr.T
+    K_left[:, active_cols] = Wl.T
+    K_total = K_right + K_left
+
+    Y_tot_hat = X_f @ (Wr + Wl)
+    Y_r_hat = X_f @ Wr
+    Y_l_hat = X_f @ Wl
+
+    plate_stats: dict[str, dict[str, float]] = {}
+    for ch_i, ch_name in enumerate(LOAD_NAMES):
+        raw_rms = float(np.sqrt(np.mean(Y_tot[:, ch_i]**2)))
+        res_rms = float(np.sqrt(np.mean((Y_tot[:, ch_i] - Y_tot_hat[:, ch_i])**2)))
+        red_pct = (1.0 - res_rms / max(raw_rms, 1e-9)) * 100.0 if raw_rms > 1e-6 else 0.0
+        plate_stats[ch_name] = {
+            "raw_rms": round(raw_rms, 3),
+            "residual_rms": round(res_rms, 3),
+            "reduction_pct": round(red_pct, 1),
+            "right_res_rms": round(float(np.sqrt(np.mean((Y_r[:, ch_i] - Y_r_hat[:, ch_i])**2))), 3),
+            "left_res_rms": round(float(np.sqrt(np.mean((Y_l[:, ch_i] - Y_l_hat[:, ch_i])**2))), 3),
+        }
+
+    # Estimate effective apparent plate top mass along each excited axis (|K_F| / |S_a|)
+    apparent_mass_kg: dict[str, float | None] = {}
+    for ax_i, (ax_name, f_idx) in enumerate((("sway", 0), ("surge", 1))):
+        if ax_name in axes_excited:
+            s_vec = S_ms2_per_v[ax_i]
+            s_norm2 = float(np.dot(s_vec, s_vec))
+            if s_norm2 > 1e-6:
+                apparent_mass_kg[ax_name] = round(abs(float(np.dot(K_total[f_idx], s_vec)) / s_norm2), 2)
+            else:
+                apparent_mass_kg[ax_name] = None
+        else:
+            apparent_mass_kg[ax_name] = None
+
+    cal = {
+        "schema_version": 1,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "source_npz": str(path),
+        "protocol_name": str(meta.get("name") or path.stem),
+        "unloaded": unloaded,
+        "fz_median_N": round(fz_median_n, 2),
+        "n_moves_total": len(all_moves),
+        "n_moves_used": len(move_data),
+        "axes_excited": axes_excited,
+        "pose_source": pose_source,
+        "aux_channels": aux_info["channels"],
+        "active_aux_channels": [AUX_CHANNELS[c] for c in active_cols],
+        "S_ms2_per_v": [[round(float(v), 5) for v in row] for row in S_ms2_per_v],
+        "S_rows": ["sway_ms2", "surge_ms2"],
+        "S_cols": list(AUX_CHANNELS),
+        "pose_lag_ms": int(best_lag),
+        "pose_fit_rms_mm": round(pose_rms_mm, 3),
+        "pose_fit_r2": r2_per_axis,
+        "cmd_actuation_lag_ms": int(best_cmd_lag),
+        "cmd_fit_rms_mm": round(best_cmd_rms, 3),
+        "estimated_sens_mv_per_g": sens_mv_per_g,
+        "K_right": [[round(float(v), 4) for v in row] for row in K_right],
+        "K_left": [[round(float(v), 4) for v in row] for row in K_left],
+        "K_total": [[round(float(v), 4) for v in row] for row in K_total],
+        "K_rows": list(LOAD_NAMES),
+        "K_cols": list(AUX_CHANNELS),
+        "plate_cancellation": plate_stats,
+        "apparent_plate_mass_kg": apparent_mass_kg,
+        "warnings": warnings,
+        "_diag": {
+            "lag_curve_ms": lag_curve_ms,
+            "lag_curve_rms": lag_curve_rms,
+            "move_data": move_data,
+            "Y_tot": Y_tot,
+            "Y_tot_hat": Y_tot_hat,
+        },
+    }
+    return cal
+
+
+def strip_cal_diagnostics(cal: dict[str, Any]) -> dict[str, Any]:
+    """Return a clean JSON-serializable copy of `cal` without large internal plot arrays."""
+    return {k: v for k, v in cal.items() if not k.startswith("_")}
+
+
+def save_calibration_json(cal: dict[str, Any], out_path: str | Path) -> Path:
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(strip_cal_diagnostics(cal), indent=2) + "\n", encoding="utf-8")
+    return p
+
+
+def load_calibration_json(path: str | Path) -> dict[str, Any]:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def apply_plate_inertial_compensation(
+    data: np.ndarray,
+    col: dict[str, int],
+    cal: dict[str, Any],
+    *,
+    baseline_mask: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Subtract calibrated unloaded plate-top inertia `K_plate * ai_aux` from 1 kHz force-plate data.
+
+    Returns dict with raw & compensated `F_right`, `F_left`, `F_total` (each `(N, 6)` in N / N*m)
+    and calibrated platform acceleration `accel_ms2` (`(N, 2)` `[sway, surge]` in m/s²).
+    """
+    arr = np.asarray(data, dtype=np.float64)
+    ai_aux = np.column_stack([arr[:, col[ch]] for ch in AUX_CHANNELS])
+    if baseline_mask is not None and int(np.sum(baseline_mask)) >= 5:
+        base = np.median(ai_aux[baseline_mask], axis=0)
+    elif "state" in col:
+        st = np.rint(arr[:, col["state"]]).astype(int)
+        q = (st != S_MOVETGT) & (st != S_RETURN)
+        base = np.median(ai_aux[q], axis=0) if int(np.sum(q)) >= 10 else np.median(ai_aux, axis=0)
+    else:
+        base = np.median(ai_aux, axis=0)
+    ai_d = ai_aux - base[None, :]
+
+    K_r = np.asarray(cal["K_right"], dtype=np.float64)
+    K_l = np.asarray(cal["K_left"], dtype=np.float64)
+    S = np.asarray(cal["S_ms2_per_v"], dtype=np.float64)
+
+    F_r_raw = arr[:, [col[f"ai{i}"] for i in range(1, 7)]] * BERTEC_GAINS[None, :]
+    F_l_raw = arr[:, [col[f"ai{i}"] for i in range(7, 13)]] * BERTEC_GAINS[None, :]
+    F_r_art = ai_d @ K_r.T
+    F_l_art = ai_d @ K_l.T
+    F_r_comp = F_r_raw - F_r_art
+    F_l_comp = F_l_raw - F_l_art
+    return {
+        "F_right_raw": F_r_raw,
+        "F_left_raw": F_l_raw,
+        "F_total_raw": F_r_raw + F_l_raw,
+        "F_right_comp": F_r_comp,
+        "F_left_comp": F_l_comp,
+        "F_total_comp": F_r_comp + F_l_comp,
+        "F_total_inertial": F_r_art + F_l_art,
+        "accel_ms2": ai_d @ S.T,
+    }
+
+
+def _vec_angle_deg(u: np.ndarray, v: np.ndarray) -> float | None:
+    nu, nv = float(np.linalg.norm(u)), float(np.linalg.norm(v))
+    if nu < 1e-6 or nv < 1e-6:
+        return None
+    cos_a = float(np.clip(np.dot(u, v) / (nu * nv), -1.0, 1.0))
+    return float(math.degrees(math.acos(cos_a)))
+
+
+def compare_calibrations(
+    pre: dict[str, Any],
+    post: dict[str, Any],
+    *,
+    max_angle_deg: float = 1.5,
+    max_gain_drift_pct: float = 5.0,
+    max_cross_rms_n: float = 4.0,
+) -> dict[str, Any]:
+    """Compare pre- vs. post-experiment unloaded calibrations to verify the accelerometer didn't move."""
+    S_pre = np.asarray(pre["S_ms2_per_v"], dtype=np.float64)
+    S_post = np.asarray(post["S_ms2_per_v"], dtype=np.float64)
+
+    shared_axes = sorted(set(pre.get("axes_excited") or []) & set(post.get("axes_excited") or []))
+    angle_shift_deg: dict[str, float | None] = {}
+    gain_drift_pct: dict[str, float | None] = {}
+    for ax_i, ax_name in ((0, "sway"), (1, "surge")):
+        if ax_name in shared_axes:
+            ang = _vec_angle_deg(S_pre[ax_i], S_post[ax_i])
+            angle_shift_deg[ax_name] = round(ang, 3) if ang is not None else None
+            n_pre = float(np.linalg.norm(S_pre[ax_i]))
+            n_post = float(np.linalg.norm(S_post[ax_i]))
+            gain_drift_pct[ax_name] = round(((n_post / n_pre) - 1.0) * 100.0, 2) if n_pre > 1e-6 else None
+        else:
+            angle_shift_deg[ax_name] = None
+            gain_drift_pct[ax_name] = None
+
+    valid_angles = [v for v in angle_shift_deg.values() if v is not None]
+    valid_gains = [abs(v) for v in gain_drift_pct.values() if v is not None]
+    max_ang = max(valid_angles) if valid_angles else 0.0
+    max_gain = max(valid_gains) if valid_gains else 0.0
+
+    dc_shift_mv: dict[str, float] = {}
+    for ch in AUX_CHANNELS:
+        b_pre = float(pre["aux_channels"][ch]["baseline_v"])
+        b_post = float(post["aux_channels"][ch]["baseline_v"])
+        dc_shift_mv[ch] = round((b_post - b_pre) * 1000.0, 2)
+
+    lag_shift_ms = int(post["pose_lag_ms"]) - int(pre["pose_lag_ms"])
+
+    # Cross-validate: apply K_total from PRE onto POST's unloaded move forces!
+    cross_fx_rms = cross_fy_rms = None
+    post_diag = post.get("_diag") or {}
+    post_moves = post_diag.get("move_data") or []
+    if post_moves:
+        K_pre_tot = np.asarray(pre["K_total"], dtype=np.float64)
+        X_post = np.vstack([md["ai_z"] for md in post_moves])
+        Y_post = post_diag["Y_tot"]
+        Y_pred_pre = X_post @ K_pre_tot.T
+        cross_fx_rms = round(float(np.sqrt(np.mean((Y_post[:, 0] - Y_pred_pre[:, 0])**2))), 3)
+        cross_fy_rms = round(float(np.sqrt(np.mean((Y_post[:, 1] - Y_pred_pre[:, 1])**2))), 3)
+
+    issues: list[str] = []
+    if max_ang > max_angle_deg:
+        issues.append(f"Mount angle shifted {max_ang:.2f}° (> {max_angle_deg:g}° limit)")
+    if max_gain > max_gain_drift_pct:
+        issues.append(f"Sensitivity drifted {max_gain:.1f}% (> {max_gain_drift_pct:g}% limit)")
+    if cross_fx_rms is not None and cross_fx_rms > max_cross_rms_n and "sway" in shared_axes:
+        issues.append(f"Cross-validated Fx residual {cross_fx_rms:.2f} N (> {max_cross_rms_n:g} N)")
+    if cross_fy_rms is not None and cross_fy_rms > max_cross_rms_n and "surge" in shared_axes:
+        issues.append(f"Cross-validated Fy residual {cross_fy_rms:.2f} N (> {max_cross_rms_n:g} N)")
+    if abs(lag_shift_ms) > 15:
+        issues.append(f"Pose lag shifted by {lag_shift_ms:+d} ms")
+
+    status = "PASS" if not issues else ("FAIL" if (max_ang > 3.0 or max_gain > 10.0) else "WARN")
+    return {
+        "status": status,
+        "shared_axes": shared_axes,
+        "angle_shift_deg": angle_shift_deg,
+        "max_angle_shift_deg": round(max_ang, 3),
+        "gain_drift_pct": gain_drift_pct,
+        "max_gain_drift_pct": round(max_gain, 2),
+        "dc_shift_mv": dc_shift_mv,
+        "pose_lag_shift_ms": lag_shift_ms,
+        "cross_val_fx_rms_N": cross_fx_rms,
+        "cross_val_fy_rms_N": cross_fy_rms,
+        "issues": issues,
+    }
+
+
+def plot_calibration(
+    pre: dict[str, Any],
+    out_png: str | Path,
+    *,
+    post: dict[str, Any] | None = None,
+    comparison: dict[str, Any] | None = None,
+) -> Path:
+    """Save a crisp 2x2 diagnostic figure of lag alignment, displacement fit, and force cancellation."""
+    out = Path(out_png)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    diag = pre["_diag"]
+    S = np.asarray(pre["S_ms2_per_v"], dtype=np.float64)
+    lag_s = pre["pose_lag_ms"] / 1000.0
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.6))
+    title = f"Accelerometer Calibration — {Path(pre['source_npz']).stem}"
+    if comparison is not None:
+        title += f"  |  Pre vs Post: {comparison['status']} (Δθ={comparison['max_angle_shift_deg']:.2f}°, Δgain={comparison['max_gain_drift_pct']:.1f}%)"
+    fig.suptitle(title, fontsize=12.5, fontweight="bold")
+
+    # Panel 1: Lag sweep curve
+    ax = axes[0, 0]
+    ax.set_title(f"Pose Readback Lag Sweep (Optimal Δt = {pre['pose_lag_ms']} ms, RMS = {pre['pose_fit_rms_mm']:.2f} mm)", fontsize=10, fontweight="bold")
+    ax.plot(diag["lag_curve_ms"], diag["lag_curve_rms"], lw=1.8, color="#2563eb", label="Pre-cal lag RMS")
+    ax.axvline(pre["pose_lag_ms"], color="#dc2626", ls="--", lw=1.2, label=f"Best Δt_pose = {pre['pose_lag_ms']} ms")
+    if post is not None and "_diag" in post:
+        ax.plot(post["_diag"]["lag_curve_ms"], post["_diag"]["lag_curve_rms"], lw=1.4, ls=":", color="#10b981",
+                label=f"Post-cal (Δt = {post['pose_lag_ms']} ms)")
+    ax.set_xlabel("Candidate SDK Pose Readback Lag Δt_pose (ms)")
+    ax.set_ylabel("Displacement Fit RMS (mm)")
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.3)
+
+    # Panel 2: Double-integrated accel vs actual fresh SDK pose polls (concatenated moves)
+    ax = axes[0, 1]
+    ax.set_title("Double-Integrated 1 kHz Accel vs Actual SDK Pose (Lag-Aligned)", fontsize=10, fontweight="bold")
+    offset_s = 0.0
+    for idx_m, md in enumerate(diag["move_data"]):
+        t0 = float(md["t_seg"][0])
+        t_local = (md["t_seg"] - t0) + offset_s
+        pred_mm = (md["d_acc"] @ S.T) * 1000.0
+        t_p_aligned = (md["t_p"] - lag_s - t0) + offset_s
+        dp_mm = md["dp_m"] * 1000.0
+        ax.plot(t_local, pred_mm[:, 1], lw=1.4, color="#10b981", label="∫∫ accel Surge" if idx_m == 0 else None)
+        ax.plot(t_p_aligned, dp_mm[:, 1], "o", ms=2.6, color="#0f172a", alpha=0.7, label="SDK pose Surge" if idx_m == 0 else None)
+        if "sway" in pre["axes_excited"]:
+            ax.plot(t_local, pred_mm[:, 0], lw=1.4, color="#2563eb", label="∫∫ accel Sway" if idx_m == 0 else None)
+            ax.plot(t_p_aligned, dp_mm[:, 0], "^", ms=2.6, color="#ea580c", alpha=0.7, label="SDK pose Sway" if idx_m == 0 else None)
+        offset_s = float(t_local[-1]) + 0.15
+    ax.set_xlabel("Concatenated Calibration Moves (s)")
+    ax.set_ylabel("Relative Displacement (mm)")
+    ax.legend(loc="best", fontsize=7.8, ncol=2)
+    ax.grid(True, alpha=0.3)
+
+    # Panel 3: Unloaded force-plate shear cancellation (Raw vs K_plate compensated)
+    ax = axes[1, 0]
+    fy_st = pre["plate_cancellation"]["Fy_N"]
+    fx_st = pre["plate_cancellation"]["Fx_N"]
+    ax.set_title(
+        f"Unloaded Plate Shear Cancellation (Fy: {fy_st['raw_rms']:.1f}→{fy_st['residual_rms']:.1f} N, "
+        f"Fx: {fx_st['raw_rms']:.1f}→{fx_st['residual_rms']:.1f} N)",
+        fontsize=9.8, fontweight="bold",
+    )
+    Y_tot = diag["Y_tot"]
+    Y_hat = diag["Y_tot_hat"]
+    t_cat = np.arange(len(Y_tot)) / 1000.0
+    ax.plot(t_cat, Y_tot[:, 1], lw=0.9, color="#94a3b8", alpha=0.85, label="Raw Fy_tot (Surge)")
+    ax.plot(t_cat, Y_tot[:, 1] - Y_hat[:, 1], lw=1.0, color="#dc2626", label="Compensated Fy_tot")
+    if "sway" in pre["axes_excited"]:
+        ax.plot(t_cat, Y_tot[:, 0], lw=0.8, color="#cbd5e1", alpha=0.8, label="Raw Fx_tot (Sway)")
+        ax.plot(t_cat, Y_tot[:, 0] - Y_hat[:, 0], lw=0.9, color="#2563eb", alpha=0.85, label="Compensated Fx_tot")
+    ax.axhline(0, color="#475569", lw=0.7)
+    ax.set_xlabel("Concatenated Move Samples (s)")
+    ax.set_ylabel("Shear Force (N)")
+    ax.legend(loc="upper right", fontsize=8)
+    ax.grid(True, alpha=0.3)
+
+    # Panel 4: Calibration Matrix & Pre/Post Summary Box
+    ax = axes[1, 1]
+    ax.axis("off")
+    lines = [
+        "CALIBRATION SUMMARY",
+        f"  Active aux channels : {', '.join(pre['active_aux_channels'])}",
+        f"  Axes excited        : {', '.join(pre['axes_excited'])}",
+        f"  Median Fz (unloaded): {pre['fz_median_N']:.1f} N ({'UNLOADED' if pre['unloaded'] else 'LOADED!'})",
+        f"  Pose readback lag   : {pre['pose_lag_ms']} ms (actuation lag: {pre['cmd_actuation_lag_ms']} ms)",
+        f"  Displacement fit    : RMS = {pre['pose_fit_rms_mm']:.2f} mm, R² = {pre['pose_fit_r2']}",
+        f"  Sensitivity (mV/g)  : {pre['estimated_sens_mv_per_g']}",
+        f"  Apparent plate mass : {pre['apparent_plate_mass_kg']} kg",
+        "",
+        "S_ms2_per_v [ai13, ai14, ai15]:",
+        f"  sway  : {pre['S_ms2_per_v'][0]}",
+        f"  surge : {pre['S_ms2_per_v'][1]}",
+    ]
+    if comparison is not None:
+        lines += [
+            "",
+            f"PRE vs POST MOUNT CHECK: [{comparison['status']}]",
+            f"  Max mount rotation : {comparison['max_angle_shift_deg']:.2f}° ({comparison['angle_shift_deg']})",
+            f"  Max gain drift     : {comparison['max_gain_drift_pct']:.2f}% ({comparison['gain_drift_pct']})",
+            f"  DC shift (mV)      : {comparison['dc_shift_mv']}",
+            f"  Pose lag shift     : {comparison['pose_lag_shift_ms']:+d} ms",
+            f"  Cross-val residual : Fx={comparison['cross_val_fx_rms_N']} N, Fy={comparison['cross_val_fy_rms_N']} N",
+        ]
+        if comparison["issues"]:
+            lines.append("  Issues: " + "; ".join(comparison["issues"]))
+    if pre["warnings"]:
+        lines += ["", "WARNINGS:"]
+        for w in pre["warnings"][:4]:
+            for wl in textwrap.wrap(f"! {w}", width=66, subsequent_indent="  "):
+                lines.append("  " + wl)
+
+    wrapped_lines: list[str] = []
+    for ln in lines:
+        if len(ln) > 70:
+            wrapped_lines.extend(textwrap.wrap(ln, width=70, subsequent_indent="    "))
+        else:
+            wrapped_lines.append(ln)
+
+    ax.text(
+        0.02, 0.98, "\n".join(wrapped_lines),
+        transform=ax.transAxes, va="top", ha="left",
+        fontfamily="monospace", fontsize=8.3, clip_on=True,
+        bbox=dict(boxstyle="round,pad=0.55", facecolor="#f8fafc", edgecolor="#cbd5e1"),
+    )
+
+    fig.subplots_adjust(left=0.06, right=0.98, top=0.90, bottom=0.08, wspace=0.22, hspace=0.30)
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    return out
+
+
+def format_calibration_summary(cal: dict[str, Any], comparison: dict[str, Any] | None = None) -> str:
+    lines = [
+        f"Accelerometer Calibration: {Path(cal['source_npz']).name}",
+        f"  Active channels  : {', '.join(cal['active_aux_channels'])} (axes excited: {', '.join(cal['axes_excited'])})",
+        f"  Moves used       : {cal['n_moves_used']} / {cal['n_moves_total']} | Fz median: {cal['fz_median_N']:.1f} N",
+        f"  Pose readback lag: {cal['pose_lag_ms']} ms (RMS {cal['pose_fit_rms_mm']:.2f} mm, R² {cal['pose_fit_r2']})",
+        f"  Actuation lag    : {cal['cmd_actuation_lag_ms']} ms (cmd -> physical accel)",
+        f"  Sensitivity      : {cal['estimated_sens_mv_per_g']} mV/g | Apparent plate mass: {cal['apparent_plate_mass_kg']} kg",
+        f"  Plate Fx cancel  : {cal['plate_cancellation']['Fx_N']['raw_rms']:.2f} -> {cal['plate_cancellation']['Fx_N']['residual_rms']:.2f} N ({cal['plate_cancellation']['Fx_N']['reduction_pct']:.1f}%)",
+        f"  Plate Fy cancel  : {cal['plate_cancellation']['Fy_N']['raw_rms']:.2f} -> {cal['plate_cancellation']['Fy_N']['residual_rms']:.2f} N ({cal['plate_cancellation']['Fy_N']['reduction_pct']:.1f}%)",
+    ]
+    for w in cal.get("warnings") or ():
+        lines.append(f"  WARNING: {w}")
+    if comparison is not None:
+        lines += [
+            f"Pre vs Post Mount Check: [{comparison['status']}]",
+            f"  Mount rotation   : {comparison['max_angle_shift_deg']:.2f}° ({comparison['angle_shift_deg']})",
+            f"  Gain drift       : {comparison['max_gain_drift_pct']:.2f}% ({comparison['gain_drift_pct']})",
+            f"  DC bias shift    : {comparison['dc_shift_mv']} mV | Pose lag shift: {comparison['pose_lag_shift_ms']:+d} ms",
+            f"  Cross-val cancel : Fx={comparison['cross_val_fx_rms_N']} N, Fy={comparison['cross_val_fy_rms_N']} N",
+        ]
+        for iss in comparison.get("issues") or ():
+            lines.append(f"  ISSUE: {iss}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hexapod-accel-cal",
+        description="Calibrate AI 13-15 accelerometer & unloaded plate inertia from accel_cal_sweep .npz recordings.",
+    )
+    parser.add_argument(
+        "pre_npz",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Pre-experiment unloaded calibration .npz (default: latest .npz in <Documents>/hexapod-data-shortterm/expt)",
+    )
+    parser.add_argument(
+        "--post",
+        type=Path,
+        default=None,
+        help="Optional post-experiment unloaded calibration .npz to verify mount stability (angle/gain/residual drift)",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output accel_cal.json path (default: accel_cal.json alongside pre_npz)",
+    )
+    parser.add_argument(
+        "--png",
+        type=Path,
+        default=None,
+        help="Output diagnostic PNG path (default: accel_cal_report.png alongside --out)",
+    )
+    parser.add_argument("--no-plot", action="store_true", help="Skip saving diagnostic PNG")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    target = args.pre_npz
+    if target is None:
+        target = review.find_default_session_path()
+        if target is None:
+            parser.error(f"No .npz given and none found in {protocol.default_data_dir() / 'expt'}")
+
+    pre = calibrate_from_npz(target)
+    post = calibrate_from_npz(args.post) if args.post is not None else None
+    comp = compare_calibrations(pre, post) if post is not None else None
+
+    out_json = args.out if args.out is not None else (Path(pre["source_npz"]).parent / "accel_cal.json")
+    payload = strip_cal_diagnostics(pre)
+    if post is not None and comp is not None:
+        payload["post_calibration"] = strip_cal_diagnostics(post)
+        payload["pre_vs_post"] = comp
+    save_calibration_json(payload, out_json)
+
+    print(format_calibration_summary(pre, comp))
+    print(f"Saved calibration JSON: {out_json}")
+    if not args.no_plot:
+        out_png = args.png if args.png is not None else out_json.with_name("accel_cal_report.png")
+        plot_calibration(pre, out_png, post=post, comparison=comp)
+        print(f"Saved diagnostic PNG  : {out_png}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

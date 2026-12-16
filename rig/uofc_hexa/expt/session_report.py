@@ -801,6 +801,8 @@ def _plot_inertial(res: dict[str, Any], out_png: Path) -> Path | None:
             fontsize=10, fontweight="bold",
         )
         ax.plot(t_ep, comp["m_fy"], lw=1.1, color="#94a3b8", alpha=0.85, label="Raw Fy_tot")
+        if comp.get("fy_cal") is not None:
+            ax.plot(t_ep, comp["fy_cal"], lw=2.0, color="#7c3aed", label="Fy − calibrated K_plate (unloaded cal)")
         ax.plot(t_ep, comp["fy_early"], lw=1.8, color="#f97316", label="Fy − early-onset accel (keeps human recovery)")
         ax.plot(t_ep, comp["fy_full"], lw=1.4, color="#10b981", label="Fy − full-move OLS")
         ax.plot(t_ep, comp["fy_norm"], lw=1.1, ls="--", color="#2563eb", label="Fy − signed horiz norm")
@@ -828,12 +830,30 @@ def _fmt_num(val: float, fmt: str = ".1f", suffix: str = "") -> str:
 def generate_html_report(
     npz_path: str | Path,
     out_dir: str | Path | None = None,
+    *,
+    cal_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run full analysis, save PNG figures, and write a self-contained HTML report.
 
+    If `cal_path` is provided (or `accel_cal.json` sits next to `npz_path`), overlays the exact
+    unloaded calibrated `K_plate` inertial subtraction on `04_inertial_compensation.png`.
     Returns dict with keys: `html_path`, `out_dir`, `figures` (list[Path]), `analysis`.
     """
     res = analyze_session(npz_path)
+    # Optional unloaded accel_cal.json overlay
+    resolved_cal = Path(cal_path).expanduser() if cal_path is not None else (res["path"].parent / "accel_cal.json")
+    if resolved_cal.is_file() and res["inertial"].get("available") and res["inertial"].get("comp"):
+        try:
+            from uofc_hexa.expt import accel_cal
+            cal_obj = accel_cal.load_calibration_json(resolved_cal)
+            K_tot = np.asarray(cal_obj["K_total"], dtype=np.float64)
+            comp = res["inertial"]["comp"]
+            ai_stack = np.column_stack([comp["m_ai"][ch] for ch in accel_cal.AUX_CHANNELS])
+            fy_art = ai_stack @ K_tot[1]
+            comp["fy_cal"] = comp["m_fy"] - fy_art
+            res["accel_cal_used"] = str(resolved_cal)
+        except Exception:
+            pass
     target_dir = Path(out_dir).expanduser() if out_dir is not None else (res["path"].parent / f"{res['stem']}_report")
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1154,6 +1174,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory to save PNG figures and HTML report (default: <npz_dir>/<stem>_report/)",
     )
     parser.add_argument(
+        "--cal",
+        type=Path,
+        default=None,
+        help="Optional unloaded accel_cal.json path (auto-detected alongside .npz if omitted)",
+    )
+    parser.add_argument(
         "--open",
         action="store_true",
         help="Open the generated HTML report in the default web browser",
@@ -1176,7 +1202,7 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(f"No .npz files found in directory: {target}")
         target = found
 
-    out = generate_html_report(target, out_dir=args.out_dir)
+    out = generate_html_report(target, out_dir=args.out_dir, cal_path=args.cal)
     print(f"HTML report : {out['html_path']}")
     for fp in out["figures"]:
         print(f"  Figure    : {fp}")

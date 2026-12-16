@@ -1,0 +1,80 @@
+{
+  "name": "accel_cal_sweep",
+  "description": "Unloaded 2-axis, 2-speed accelerometer & plate-inertia calibration sweep (~25 s). Run with force plates EMPTY before and after an experiment, then analyze with: uv run hexapod-accel-cal pre.npz --post post.npz",
+  "defaults": {
+    "random_s": 0.6,
+    "peak_speed_mm_s": 180.0,
+    "thresh_seconds_cop_stable": 0.5,
+    "cop_radius_mm": 50.0,
+    "cop_sd_mm": 20.0,
+    "max_wait_s": 1.2,
+    "beeps": 0,
+    "grade_feedback": false
+  },
+  "trials": [
+    {
+      "axis": "surge",
+      "distance_mm": 60.0,
+      "peak_speed_mm_s": 180.0,
+      "block": "SurgeCal",
+      "trial_type": "cal_surge_pos_med",
+      "label": "Cal Surge +60 mm (180 mm/s)"
+    },
+    {
+      "axis": "surge",
+      "distance_mm": -60.0,
+      "peak_speed_mm_s": 180.0,
+      "block": "SurgeCal",
+      "trial_type": "cal_surge_neg_med",
+      "label": "Cal Surge -60 mm (180 mm/s)"
+    },
+    {
+      "axis": "surge",
+      "distance_mm": 60.0,
+      "peak_speed_mm_s": 320.0,
+      "block": "SurgeCal",
+      "trial_type": "cal_surge_pos_fast",
+      "label": "Cal Surge +60 mm (320 mm/s)"
+    },
+    {
+      "axis": "surge",
+      "distance_mm": -60.0,
+      "peak_speed_mm_s": 320.0,
+      "block": "SurgeCal",
+      "trial_type": "cal_surge_neg_fast",
+      "label": "Cal Surge -60 mm (320 mm/s)"
+    },
+    {
+      "axis": "sway",
+      "distance_mm": 60.0,
+      "peak_speed_mm_s": 180.0,
+      "block": "SwayCal",
+      "trial_type": "cal_sway_pos_med",
+      "label": "Cal Sway +60 mm (180 mm/s)"
+    },
+    {
+      "axis": "sway",
+      "distance_mm": -60.0,
+      "peak_speed_mm_s": 180.0,
+      "block": "SwayCal",
+      "trial_type": "cal_sway_neg_med",
+      "label": "Cal Sway -60 mm (180 mm/s)"
+    },
+    {
+      "axis": "sway",
+      "distance_mm": 60.0,
+      "peak_speed_mm_s": 320.0,
+      "block": "SwayCal",
+      "trial_type": "cal_sway_pos_fast",
+      "label": "Cal Sway +60 mm (320 mm/s)"
+    },
+    {
+      "axis": "sway",
+      "distance_mm": -60.0,
+      "peak_speed_mm_s": 320.0,
+      "block": "SwayCal",
+      "trial_type": "cal_sway_neg_fast",
+      "label": "Cal Sway -60 mm (320 mm/s)"
+    }
+  ]
+}

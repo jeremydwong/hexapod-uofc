@@ -291,8 +291,20 @@ Generate standalone figures (overview, trial-aligned tracking/forces/CoP, packet
 # Latest session across <Documents>/hexapod-data-shortterm/expt (incl. date/subject subfolders):
 uv run hexapod-expt-report --open
 
-# Specific .npz session into a chosen folder:
+# Specific .npz session into a chosen folder (auto-overlays accel_cal.json if present alongside .npz):
 uv run hexapod-expt-report path/to/session.npz --out-dir path/to/report --open
+```
+
+### Pre- & Post-Experiment Accelerometer Calibration (`hexapod-accel-cal`)
+
+Run `experiments/accel_cal_sweep.json` (~25 s, **plates empty**) before and after an experiment to calibrate `ai13–ai15` → platform acceleration (`m/s²`), measure exact SDK pose lag (`Δt_pose`), fit pure unloaded plate inertia (`K_plate`), and verify the sensor did not shift or rotate during the session:
+
+```bash
+# 1. Pre-experiment calibration (saves accel_cal.json + accel_cal_report.png alongside the .npz):
+uv run hexapod-accel-cal path/to/accel_cal_sweep_pre.npz
+
+# 2. Pre vs. post mount-stability check (angle shift, gain drift, cross-validated force cancellation):
+uv run hexapod-accel-cal path/to/accel_cal_sweep_pre.npz --post path/to/accel_cal_sweep_post.npz
 ```
 
 ### Exporting to flat CSV (for MATLAB / R / Excel)
