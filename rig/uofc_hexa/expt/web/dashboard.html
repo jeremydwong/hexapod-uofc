@@ -300,12 +300,20 @@
         <label class="scope-ch"><i class="sw sw-solid" style="border-color:#e879f9"></i><select id="scope-ch-3" class="scope-select"></select></label>
       </div>
       <div class="scope-controls">
-        <select id="scope-ylim" class="scope-select scope-ylim" title="Y-axis scaling">
-          <option value="auto">Y: Auto</option>
-          <option value="0,5.5">Y: 0..5.5 V (TTL)</option>
-          <option value="-5.2,5.2">Y: ±5.2 V (IO324)</option>
-          <option value="-0.2,2.2">Y: 0..2.2 V (ADXL354)</option>
+        <select id="scope-ylim" class="scope-select scope-ylim" title="Quick Y-axis scale presets (holds fixed scale)">
+          <option value="-5.2,5.2" selected>±5.2 V (IO324)</option>
+          <option value="0,5.5">0..5.5 V (TTL)</option>
+          <option value="-0.2,2.2">0..2.2 V (ADXL354)</option>
+          <option value="custom">Custom Y</option>
+          <option value="auto">Continuous Auto</option>
         </select>
+        <label class="scope-y-pair" title="Manual fixed Y-axis bottom and top limits">
+          <span class="scope-y-lbl">Y</span>
+          <input id="scope-ymin" class="scope-y-inp" type="number" step="any" value="-5.2" aria-label="Scope Y min">
+          <span class="scope-y-sep">..</span>
+          <input id="scope-ymax" class="scope-y-inp" type="number" step="any" value="5.2" aria-label="Scope Y max">
+        </label>
+        <button id="btn-scope-autoscale" class="btn-mini btn-scope-auto" type="button" title="Snap Y min/max once to fit all active traces, then hold fixed">Autoscale</button>
         <button id="btn-scope-clear" class="btn-mini" type="button" title="Clear custom Python scope circular buffers">Clear</button>
         <button id="btn-scope-close" class="btn-mini" type="button" title="Hide Scope panel (zero overhead when closed)">&times;</button>
       </div>

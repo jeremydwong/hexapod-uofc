@@ -139,6 +139,9 @@
       document.getElementById("scope-ch-3"),
     ],
     scopeYlim: document.getElementById("scope-ylim"),
+    scopeYmin: document.getElementById("scope-ymin"),
+    scopeYmax: document.getElementById("scope-ymax"),
+    btnScopeAutoscale: document.getElementById("btn-scope-autoscale"),
     btnScopeClear: document.getElementById("btn-scope-clear"),
     btnScopeClose: document.getElementById("btn-scope-close"),
     scopeReadouts: document.getElementById("scope-readouts"),
@@ -163,6 +166,9 @@
   let scopeOpen = false;
   let scopeSelected = SCOPE_DEFAULTS.slice();
   let scopeCatalogVer = -1;
+  let scopeYMin = -5.2;
+  let scopeYMax = 5.2;
+  let scopeContinuousAuto = false;
   let metaDebounceTimer = null;
 
   let frameCount = 0;
@@ -1151,6 +1157,78 @@
 
   // ==================== Optional Live Signal Scope Plot ====================
 
+  function fmtScopeBound(v) {
+    if (!Number.isFinite(v)) return "";
+    const absV = Math.abs(v);
+    const dec = absV >= 100 ? 1 : (absV >= 10 ? 2 : 3);
+    return String(Number(v.toFixed(dec)));
+  }
+
+  function computeScopeAutoRange(traces) {
+    if (!Array.isArray(traces) || traces.length === 0) return null;
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let k = 0; k < traces.length; k++) {
+      const arr = traces[k].v || [];
+      for (let i = 0; i < arr.length; i++) {
+        const v = arr[i];
+        if (isFiniteNum(v)) {
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      }
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+    const rawSpan = hi - lo;
+    const span = rawSpan > 1e-6 ? rawSpan : Math.max(0.2, Math.abs(hi) * 0.1);
+    const pad = span * 0.14;
+    return [lo - pad, hi + pad];
+  }
+
+  function syncScopeYInputs(lo, hi) {
+    if (dom.scopeYmin && document.activeElement !== dom.scopeYmin) {
+      dom.scopeYmin.value = fmtScopeBound(lo);
+    }
+    if (dom.scopeYmax && document.activeElement !== dom.scopeYmax) {
+      dom.scopeYmax.value = fmtScopeBound(hi);
+    }
+  }
+
+  function setScopeFixedYRange(lo, hi, presetVal) {
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return false;
+    scopeYMin = lo;
+    scopeYMax = hi;
+    scopeContinuousAuto = false;
+    syncScopeYInputs(lo, hi);
+    if (dom.scopeYlim && presetVal) {
+      dom.scopeYlim.value = presetVal;
+    }
+    chartsDirty = true;
+    return true;
+  }
+
+  function applyScopeManualInputs() {
+    if (!dom.scopeYmin || !dom.scopeYmax) return;
+    const lo = Number(dom.scopeYmin.value);
+    const hi = Number(dom.scopeYmax.value);
+    if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+      scopeYMin = lo;
+      scopeYMax = hi;
+      scopeContinuousAuto = false;
+      if (dom.scopeYlim) dom.scopeYlim.value = "custom";
+      chartsDirty = true;
+    }
+  }
+
+  function autoscaleScopeOnce() {
+    const traces = (lastScope && Array.isArray(lastScope.traces)) ? lastScope.traces : [];
+    const fit = computeScopeAutoRange(traces);
+    if (!fit) return;
+    setScopeFixedYRange(fit[0], fit[1], "custom");
+    if (dom.scopeYmin) dom.scopeYmin.value = fmtScopeBound(fit[0]);
+    if (dom.scopeYmax) dom.scopeYmax.value = fmtScopeBound(fit[1]);
+  }
+
   class ScopePlot {
     constructor(canvasEl) {
       this.surface = new HiDPICanvas(canvasEl, () => { chartsDirty = true; });
@@ -1173,36 +1251,23 @@
         ? scopeData.window_s
         : (geom.window_s || 20.0);
 
-      // Compute Y limits (auto or fixed preset)
-      let yLo = -1.0;
-      let yHi = 5.5;
-      const preset = dom.scopeYlim ? dom.scopeYlim.value : "auto";
+      // Compute Y limits (fixed by default; optional Continuous Auto mode)
+      let yLo = scopeYMin;
+      let yHi = scopeYMax;
       const traces = (scopeData && Array.isArray(scopeData.traces)) ? scopeData.traces : [];
-      if (preset && preset !== "auto") {
-        const parts = preset.split(",").map(Number);
-        if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > parts[0]) {
-          yLo = parts[0];
-          yHi = parts[1];
+      if (scopeContinuousAuto) {
+        const fit = computeScopeAutoRange(traces);
+        if (fit) {
+          yLo = fit[0];
+          yHi = fit[1];
+          scopeYMin = yLo;
+          scopeYMax = yHi;
+          syncScopeYInputs(yLo, yHi);
         }
-      } else {
-        let lo = Infinity;
-        let hi = -Infinity;
-        for (let k = 0; k < traces.length; k++) {
-          const arr = traces[k].v || [];
-          for (let i = 0; i < arr.length; i++) {
-            const v = arr[i];
-            if (isFiniteNum(v)) {
-              if (v < lo) lo = v;
-              if (v > hi) hi = v;
-            }
-          }
-        }
-        if (Number.isFinite(lo) && Number.isFinite(hi)) {
-          const span = Math.max(hi - lo, 0.2);
-          const pad = span * 0.14;
-          yLo = lo - pad;
-          yHi = hi + pad;
-        }
+      }
+      if (!Number.isFinite(yLo) || !Number.isFinite(yHi) || yHi <= yLo) {
+        yLo = -5.2;
+        yHi = 5.2;
       }
 
       const px = (tRel) => padL + ((tRel + winS) / winS) * plotW;
@@ -1980,8 +2045,35 @@
     dom.btnScopeClear.blur();
   });
   dom.scopeYlim.addEventListener("change", () => {
-    chartsDirty = true;
+    const val = dom.scopeYlim.value;
+    if (val === "auto") {
+      scopeContinuousAuto = true;
+      chartsDirty = true;
+    } else if (val === "custom") {
+      scopeContinuousAuto = false;
+      applyScopeManualInputs();
+    } else {
+      const parts = val.split(",").map(Number);
+      if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > parts[0]) {
+        setScopeFixedYRange(parts[0], parts[1], val);
+      }
+    }
     dom.scopeYlim.blur();
+  });
+  if (dom.btnScopeAutoscale) {
+    dom.btnScopeAutoscale.addEventListener("click", () => {
+      flashButton(dom.btnScopeAutoscale);
+      autoscaleScopeOnce();
+      dom.btnScopeAutoscale.blur();
+    });
+  }
+  [dom.scopeYmin, dom.scopeYmax].forEach((inp) => {
+    if (!inp) return;
+    inp.addEventListener("input", applyScopeManualInputs);
+    inp.addEventListener("change", () => {
+      applyScopeManualInputs();
+      inp.blur();
+    });
   });
   dom.scopeSelects.forEach((sel, idx) => {
     if (!sel) return;

@@ -1044,7 +1044,46 @@ body {
 }
 
 .scope-ylim {
-  max-width: 150px;
+  max-width: 132px;
+}
+
+.scope-y-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.scope-y-lbl,
+.scope-y-sep {
+  user-select: none;
+}
+
+.scope-y-inp {
+  width: 56px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background: #141e2b;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-align: right;
+  user-select: text;
+  outline: none;
+}
+
+.scope-y-inp:focus {
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.30);
+}
+
+.btn-scope-auto {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
 }
 
 .scope-controls {
