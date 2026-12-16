@@ -138,6 +138,12 @@
       document.getElementById("scope-ch-2"),
       document.getElementById("scope-ch-3"),
     ],
+    scopeColors: [
+      document.getElementById("scope-col-0"),
+      document.getElementById("scope-col-1"),
+      document.getElementById("scope-col-2"),
+      document.getElementById("scope-col-3"),
+    ],
     scopeYlim: document.getElementById("scope-ylim"),
     scopeYmin: document.getElementById("scope-ymin"),
     scopeYmax: document.getElementById("scope-ymax"),
@@ -165,6 +171,18 @@
 
   let scopeOpen = false;
   let scopeSelected = SCOPE_DEFAULTS.slice();
+  let scopeColors = SCOPE_COLORS.slice();
+  try {
+    const savedCols = JSON.parse(localStorage.getItem("hexapod_scope_colors") || "null");
+    if (Array.isArray(savedCols) && savedCols.length === SCOPE_COLORS.length) {
+      for (let i = 0; i < SCOPE_COLORS.length; i++) {
+        if (typeof savedCols[i] === "string" && /^#[0-9a-fA-F]{6}$/.test(savedCols[i])) {
+          scopeColors[i] = savedCols[i];
+          if (dom.scopeColors[i]) dom.scopeColors[i].value = savedCols[i];
+        }
+      }
+    }
+  } catch (_err) { /* ignore storage restrictions */ }
   let scopeCatalogVer = -1;
   let scopeYMin = -5.2;
   let scopeYMax = 5.2;
@@ -1331,9 +1349,11 @@
           const vs = tr.v || [];
           const n = Math.min(ts.length, vs.length);
           const slotIdx = scopeSelected.indexOf(tr.id);
-          const col = SCOPE_COLORS[(slotIdx >= 0 ? slotIdx : k) % SCOPE_COLORS.length];
+          const col = scopeColors[(slotIdx >= 0 ? slotIdx : k) % scopeColors.length];
           ctx.strokeStyle = col;
-          ctx.lineWidth = 1.6;
+          ctx.lineWidth = 3.2;
+          ctx.lineJoin = "round";
+          ctx.lineCap = "round";
           ctx.beginPath();
           let pen = false;
           for (let i = 0; i < n; i++) {
@@ -1582,6 +1602,12 @@
     ws.send(JSON.stringify({ cmd: "scope_set", channels: active }));
   }
 
+  function fmtMonoNum2(v) {
+    if (!isFiniteNum(v)) return "   -- ";
+    const s = (v >= 0 ? "+" : "") + v.toFixed(2);
+    return s.length < 6 ? " ".repeat(6 - s.length) + s : s;
+  }
+
   function updateScopeReadouts(scopeData) {
     if (!dom.scopeReadouts || !scopeOpen) return;
     const traces = (scopeData && Array.isArray(scopeData.traces)) ? scopeData.traces : [];
@@ -1589,21 +1615,31 @@
       dom.scopeReadouts.innerHTML = "<span style='color:#64748b'>No channels active</span>";
       return;
     }
-    const parts = [];
+    const byId = new Map();
     for (let i = 0; i < traces.length; i++) {
-      const tr = traces[i];
-      const slotIdx = scopeSelected.indexOf(tr.id);
-      const col = SCOPE_COLORS[(slotIdx >= 0 ? slotIdx : i) % SCOPE_COLORS.length];
-      const unit = tr.unit ? " " + tr.unit : "";
-      const valStr = isFiniteNum(tr.last)
-        ? tr.last.toFixed(3) + unit + " [" + (isFiniteNum(tr.min) ? tr.min.toFixed(2) : "--") + ".." + (isFiniteNum(tr.max) ? tr.max.toFixed(2) : "--") + "]"
-        : "--";
-      parts.push(
-        "<span class='scope-ro-item'><i class='sw sw-solid' style='border-color:" + col + "'></i>" +
-        "<strong style='color:" + col + "'>" + tr.id + "</strong> " + valStr + "</span>"
-      );
+      byId.set(traces[i].id, traces[i]);
     }
-    dom.scopeReadouts.innerHTML = parts.join("");
+    const slots = ["", "", "", ""];
+    for (let slotIdx = 0; slotIdx < 4; slotIdx++) {
+      const chId = scopeSelected[slotIdx];
+      const tr = chId ? byId.get(chId) : null;
+      if (!tr) {
+        slots[slotIdx] = "<span class='scope-ro-item'></span>";
+        continue;
+      }
+      const col = scopeColors[slotIdx % scopeColors.length];
+      const unit = tr.unit ? " " + tr.unit : "";
+      const curStr = fmtMonoNum2(tr.last) + unit;
+      const rngStr = "[" + fmtMonoNum2(tr.min) + ".." + fmtMonoNum2(tr.max) + "]";
+      slots[slotIdx] =
+        "<span class='scope-ro-item'>" +
+        "<i class='scope-ro-sw' style='border-color:" + col + "'></i>" +
+        "<strong style='color:" + col + "'>" + tr.id + "</strong> " +
+        "<span class='scope-ro-val'>" + curStr + "</span> " +
+        "<span class='scope-ro-range'>" + rngStr + "</span>" +
+        "</span>";
+    }
+    dom.scopeReadouts.innerHTML = slots.join("");
   }
 
   function setScopeOpen(open) {
@@ -2083,6 +2119,17 @@
       chartsDirty = true;
       sel.blur();
     });
+  });
+  dom.scopeColors.forEach((inp, idx) => {
+    if (!inp) return;
+    const onColor = () => {
+      scopeColors[idx] = inp.value;
+      try { localStorage.setItem("hexapod_scope_colors", JSON.stringify(scopeColors)); } catch (_err) { /* ignore */ }
+      if (lastScope) updateScopeReadouts(lastScope);
+      chartsDirty = true;
+    };
+    inp.addEventListener("input", onColor);
+    inp.addEventListener("change", () => { onColor(); inp.blur(); });
   });
 
   window.addEventListener("keydown", (ev) => {
