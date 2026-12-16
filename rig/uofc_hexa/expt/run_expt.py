@@ -853,9 +853,15 @@ class Session:
                 existing = accel_cal.find_calibration_jsons(target_dir)
                 comp = None
                 pre_path = None
-                if existing:
+                with self._cal_lock:
+                    session_first = Path(self.accel_cal_files[0]) if self.accel_cal_files else None
+                if session_first is not None and session_first.is_file():
+                    pre_path = session_first
+                elif existing:
+                    # Compare against the newest prior calibration in this folder (not a stale file from an earlier setup)
+                    pre_path = existing[-1]
+                if pre_path is not None:
                     try:
-                        pre_path = existing[0]
                         pre = accel_cal.load_calibration_json(pre_path)
                         comp = accel_cal.compare_calibrations(pre, cal)
                     except Exception as exc:
@@ -1093,6 +1099,8 @@ class Session:
         self._pause_dropped_in_return = False
         self._reset_full_on_idle = False
         self._stopped_mid_trial = False
+        self._cal_sweep_start_sg_t = None
+        self._cal_sweep_done_handled = False
         self._begin_segment()
         self.cmd.start_flag, self.started, self.done_at = True, True, None
         print("Resume sent" if resuming else "Start sent")
@@ -2063,8 +2071,9 @@ def main(argv: list[str] | None = None):
                     t_now = float(s_now.t)
                     gate_exp = 5.0 if int(s_now.state) in _ACTIVE_TTL_STATES else 0.0
                     scope_reg.push("dac1_expected_v", t_now, gate_exp)
-                    if relay_view is not None and relay_view.pose is not None:
-                        act_surge = float(relay_view.pose[0][1])
+                    pose_now = relay_view.pose if relay_view is not None else None
+                    if pose_now is not None:
+                        act_surge = float(pose_now[0][1])
                         scope_reg.push("pose_err_surge_mm", t_now, act_surge - float(s_now.sp_surge))
                     cx, cy = float(s_now.cop_x), float(s_now.cop_y)
                     if math.isfinite(cx) and math.isfinite(cy):

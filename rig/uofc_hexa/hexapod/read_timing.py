@@ -60,7 +60,12 @@ def run_rate(
         for k in range(n_target):
             if k > 0:
                 next_t += period
-                rt_os.precise_sleep_until(next_t, spin_s=min(0.0005, period * 0.25), clock=time.perf_counter)
+                now_pre = time.perf_counter()
+                if next_t > now_pre:
+                    rt_os.precise_sleep_until(next_t, spin_s=min(0.0005, period * 0.25), clock=time.perf_counter)
+                else:
+                    # Resync schedule when a blocking call exceeds period so we don't accumulate debt
+                    next_t = now_pre
 
             c0 = time.perf_counter()
             if paused_send and parked_cmd is not None:
@@ -102,7 +107,9 @@ def run_rate(
             rows.append((rate_hz, k, t_stamp[k], call_ms[k], err, *cur))
 
     dts_ms = np.diff(t_stamp) * 1000.0
-    stall_thr_ms = max(20.0, 2.0 * period * 1000.0)
+    period_ms = period * 1000.0
+    overrun_thr_ms = max(period_ms * 1.5, period_ms + 0.5)
+    stall_thr_ms = max(20.0, 2.0 * period_ms)
     span = float(t_stamp[-1] - t_stamp[0])
     achieved_hz = (len(t_stamp) - 1) / span if span > 0 else 0.0
     n_err = int(np.sum(errors != 0))
@@ -117,6 +124,8 @@ def run_rate(
         "call_p50_ms": float(np.percentile(call_ms, 50)),
         "call_p99_ms": float(np.percentile(call_ms, 99)),
         "call_max_ms": float(np.max(call_ms)),
+        "overruns": int(np.sum(dts_ms > overrun_thr_ms)),
+        "overrun_thr_ms": overrun_thr_ms,
         "stalls": int(np.sum(dts_ms > stall_thr_ms)),
         "stall_thr_ms": stall_thr_ms,
         "read_errors": n_err,
@@ -170,9 +179,9 @@ def main() -> None:
         print(f"Initial pose: {np.round(parked, 2)} mm, rpy {np.round(np.rad2deg(rpy), 3)} deg, {lm.format_state(state)}")
         print(
             f"{'Target':>8} {'Actual':>8} | {'dt p50':>7} {'dt p95':>7} {'dt p99':>7} {'dt max':>7} | "
-            f"{'call p50':>8} {'call max':>8} | {'stalls':>6} {'rd_err':>6} {'snd_err':>7}"
+            f"{'call p50':>8} {'call max':>8} | {'ovrrun':>6} {'stalls':>6} {'rd_err':>6} {'snd_err':>7} {'chg':>5}"
         )
-        print("-" * 102)
+        print("-" * 116)
         for r in rates:
             s, rows = run_rate(
                 device,
@@ -190,7 +199,7 @@ def main() -> None:
                 f"{s['target_hz']:6.0f}Hz {s['achieved_hz']:6.1f}Hz | "
                 f"{s['dt_p50_ms']:5.2f}ms {s['dt_p95_ms']:5.2f}ms {s['dt_p99_ms']:5.2f}ms {s['dt_max_ms']:5.2f}ms | "
                 f"{s['call_p50_ms']:6.3f}ms {s['call_max_ms']:6.3f}ms | "
-                f"{s['stalls']:6d} {err_str:>6} {s['send_errors']:7d}"
+                f"{s['overruns']:6d} {s['stalls']:6d} {err_str:>6} {s['send_errors']:7d} {s['pose_changes']:5d}"
             )
     finally:
         device.close()

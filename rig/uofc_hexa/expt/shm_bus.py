@@ -19,6 +19,7 @@ import secrets
 import struct
 import sys
 import tempfile
+import time
 
 import numpy as np
 
@@ -454,11 +455,13 @@ class ShmBus:
     def read_state_raw(self, max_retries: int = 64) -> tuple[bytes, tuple] | None:
         """Lock-free consistent snapshot -> (raw_312_bytes, meta_tuple) or None if never written."""
         buf = self._shm.buf
-        for _ in range(max_retries):
+        for attempt in range(max_retries):
             s1 = int(self._state_seq[0])
             if s1 == 0:
                 return None
             if s1 & 1:
+                if attempt >= 8:
+                    time.sleep(0.0)
                 continue
             blob = bytes(buf[STATE_RAW_OFF:STATE_META_END])
             s2 = int(self._state_seq[0])
@@ -593,11 +596,13 @@ class ShmBus:
     def read_relay(self, max_retries: int = 64) -> dict | None:
         """Lock-free consistent read of the latest relay slot as a dict, or None if unwritten."""
         buf = self._shm.buf
-        for _ in range(max_retries):
+        for attempt in range(max_retries):
             s1 = int(self._relay_seq[0])
             if s1 == 0:
                 return None
             if s1 & 1:
+                if attempt >= 8:
+                    time.sleep(0.0)
                 continue
             blob = bytes(buf[RELAY_PAYLOAD_OFF:RELAY_PAYLOAD_END])
             s2 = int(self._relay_seq[0])
@@ -642,9 +647,17 @@ class ShmReceiverView:
         self._bus = bus
         self.port = int(port)
         self.sock = _SockProxy(self.port)
+        self._last_snap_meta: dict | None = None
+        self._last_snap_full: dict | None = None
 
     def _snap(self, unpack_state: bool = False) -> dict | None:
-        return self._bus.read_state(unpack_state=unpack_state)
+        snap = self._bus.read_state(unpack_state=unpack_state)
+        if snap is not None:
+            self._last_snap_meta = snap
+            if unpack_state:
+                self._last_snap_full = snap
+            return snap
+        return self._last_snap_full if unpack_state else (self._last_snap_meta or self._last_snap_full)
 
     @property
     def last(self) -> packet.State | None:
@@ -708,50 +721,55 @@ class ShmPoseView:
 
     def __init__(self, bus: ShmBus):
         self._bus = bus
+        self._last_snap: dict | None = None
 
     def snapshot(self) -> dict | None:
-        return self._bus.read_relay()
+        snap = self._bus.read_relay()
+        if snap is not None:
+            self._last_snap = snap
+            return snap
+        return self._last_snap
 
     @property
     def pose(self) -> tuple[np.ndarray, np.ndarray, int] | None:
-        snap = self._bus.read_relay()
+        snap = self.snapshot()
         if snap is None or not snap["has_pose"]:
             return None
         return (snap["act_xyz"], snap["act_rpy"], snap["dev_state"])
 
     @property
     def ready(self) -> bool:
-        snap = self._bus.read_relay()
+        snap = self.snapshot()
         return False if snap is None else snap["ready"]
 
     @property
     def fault(self) -> str | None:
-        snap = self._bus.read_relay()
+        snap = self.snapshot()
         return None if snap is None else snap["fault_msg"]
 
     @property
     def blind(self) -> str | None:
-        snap = self._bus.read_relay()
+        snap = self.snapshot()
         return None if snap is None else snap["blind_msg"]
 
     @property
     def stalls(self) -> int:
-        snap = self._bus.read_relay()
+        snap = self.snapshot()
         return 0 if snap is None else snap["stalls"]
 
     @property
     def rate_hz(self) -> float:
-        snap = self._bus.read_relay()
+        snap = self.snapshot()
         return 0.0 if snap is None else snap["rate_hz"]
 
     @property
     def max_dt_ms(self) -> float:
-        snap = self._bus.read_relay()
+        snap = self.snapshot()
         return 0.0 if snap is None else snap["max_dt_ms"]
 
     @property
     def read_failures(self) -> int:
-        snap = self._bus.read_relay()
+        snap = self.snapshot()
         return 0 if snap is None else snap["read_failures"]
 
     def request_wake(self) -> int:
@@ -792,7 +810,7 @@ class ShmPoseView:
 
     @property
     def alive(self) -> bool:
-        snap = self._bus.read_relay()
+        snap = self.snapshot()
         return False if snap is None else snap["relay_alive"]
 
 

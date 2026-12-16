@@ -397,6 +397,19 @@ def calibrate_from_arrays(
     if not move_data:
         raise ValueError("Could not align any move segments with hexapod pose readbacks.")
 
+    # When 3 axes are active on a horizontal sweep, exclude an orthogonal vertical (Z) axis
+    # whose double-integrated horizontal energy is tiny (<5% of dominant axis) so its noise
+    # cannot corrupt S_ms2_per_v or trigger false pre/post mount-rotation angles.
+    s_fit_cols = active_cols
+    if len(active_cols) >= 3:
+        d_stack = np.vstack([md["d_acc"][:, active_cols] for md in move_data])
+        col_energy = np.sum(d_stack**2, axis=0)
+        max_e = float(np.max(col_energy)) if len(col_energy) else 0.0
+        if max_e > 0.0:
+            strong = active_cols[col_energy >= 0.05 * max_e]
+            if len(strong) >= 2:
+                s_fit_cols = strong
+
     def _fit_for_lag(lag_ms: float) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
         lag_s = lag_ms / 1000.0
         X_rows = []
@@ -407,19 +420,19 @@ def calibrate_from_arrays(
             # Evaluate D_acc at physical time t_q = t_pose - lag
             cols_interp = np.column_stack([
                 np.interp(t_q, t_seg, md["d_acc"][:, c], left=0.0, right=md["d_acc"][-1, c])
-                for c in active_cols
+                for c in s_fit_cols
             ])
             X_rows.append(cols_interp)
             Y_rows.append(md["dp_m"])
         X = np.vstack(X_rows)
         Y = np.vstack(Y_rows)
-        # Solve X @ W ≈ Y  (W has shape (n_active, 2))
+        # Solve X @ W ≈ Y  (W has shape (len(s_fit_cols), 2))
         W, *_ = np.linalg.lstsq(X, Y, rcond=None)
         Y_hat = X @ W
         err_mm = (Y - Y_hat) * 1000.0
         rms_mm = float(np.sqrt(np.mean(err_mm**2)))
         S = np.zeros((2, 3), dtype=np.float64)
-        S[:, active_cols] = W.T  # rows: [sway, surge], cols: [ai13, ai14, ai15]
+        S[:, s_fit_cols] = W.T  # rows: [sway, surge], cols: [ai13, ai14, ai15]
         return rms_mm, S, Y * 1000.0, Y_hat * 1000.0
 
     # Coarse 2 ms scan then fine 1 ms scan over [0, max_lag_ms]
