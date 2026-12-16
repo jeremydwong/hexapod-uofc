@@ -1597,8 +1597,13 @@
   }
 
   function sendScopeSelection() {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const active = scopeOpen ? scopeSelected.filter((id) => Boolean(id)) : [];
+    if (!active.length) {
+      lastScope = null;
+      if (scopeOpen) updateScopeReadouts(null);
+      chartsDirty = true;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({ cmd: "scope_set", channels: active }));
   }
 
@@ -2282,7 +2287,7 @@
       if (msg.scene !== undefined) lastScene = msg.scene;
       if (msg.summary !== undefined) lastSummary = msg.summary;
       if (msg.history !== undefined && msg.history !== null) lastHistory = msg.history;
-      if (msg.scope !== undefined) {
+      if (msg.scope !== undefined && msg.scope !== null) {
         lastScope = msg.scope;
         if (scopeOpen) updateScopeReadouts(lastScope);
       }
