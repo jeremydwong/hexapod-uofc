@@ -43,7 +43,19 @@ import traceback
 from typing import Any
 
 from uofc_hexa import vendor
-from uofc_hexa.expt import audio, command, dashboard, io_worker, packet, protocol, recorder, relay_worker, scope
+from uofc_hexa.expt import (
+    accel_cal,
+    audio,
+    command,
+    dashboard,
+    forces,
+    io_worker,
+    packet,
+    protocol,
+    recorder,
+    relay_worker,
+    scope,
+)
 from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_HOMED, S_IDLE, S_MOVETGT, S_RETURN, S_WAIT_COP
 from uofc_hexa.expt.live_view import (
     animate,
@@ -293,6 +305,12 @@ class Session:
         voice_engine=None,
         cue_scheduler=None,
         grade_fn=None,
+        state_bin_path: Path | str | None = None,
+        relay_bin_path: Path | str | None = None,
+        base_out_dir: Path | str | None = None,
+        date_str: str | None = None,
+        flat_out: bool = False,
+        cal_flush_wait_s: float = 1.2,
     ):
         self.rx, self.cmd, self.trials, self.relay = rx, cmd, list(trials), relay
         self.all_trials = list(trials)
@@ -365,6 +383,28 @@ class Session:
         self.started = self.finished = False
         self.done_at = None
         self.status = "waiting for the Speedgoat"
+
+        # Live optional accelerometer calibration state (pre- / post-experiment)
+        self._state_bin_path = Path(state_bin_path) if state_bin_path is not None else None
+        self._relay_bin_path = Path(relay_bin_path) if relay_bin_path is not None else None
+        self._base_out_dir = Path(base_out_dir) if base_out_dir is not None else None
+        self._date_str = str(date_str or datetime.now().strftime("%Y-%m-%d"))
+        self._flat_out = bool(flat_out)
+        self._cal_flush_wait_s = max(0.0, float(cal_flush_wait_s))
+        self._cal_lock = threading.Lock()
+        self.active_accel_cal: dict | None = None
+        self.accel_cal_files: list[str] = []
+        self.accel_cal_status: dict | None = None
+        self._cal_running = False
+        self._cal_auto_start_pending = False
+        self._cal_prev_protocol_path: str | None = None
+        self._cal_sweep_start_sg_t: float | None = None
+        self._cal_sweep_done_handled = False
+        self._cal_pending_status: str | None = None
+        self._cal_restore_path_ready: str | None = None
+        self._cal_thread: threading.Thread | None = None
+        self._aux_baseline_v: list[float] | None = None
+        self._try_autoload_subject_cal()
 
     @property
     def platform_mode(self) -> str:
@@ -641,7 +681,256 @@ class Session:
                 self.subject_out_path.write_text(json.dumps(self.subject, indent=2) + "\n", encoding="utf-8")
             except OSError:
                 pass
+        if self.active_accel_cal is None:
+            self._try_autoload_subject_cal()
         return dict(self.subject)
+
+    def _cal_target_dir(self) -> Path | None:
+        if self._base_out_dir is not None:
+            return resolve_session_dir(self._base_out_dir, self._date_str, self.subject.get("name"), flat=self._flat_out)
+        if self._state_bin_path is not None:
+            return self._state_bin_path.parent
+        return None
+
+    def _try_autoload_subject_cal(self) -> None:
+        """If today's subject folder already has an accel_cal_*.json, activate it for live Scope."""
+        target_dir = self._cal_target_dir()
+        if target_dir is None or not target_dir.is_dir():
+            return
+        found = accel_cal.find_calibration_jsons(target_dir)
+        if not found:
+            return
+        newest = found[-1]
+        try:
+            loaded = accel_cal.load_calibration_json(newest)
+            if isinstance(loaded, dict) and "S_ms2_per_v" in loaded and "K_total" in loaded:
+                lag_ms = loaded.get("pose_lag_ms")
+                with self._cal_lock:
+                    self.active_accel_cal = loaded
+                    self.accel_cal_status = {
+                        "status": "OK",
+                        "label": f"Cal: loaded (Δt {lag_ms}ms)" if lag_ms is not None else "Cal: loaded",
+                        "detail": f"Loaded existing calibration {newest.name} (Δt_pose={lag_ms} ms)",
+                        "pose_lag_ms": int(lag_ms) if lag_ms is not None else None,
+                        "path": str(newest),
+                    }
+        except Exception:
+            pass
+
+    @staticmethod
+    def _current_fz_total(s) -> float:
+        if s is None:
+            return 0.0
+        fz_pkt = float(getattr(s, "fz_total", 0.0))
+        fz_ai = (float(getattr(s, "ai3", 0.0)) + float(getattr(s, "ai9", 0.0))) * float(forces.GAINS[2])
+        vals = [abs(v) for v in (fz_pkt, fz_ai) if math.isfinite(v)]
+        return max(vals) if vals else 0.0
+
+    def can_cal_accel(self) -> bool:
+        """True when idle & ready to launch the optional unloaded accelerometer calibration sweep."""
+        if not self.can_load_protocol():
+            return False
+        if self._cal_running or self._cal_auto_start_pending:
+            return False
+        s = self.rx.last
+        if s is None:
+            return False
+        relay_ok = self.relay is None or (
+            self.relay.ready and not self.relay.fault and not self.relay.blind and self.platform_mode == "ready"
+        )
+        return bool(relay_ok)
+
+    def start_accel_cal(self, dash_srv=None) -> tuple[bool, str]:
+        """Load & run `experiments/accel_cal_sweep.json` (unloaded empty-plate safety interlock)."""
+        if not self.can_cal_accel():
+            msg = (
+                "Cal Accel blocked: lift platform to Ready Position first"
+                if self.platform_locked
+                else ("Cal Accel already in progress" if (self._cal_running or self._cal_auto_start_pending)
+                      else "Cal Accel blocked: only allowed while idle/done and ready")
+            )
+            self.status = msg
+            print(msg)
+            return False, msg
+
+        fz_now = self._current_fz_total(self.rx.last)
+        if fz_now >= 100.0:
+            msg = f"Cal Accel blocked: empty force plates required (Fz = {fz_now:.0f} N >= 100 N)"
+            self.status = msg
+            print(msg)
+            return False, msg
+
+        cal_proto = protocol.builtin_protocol_dir() / "accel_cal_sweep.json"
+        if not cal_proto.is_file():
+            msg = f"Cal Accel failed: {cal_proto} not found"
+            self.status = msg
+            print(msg)
+            return False, msg
+
+        prev_path = self.protocol_path
+        if prev_path and not accel_cal.is_calibration_protocol(self.protocol_name, self.protocol_spec):
+            self._cal_prev_protocol_path = prev_path
+        else:
+            self._cal_prev_protocol_path = None
+
+        ok, msg = self.reload_protocol(cal_proto)
+        if not ok:
+            self._cal_prev_protocol_path = None
+            return False, msg
+
+        if dash_srv is not None:
+            dash_srv.protocol_name = self.protocol_name
+            dash_srv.protocol_path = self.protocol_path
+
+        self._cal_auto_start_pending = True
+        self._cal_sweep_start_sg_t = None
+        self._cal_sweep_done_handled = False
+        self.status = "Cal Accel: uploading sweep to Speedgoat..."
+        print("Cal Accel: sweep queued — will start automatically once Speedgoat confirms table")
+        return True, self.status
+
+    def _trigger_live_accel_cal(self, start_sg_t: float | None, end_sg_t: float | None) -> None:
+        """Spawn a background thread to compute, save, compare, and activate accelerometer calibration."""
+        with self._cal_lock:
+            if self._cal_running:
+                return
+            self._cal_running = True
+            self.accel_cal_status = {
+                "status": "RUNNING",
+                "label": "Cal: computing...",
+                "detail": "Computing accelerometer calibration from just-completed sweep...",
+                "pose_lag_ms": None,
+                "path": "",
+            }
+        prev_proto = self._cal_prev_protocol_path
+        self._cal_prev_protocol_path = None
+        proto_name = self.protocol_name or "accel_cal_sweep"
+        state_bin = self._state_bin_path
+        relay_bin = self._relay_bin_path
+        flush_wait = self._cal_flush_wait_s
+
+        def _worker():
+            try:
+                if flush_wait > 0.0:
+                    time.sleep(flush_wait)
+                if state_bin is not None and state_bin.is_file():
+                    cal = accel_cal.calibrate_from_raw_streams(
+                        state_bin,
+                        relay_bin,
+                        sg_t_start=start_sg_t,
+                        sg_t_end=end_sg_t,
+                        protocol_name=proto_name,
+                    )
+                else:
+                    snap_fn = getattr(self.rx, "snapshot", None)
+                    arr = snap_fn() if callable(snap_fn) else None
+                    if arr is None or len(arr) < 200:
+                        raise ValueError("No state stream data available for live calibration")
+                    col = {f: i for i, f in enumerate(packet.FIELDS)}
+                    t_all = arr[:, col["t"]].astype(float)
+                    mask = [True] * len(t_all)
+                    if start_sg_t is not None:
+                        mask = [m and (tv >= float(start_sg_t) - 1.0) for m, tv in zip(mask, t_all)]
+                    if end_sg_t is not None:
+                        mask = [m and (tv <= float(end_sg_t) + 1.0) for m, tv in zip(mask, t_all)]
+                    import numpy as _np
+                    m_arr = _np.asarray(mask, dtype=bool)
+                    cal = accel_cal.calibrate_from_arrays(
+                        t_all[m_arr],
+                        arr[m_arr],
+                        list(packet.FIELDS),
+                        source_label=proto_name,
+                        protocol_name=proto_name,
+                    )
+
+                target_dir = self._cal_target_dir()
+                if target_dir is None:
+                    target_dir = protocol.default_data_dir() / "expt" / session_folder_name(
+                        self._date_str, self.subject.get("name")
+                    )
+                target_dir.mkdir(parents=True, exist_ok=True)
+
+                existing = accel_cal.find_calibration_jsons(target_dir)
+                comp = None
+                pre_path = None
+                if existing:
+                    try:
+                        pre_path = existing[0]
+                        pre = accel_cal.load_calibration_json(pre_path)
+                        comp = accel_cal.compare_calibrations(pre, cal)
+                    except Exception as exc:
+                        print(f"Cal Accel pre/post comparison skipped: {exc}", file=sys.stderr)
+                        comp = None
+
+                cal_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                out_json = target_dir / f"accel_cal_{cal_stamp}.json"
+                # Ensure uniqueness if two calibrations run within the same second (e.g. unit tests)
+                suffix_n = 1
+                while out_json.exists():
+                    out_json = target_dir / f"accel_cal_{cal_stamp}_{suffix_n}.json"
+                    suffix_n += 1
+                out_png = out_json.with_suffix(".png")
+
+                clean_cal = accel_cal.strip_cal_diagnostics(cal)
+                if comp is not None and pre_path is not None:
+                    clean_cal["compared_against"] = str(pre_path)
+                    clean_cal["pre_vs_post"] = comp
+                accel_cal.save_calibration_json(clean_cal, out_json)
+                try:
+                    accel_cal.plot_calibration(cal, out_png, comparison=comp)
+                except Exception as plot_exc:
+                    print(f"Cal Accel plot warning: {plot_exc}", file=sys.stderr)
+
+                print(accel_cal.format_calibration_summary(cal, comp))
+                print(f"Saved live accel calibration: {out_json}")
+
+                if comp is not None:
+                    badge_status = str(comp["status"])
+                    label = f"Cal: {badge_status} (Δθ {comp['max_angle_shift_deg']:.1f}°)"
+                    detail = (
+                        f"Accel cal {badge_status} vs pre: Δθ={comp['max_angle_shift_deg']:.2f}°, "
+                        f"Δgain={comp['max_gain_drift_pct']:.1f}%, Δt={cal['pose_lag_ms']} ms — {out_json.name}"
+                    )
+                else:
+                    r2_vals = [v for v in (cal.get("pose_fit_r2") or {}).values() if v is not None]
+                    r2_str = f", R²={min(r2_vals):.3f}" if r2_vals else ""
+                    badge_status = "OK" if cal.get("unloaded", True) else "WARN"
+                    label = f"Cal: {badge_status} (Δt {cal['pose_lag_ms']}ms)"
+                    detail = (
+                        f"Accel cal {badge_status}: Δt_pose={cal['pose_lag_ms']} ms, "
+                        f"RMS={cal['pose_fit_rms_mm']:.2f} mm{r2_str} — {out_json.name}"
+                    )
+
+                with self._cal_lock:
+                    self.active_accel_cal = clean_cal
+                    self.accel_cal_files.append(str(out_json))
+                    self.accel_cal_status = {
+                        "status": badge_status,
+                        "label": label,
+                        "detail": detail,
+                        "pose_lag_ms": int(cal["pose_lag_ms"]),
+                        "path": str(out_json),
+                    }
+                    self._cal_pending_status = detail
+                    self._cal_restore_path_ready = prev_proto
+                    self._cal_running = False
+            except Exception as exc:
+                err_msg = f"Cal Accel failed: {exc}"
+                print(err_msg, file=sys.stderr)
+                with self._cal_lock:
+                    self.accel_cal_status = {
+                        "status": "ERROR",
+                        "label": "Cal: ERROR",
+                        "detail": str(exc),
+                        "pose_lag_ms": None,
+                        "path": "",
+                    }
+                    self._cal_pending_status = err_msg
+                    self._cal_restore_path_ready = prev_proto
+                    self._cal_running = False
+
+        self._cal_thread = threading.Thread(target=_worker, daemon=True, name="accel-cal-worker")
+        self._cal_thread.start()
 
     def reload_protocol(self, path_str: str | Path) -> tuple[bool, str]:
         """Force-reload a protocol JSON from disk and push its trial table to Speedgoat.
@@ -706,6 +995,8 @@ class Session:
         self._active_trial_arrival_sg_t = None
         self._active_trial_global_num = None
         self._active_trial_graded = False
+        self._cal_sweep_start_sg_t = None
+        self._cal_sweep_done_handled = False
         self.started = False
         self.done_at = None
         self.protocol_history.append({
@@ -830,6 +1121,9 @@ class Session:
         self._pausing_for_block_idx = None
         self.pause_requested = False
         self._pause_dropped_in_return = False
+        self._cal_auto_start_pending = False
+        self._cal_sweep_start_sg_t = None
+        self._cal_prev_protocol_path = None
         s = self.rx.last
         actively_running = bool(self.cmd.start_flag or (s is not None and int(s.state) not in _TERMINAL_STATES))
         if actively_running:
@@ -1100,7 +1394,61 @@ class Session:
             return
         st = int(s.state)
 
+        # Apply any finished background accelerometer calibration status & optional protocol restore on main thread
+        with self._cal_lock:
+            cal_msg = self._cal_pending_status
+            cal_restore = self._cal_restore_path_ready
+            self._cal_pending_status = None
+            cal_running = self._cal_running
+        if cal_restore:
+            if not Path(cal_restore).is_file():
+                with self._cal_lock:
+                    self._cal_restore_path_ready = None
+            elif self.can_load_protocol():
+                with self._cal_lock:
+                    self._cal_restore_path_ready = None
+                ok_r, _ = self.reload_protocol(cal_restore)
+                if ok_r and cal_msg:
+                    cal_msg = f"{cal_msg} (restored {self.protocol_name})"
+        if cal_msg:
+            self.status = cal_msg
+
+        # Track quiet-state aux channel baseline EMA so live calibrated Scope channels ignore slow warm-up drift
+        if st in (S_IDLE, S_HOMED):
+            cur_aux = [float(getattr(s, "ai13", 0.0)), float(getattr(s, "ai14", 0.0)), float(getattr(s, "ai15", 0.0))]
+            if all(math.isfinite(v) for v in cur_aux):
+                if self._aux_baseline_v is None:
+                    self._aux_baseline_v = cur_aux
+                else:
+                    alpha = 0.02
+                    self._aux_baseline_v = [(1.0 - alpha) * b + alpha * v for b, v in zip(self._aux_baseline_v, cur_aux)]
+
         self._poll_audio_and_grading(s)
+
+        # Track calibration sweep start timestamp & trigger automatic calibration on S_DONE
+        is_cal_proto = accel_cal.is_calibration_protocol(self.protocol_name, self.protocol_spec)
+        if is_cal_proto and self.started:
+            if st in _ACTIVE_TTL_STATES and self._cal_sweep_start_sg_t is None and math.isfinite(float(s.t)):
+                self._cal_sweep_start_sg_t = float(s.t)
+                self._cal_sweep_done_handled = False
+            elif st == S_DONE and not self._cal_sweep_done_handled:
+                self._cal_sweep_done_handled = True
+                self.cmd.start_flag = False
+                end_t = float(s.t) if math.isfinite(float(s.t)) else None
+                self._trigger_live_accel_cal(self._cal_sweep_start_sg_t, end_t)
+                cal_running = True
+
+        # Auto-start pending Cal Accel sweep once Speedgoat confirms the table is loaded
+        if (
+            self._cal_auto_start_pending
+            and self.loaded(s)
+            and st in (S_IDLE, S_DONE)
+            and not self.platform_locked
+            and self._wake_token is None
+            and (self.cop_est is None or not self.cop_est.active)
+        ):
+            self._cal_auto_start_pending = False
+            self.start()
 
         # Complete pending wake motion -> assert Start automatically as soon as heave finishes
         if self._wake_token is not None:
@@ -1179,6 +1527,8 @@ class Session:
             self.status = "FAULT (host link lost): stop and restart the app on the Speedgoat"
         elif self.cop_est is not None and self.cop_est.active:
             self.status = cop_msg
+        elif cal_running:
+            self.status = "Cal Accel: computing calibration..."
         elif self.pause_requested and st in (S_IDLE, S_DONE):
             self._enter_mid_run_pause(s)
         elif self._pausing_for_block_idx is not None and st in (S_IDLE, S_DONE):
@@ -1211,18 +1561,26 @@ class Session:
             else:
                 if self.auto_start:
                     self.start()
-                if self.cop_baseline_stale:
+                if cal_msg:
+                    self.status = cal_msg
+                elif self.cop_baseline_stale:
                     self.status = "Hexapod ready — CoP baseline stale; press Measure CoP or Start"
                 elif self.cop_est is not None and self.cop_est.result is not None:
                     self.status = f"{cop_msg} — press Start"
-                else:
+                elif not str(self.status).startswith("Accel cal ") and not str(self.status).startswith("Cal Accel"):
                     self.status = "table loaded: press Measure CoP or Start"
         elif st == S_DONE or (st == S_IDLE and not self.cmd.start_flag):
             self.cmd.start_flag = False
             self._close_segment("done" if st == S_DONE else "stopped", incomplete=(st != S_DONE and self._stopped_mid_trial))
             self._stopped_mid_trial = False
             self.done_at = self.done_at or time.perf_counter()
-            if self.status not in ("done", "stopped"):
+            if cal_msg:
+                self.status = cal_msg
+            elif (
+                self.status not in ("done", "stopped")
+                and not str(self.status).startswith("Accel cal ")
+                and not str(self.status).startswith("Cal Accel")
+            ):
                 self.status = "done" if st == S_DONE else "stopped"
             if self.exit_when_done and time.perf_counter() - self.done_at > 2.0:
                 self.finished = True
@@ -1263,6 +1621,9 @@ class Session:
         )
         running = bool(wake_active or self.cmd.start_flag or (st is not None and st not in _TERMINAL_STATES))
         can_quit = pm not in ("kneeling", "lifting")
+        with self._cal_lock:
+            cal_running = bool(self._cal_running or self._cal_auto_start_pending)
+            cal_status = dict(self.accel_cal_status) if isinstance(self.accel_cal_status, dict) else None
         return {
             "status": self.status,
             "cop_baseline_mm": cop_baseline_mm,
@@ -1278,6 +1639,9 @@ class Session:
             "has_relay": self.relay is not None,
             "platform_mode": pm,
             "can_load_protocol": self.can_load_protocol(),
+            "can_cal_accel": self.can_cal_accel(),
+            "accel_cal_running": cal_running,
+            "accel_cal": cal_status,
             "protocol_name": self.protocol_name,
             "protocol_path": self.protocol_path,
             "subject": dict(self.subject),
@@ -1330,6 +1694,8 @@ def drain_commands(cmd_queue: queue.SimpleQueue[Any], session: Session, dash_srv
             session.ready_position()
         elif item == "toggle_kneel":
             session.toggle_kneel()
+        elif item == "cal_accel":
+            session.start_accel_cal(dash_srv=dash_srv)
         elif item == "close":
             close_req = True
     return close_req
@@ -1577,6 +1943,10 @@ def main(argv: list[str] | None = None):
         scope_reg.register("dac1_expected_v", unit="V", label="Expected DAC 1 Gate (from FSM)")
         scope_reg.register("pose_err_surge_mm", unit="mm", label="Hexapod Surge Tracking Error (act - cmd)")
         scope_reg.register("cop_speed_mm_s", unit="mm/s", label="CoP Speed (2D magnitude)")
+        scope_reg.register("cal_a_surge_ms2", unit="m/s^2", label="Calibrated Surge Accel (from AI 13-15)")
+        scope_reg.register("cal_a_sway_ms2", unit="m/s^2", label="Calibrated Sway Accel (from AI 13-15)")
+        scope_reg.register("cal_fy_comp_N", unit="N", label="Compensated Total Fy Shear (inertia subtracted)")
+        scope_reg.register("cal_fx_comp_N", unit="N", label="Compensated Total Fx Shear (inertia subtracted)")
 
         init_subject = normalize_subject_metadata({
             "name": args.subject_name,
@@ -1675,6 +2045,11 @@ def main(argv: list[str] | None = None):
                 audio_cues=args.audio_cues,
                 grade_feedback=args.grade_feedback,
                 no_audio=bool(args.no_audio),
+                state_bin_path=state_bin,
+                relay_bin_path=relay_bin,
+                base_out_dir=base_out_dir,
+                date_str=date_str,
+                flat_out=bool(args.flat_out),
             )
             last_status = None
             ctrl_bar = None
@@ -1699,6 +2074,15 @@ def main(argv: list[str] | None = None):
                                 spd = math.hypot(cx - prev_scope_cop[1], cy - prev_scope_cop[2]) / dt_c
                                 scope_reg.push("cop_speed_mm_s", t_now, spd)
                         prev_scope_cop = (t_now, cx, cy)
+                    cal_active = session.active_accel_cal
+                    if cal_active is not None:
+                        a_sw, a_su, fx_c, fy_c = accel_cal.compute_live_calibrated_sample(
+                            s_now, cal_active, session._aux_baseline_v
+                        )
+                        scope_reg.push("cal_a_surge_ms2", t_now, a_su)
+                        scope_reg.push("cal_a_sway_ms2", t_now, a_sw)
+                        scope_reg.push("cal_fy_comp_N", t_now, fy_c)
+                        scope_reg.push("cal_fx_comp_N", t_now, fx_c)
                 if ctrl_bar is not None:
                     ctrl_bar["set_status"](session.status)
                 if session.status != last_status:
@@ -1853,6 +2237,8 @@ def main(argv: list[str] | None = None):
                     relay_fault = relay_view.fault
             if io_proc is not None:
                 io_worker.stop_io_worker(bus, io_proc)
+            if session is not None and session._cal_thread is not None and session._cal_thread.is_alive():
+                session._cal_thread.join(timeout=5.0)
             try:
                 trial_queue.close()
                 trial_queue.join_thread()
@@ -1893,6 +2279,8 @@ def main(argv: list[str] | None = None):
                             "audio_trial_timing": session.get_audio_trial_timing() if session is not None else [],
                             "trial_grades": list(session.trial_grades) if session is not None else [],
                             "grade_summary": dict(getattr(session, "grade_summary", None) or {}),
+                            "accel_cal_files": list(session.accel_cal_files) if session is not None else [],
+                            "active_accel_cal": session.active_accel_cal if session is not None else None,
                         },
                         export_csv=bool(args.export_csv),
                         trim_idle=not args.keep_idle,

@@ -4,13 +4,16 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import queue
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
 
-from uofc_hexa.expt import accel_cal, forces, packet, protocol, relay
-from uofc_hexa.expt.fsm import S_HOMED, S_IDLE, S_MOVETGT, S_RETURN, S_WAIT_COP
+from uofc_hexa.expt import accel_cal, command, dashboard, forces, packet, protocol, recorder, relay, run_expt
+from uofc_hexa.expt.fsm import S_DONE, S_HOMED, S_IDLE, S_MOVETGT, S_RETURN, S_WAIT_COP
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _COL = {f: i for i, f in enumerate(packet.FIELDS)}
@@ -152,6 +155,32 @@ def _make_unloaded_cal_npz(
     )
 
 
+def _write_raw_bins_from_npz(npz_path: Path, state_bin: Path, relay_bin: Path) -> tuple[np.ndarray, np.ndarray]:
+    with np.load(npz_path, allow_pickle=False) as z:
+        data = z["data"].astype(np.float64)
+        rel = z["relay"].astype(np.float64)
+        rel_seq = z["relay_sg_seq"].astype(np.float64)
+
+    sw = recorder.BinaryStreamWriter(state_bin, recorder.STATE_REC_DTYPE, flush_rows=5000)
+    s_rec = np.zeros(len(data), dtype=recorder.STATE_REC_DTYPE)
+    s_rec["host_t"] = data[:, _COL["t"]]
+    for j, fname in enumerate(packet.FIELDS):
+        s_rec[fname] = data[:, j]
+    sw._fp.write(s_rec.tobytes())
+    sw.rows_written += len(s_rec)
+    sw.close()
+
+    rw = recorder.BinaryStreamWriter(relay_bin, recorder.RELAY_REC_DTYPE, flush_rows=2000)
+    r_rec = np.zeros(len(rel), dtype=recorder.RELAY_REC_DTYPE)
+    r_rec["sg_seq"] = rel_seq
+    for j, fname in enumerate(relay.FIELDS):
+        r_rec[fname] = rel[:, j]
+    rw._fp.write(r_rec.tobytes())
+    rw.rows_written += len(r_rec)
+    rw.close()
+    return data, rel
+
+
 class TestAccelCalibration(unittest.TestCase):
     def test_builtin_accel_cal_sweep_protocol_validates(self):
         sweep_path = REPO_ROOT / "experiments" / "accel_cal_sweep.json"
@@ -223,6 +252,161 @@ class TestAccelCalibration(unittest.TestCase):
             raw_rms = float(np.sqrt(np.mean(comp["F_total_raw"][:, 1]**2)))
             comp_rms = float(np.sqrt(np.mean(comp["F_total_comp"][:, 1]**2)))
             self.assertLess(comp_rms, raw_rms * 0.15)
+
+    def test_raw_streams_live_sample_and_timestamped_lookup(self):
+        self.assertTrue(accel_cal.is_calibration_protocol("accel_cal_sweep", None))
+        self.assertTrue(accel_cal.is_calibration_protocol("custom", {"calibration_sweep": True}))
+        self.assertFalse(accel_cal.is_calibration_protocol("predictability_2x2", {"name": "predictability_2x2"}))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            npz_path = td_p / "synth.npz"
+            _make_unloaded_cal_npz(npz_path, mount_yaw_deg=25.0, pose_lag_ms=64, plate_mass_kg_each=9.0, seed=11)
+
+            state_bin = td_p / "state_stream.bin"
+            relay_bin = td_p / "relay_stream.bin"
+            data, _ = _write_raw_bins_from_npz(npz_path, state_bin, relay_bin)
+
+            cal = accel_cal.calibrate_from_raw_streams(state_bin, relay_bin, sg_t_start=0.5, sg_t_end=13.5)
+            self.assertAlmostEqual(cal["pose_lag_ms"], 64, delta=2)
+            self.assertGreater(cal["pose_fit_r2"]["surge"], 0.99)
+            self.assertGreater(cal["plate_cancellation"]["Fy_N"]["reduction_pct"], 90.0)
+
+            # Live per-sample computation cancels inertial plate shear to near 0 N
+            # Pick a sample right in the middle of the first surge move (i=1120)
+            row = data[1120]
+            pkt = packet.State(*[float(v) for v in row])
+            base_v = [float(np.median(data[:400, _COL[c]])) for c in accel_cal.AUX_CHANNELS]
+            a_sw, a_su, fx_c, fy_c = accel_cal.compute_live_calibrated_sample(pkt, cal, base_v)
+            raw_fy = (pkt.ai2 + pkt.ai8) * float(forces.GAINS[1])
+            self.assertGreater(abs(a_su), 0.2)
+            self.assertLess(abs(fy_c), abs(raw_fy) * 0.25)
+
+            # Timestamped lookup orders oldest -> newest
+            f1 = accel_cal.save_calibration_json(cal, td_p / "accel_cal_20261216_090000.json")
+            time.sleep(0.02)
+            f2 = accel_cal.save_calibration_json(cal, td_p / "accel_cal_20261216_093000.json")
+            found = accel_cal.find_calibration_jsons(td_p)
+            self.assertEqual([p.name for p in found], [f1.name, f2.name])
+
+    def test_session_live_cal_accel_interlock_autosave_and_pre_post(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            npz_path = td_p / "synth.npz"
+            _make_unloaded_cal_npz(npz_path, mount_yaw_deg=20.0, pose_lag_ms=52, plate_mass_kg_each=9.0, seed=7)
+            state_bin = td_p / "state_stream.bin"
+            relay_bin = td_p / "relay_stream.bin"
+            _write_raw_bins_from_npz(npz_path, state_bin, relay_bin)
+
+            demo_path = REPO_ROOT / "experiments" / "demo_surge.json"
+            demo_name, demo_trials, demo_spec = protocol.load_full(demo_path)
+
+            def _make_pkt(state_code, cur_trials, t_val, fz_n=0.0):
+                vals = {f: 0.0 for f in packet.FIELDS}
+                vals.update({
+                    "magic": packet.MAGIC, "version": packet.VERSION, "t": float(t_val),
+                    "state": float(state_code), "trial": 1.0,
+                    "n_trials": float(len(cur_trials)), "n_loaded": float(len(cur_trials)),
+                    "n_rejected": 0.0, "table_sum": command.table_sum(cur_trials), "host_ok": 1.0,
+                    "fz_total": float(fz_n),
+                    "ai3": float(fz_n) * 0.5 / float(forces.GAINS[2]),
+                    "ai9": float(fz_n) * 0.5 / float(forces.GAINS[2]),
+                    "ai13": 1.30, "ai14": 3.09, "ai15": 1.48,
+                })
+                return packet.State(*[vals[f] for f in packet.FIELDS])
+
+            rx = SimpleNamespace(
+                last=_make_pkt(S_IDLE, demo_trials, 0.5, fz_n=740.0),
+                bad=0,
+                sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)),
+            )
+            cmd = SimpleNamespace(start_flag=False)
+            tq: queue.SimpleQueue = queue.SimpleQueue()
+            out_root = td_p / "expt_out"
+            session = run_expt.Session(
+                rx, cmd, demo_trials, False, False,
+                protocol_name=demo_name,
+                protocol_path=demo_path,
+                protocol_spec=demo_spec,
+                trial_queue=tq,
+                subject={"name": "S07"},
+                wake_motion=False,
+                no_audio=True,
+                state_bin_path=state_bin,
+                relay_bin_path=relay_bin,
+                base_out_dir=out_root,
+                date_str="2026-12-16",
+                cal_flush_wait_s=0.0,
+            )
+
+            # 1. Empty-plate safety interlock blocks Cal Accel when participant is standing on plates (740 N)
+            ok, msg = session.start_accel_cal()
+            self.assertFalse(ok)
+            self.assertIn("empty force plates", msg.lower())
+            self.assertEqual(session.protocol_name, demo_name)
+
+            # 2. Unloaded plates -> Cal Accel via dashboard command queue runs, saves JSON+PNG, restores demo_surge!
+            rx.last = _make_pkt(S_IDLE, demo_trials, 0.5, fz_n=0.0)
+            cq: queue.SimpleQueue = queue.SimpleQueue()
+            cq.put("cal_accel")
+            run_expt.drain_commands(cq, session)
+            self.assertEqual(session.protocol_name, "accel_cal_sweep")
+            self.assertTrue(session._cal_auto_start_pending)
+
+            # Speedgoat confirms accel_cal_sweep table -> poll() auto-starts it!
+            cal_trials = list(session.trials)
+            rx.last = _make_pkt(S_IDLE, cal_trials, 0.6, fz_n=0.0)
+            session.poll()
+            self.assertTrue(cmd.start_flag)
+            self.assertTrue(session.started)
+
+            # Sweep runs and hits S_DONE -> triggers immediate live calibration!
+            rx.last = _make_pkt(S_MOVETGT, cal_trials, 1.0, fz_n=0.0)
+            session.poll()
+            rx.last = _make_pkt(S_DONE, cal_trials, 13.5, fz_n=0.0)
+            session.poll()
+            self.assertIsNotNone(session._cal_thread)
+            session._cal_thread.join(timeout=10.0)
+            session.poll()
+
+            subj_dir = out_root / "2026-12-16_S07"
+            cal_jsons = accel_cal.find_calibration_jsons(subj_dir)
+            self.assertEqual(len(cal_jsons), 1)
+            self.assertTrue(cal_jsons[0].with_suffix(".png").is_file())
+            self.assertIsNotNone(session.active_accel_cal)
+            self.assertEqual(session.accel_cal_status["status"], "OK")
+            self.assertAlmostEqual(session.accel_cal_status["pose_lag_ms"], 52, delta=2)
+            # Restored original protocol automatically!
+            self.assertEqual(session.protocol_name, demo_name)
+
+            # 3. Second (post-experiment) Cal Accel automatically compares against pre-cal -> PASS!
+            rx.last = _make_pkt(S_IDLE, demo_trials, 0.5, fz_n=0.0)
+            ok2, _ = session.start_accel_cal()
+            self.assertTrue(ok2)
+            rx.last = _make_pkt(S_IDLE, cal_trials, 0.6, fz_n=0.0)
+            session.poll()
+            rx.last = _make_pkt(S_MOVETGT, cal_trials, 1.0, fz_n=0.0)
+            session.poll()
+            rx.last = _make_pkt(S_DONE, cal_trials, 13.5, fz_n=0.0)
+            session.poll()
+            session._cal_thread.join(timeout=10.0)
+            session.poll()
+
+            cal_jsons2 = accel_cal.find_calibration_jsons(subj_dir)
+            self.assertEqual(len(cal_jsons2), 2)
+            self.assertEqual(session.accel_cal_status["status"], "PASS")
+            post_saved = accel_cal.load_calibration_json(cal_jsons2[-1])
+            self.assertEqual(post_saved["pre_vs_post"]["status"], "PASS")
+
+            # 4. Dashboard payload & command validation
+            ui = session.ui_state()
+            payload = dashboard.build_payload(rx, None, **ui)
+            decoded = json.loads(json.dumps(payload, allow_nan=False))
+            self.assertEqual(decoded["summary"]["accel_cal"]["status"], "PASS")
+            cmds_seen: list[str] = []
+            srv = dashboard.DashboardServer(rx, on_command=cmds_seen.append, open_window=False, bind=False)
+            self.assertTrue(srv.handle_command("cal_accel"))
+            self.assertEqual(cmds_seen, ["cal_accel"])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 {
   "name": "accel_cal_sweep",
-  "description": "Unloaded 2-axis, 2-speed accelerometer & plate-inertia calibration sweep (~25 s). Run with force plates EMPTY before and after an experiment, then analyze with: uv run hexapod-accel-cal pre.npz --post post.npz",
+  "calibration_sweep": true,
+  "description": "Unloaded 2-axis, 2-speed accelerometer & plate-inertia calibration sweep (~25 s). Run with force plates EMPTY before and after an experiment; auto-calibrates on completion and saves accel_cal_<timestamp>.json in the subject folder.",
   "defaults": {
     "random_s": 0.6,
     "peak_speed_mm_s": 180.0,

@@ -127,6 +127,9 @@
     chkAudioCues: document.getElementById("chk-audio-cues"),
     chkGradeFeedback: document.getElementById("chk-grade-feedback"),
     badgeGrade: document.getElementById("badge-grade"),
+    badgeCal: document.getElementById("badge-cal"),
+    btnCalAccel: document.getElementById("btn-cal-accel"),
+    btnCalAccelLbl: document.getElementById("btn-cal-accel-lbl"),
     btnToggleScope: document.getElementById("btn-toggle-scope"),
     scopePanel: document.getElementById("scope-panel"),
     scopeSelects: [
@@ -1682,6 +1685,38 @@
       if (dom.chkGradeFeedback && document.activeElement !== dom.chkGradeFeedback && typeof summary.grade_feedback === "boolean") {
         dom.chkGradeFeedback.checked = summary.grade_feedback;
       }
+
+      if (dom.btnCalAccel) {
+        const calRun = Boolean(summary.accel_cal_running);
+        const canCal = Boolean(
+          summary.can_cal_accel && !pmLocked && !summary.running && !summary.cop_measuring && !calRun
+        );
+        dom.btnCalAccel.disabled = !canCal;
+        dom.btnCalAccel.classList.toggle("running", calRun);
+        if (dom.btnCalAccelLbl) {
+          setTextIfChanged(dom.btnCalAccelLbl, calRun ? "Calibrating..." : "Cal Accel");
+        }
+      }
+    }
+
+    // Compact accelerometer calibration badge
+    if (dom.badgeCal) {
+      const ac = summary.accel_cal;
+      if (ac && (ac.label || ac.status)) {
+        const txt = ac.label || ("Cal: " + ac.status);
+        setTextIfChanged(dom.badgeCal, txt);
+        const stLow = String(ac.status || "").toLowerCase();
+        const cls =
+          stLow === "pass" ? " cal-pass" :
+          stLow === "ok" ? " cal-ok" :
+          stLow === "warn" ? " cal-warn" :
+          stLow === "running" ? " cal-running" :
+          (stLow === "fail" || stLow === "error") ? " cal-fail" : "";
+        dom.badgeCal.className = "badge badge-cal" + cls;
+        dom.badgeCal.title = ac.detail || txt;
+      } else {
+        dom.badgeCal.classList.add("hidden");
+      }
     }
 
     // Compact last-grade badge
@@ -1843,6 +1878,11 @@
     });
   }
   dom.btnQuit.addEventListener("click", () => { if (!dom.btnQuit.disabled) sendCmd("close", dom.btnQuit); });
+  if (dom.btnCalAccel) {
+    dom.btnCalAccel.addEventListener("click", () => {
+      if (!dom.btnCalAccel.disabled) sendCmd("cal_accel", dom.btnCalAccel);
+    });
+  }
 
   dom.btnResetCam.addEventListener("click", () => {
     scene3d.resetCamera();
@@ -2005,6 +2045,9 @@
     dom.exptControls.classList.toggle("hidden", !geom.controls_enabled);
     if (dom.sessionBarExpt) {
       dom.sessionBarExpt.classList.toggle("hidden", !geom.controls_enabled);
+    }
+    if (dom.btnCalAccel) {
+      dom.btnCalAccel.classList.toggle("hidden", !geom.controls_enabled);
     }
     if (geom.controls_enabled) {
       populateProtocolSelect(geom.protocols, geom.protocol_path);

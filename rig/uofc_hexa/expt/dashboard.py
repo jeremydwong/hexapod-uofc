@@ -63,8 +63,25 @@ FORCE_YLIM = {
 _COL = {f: i for i, f in enumerate(packet.FIELDS)}
 _AI0 = _COL["ai1"]
 _SUPPORTED_COMMANDS = frozenset({
-    "measure_cop", "start", "pause", "stop", "kneel", "ready_position", "toggle_kneel", "close",
+    "measure_cop", "start", "pause", "stop", "kneel", "ready_position", "toggle_kneel", "cal_accel", "close",
 })
+
+
+def _clean_accel_cal(val) -> dict | None:
+    if not isinstance(val, dict):
+        return None
+    status = str(val.get("status") or "").strip()
+    label = str(val.get("label") or "").strip()
+    if not status and not label:
+        return None
+    lag = val.get("pose_lag_ms")
+    return {
+        "status": status,
+        "label": label or f"Cal: {status}",
+        "detail": str(val.get("detail") or ""),
+        "pose_lag_ms": None if lag is None else _clean_int(lag, 0),
+        "path": str(val.get("path") or ""),
+    }
 
 
 def _clean_last_grade(val) -> dict | None:
@@ -240,6 +257,9 @@ def build_payload(
     has_relay: bool | None = None,
     platform_mode: str | None = None,
     can_load_protocol: bool = False,
+    can_cal_accel: bool = False,
+    accel_cal_running: bool = False,
+    accel_cal: dict | None = None,
     protocol_name: str = "",
     protocol_path: str = "",
     subject: dict | None = None,
@@ -270,6 +290,7 @@ def build_payload(
     kneel_pressed = bool(lm.is_kneel_button_pressed(dev_state))
     clean_baseline = _clean_pair(cop_baseline_mm, 1)
     clean_grade = _clean_last_grade(last_grade)
+    clean_accel_cal = _clean_accel_cal(accel_cal)
     resolved_has_relay = (pose_src is not None) if has_relay is None else bool(has_relay)
     if platform_mode is None:
         resolved_pm = str(getattr(pose_src, "platform_mode", "ready") or "ready")
@@ -334,6 +355,9 @@ def build_payload(
                 "has_relay": resolved_has_relay,
                 "platform_mode": resolved_pm,
                 "can_load_protocol": bool(can_load_protocol),
+                "can_cal_accel": bool(can_cal_accel),
+                "accel_cal_running": bool(accel_cal_running),
+                "accel_cal": clean_accel_cal,
                 "protocol_name": str(protocol_name or ""),
                 "protocol_path": str(protocol_path or ""),
                 "subject": clean_subject,
@@ -410,6 +434,9 @@ def build_payload(
         "has_relay": resolved_has_relay,
         "platform_mode": resolved_pm,
         "can_load_protocol": bool(can_load_protocol),
+        "can_cal_accel": bool(can_cal_accel),
+        "accel_cal_running": bool(accel_cal_running),
+        "accel_cal": clean_accel_cal,
         "protocol_name": str(protocol_name or ""),
         "protocol_path": str(protocol_path or ""),
         "subject": clean_subject,
@@ -831,6 +858,9 @@ class DashboardServer:
             "has_relay": pose_src is not None,
             "platform_mode": "ready",
             "can_load_protocol": bool(controls_enabled),
+            "can_cal_accel": False,
+            "accel_cal_running": False,
+            "accel_cal": None,
             "protocol_name": self.protocol_name,
             "protocol_path": self.protocol_path,
             "subject": dict(subject) if isinstance(subject, dict) else {"name": "", "height_cm": None, "leg_length_cm": None},
@@ -945,6 +975,9 @@ class DashboardServer:
         has_relay: bool | None = None,
         platform_mode: str | None = None,
         can_load_protocol: bool | None = None,
+        can_cal_accel: bool | None = None,
+        accel_cal_running: bool | None = None,
+        accel_cal=...,
         protocol_name: str | None = None,
         protocol_path: str | None = None,
         subject: dict | None = None,
@@ -991,6 +1024,12 @@ class DashboardServer:
                 self._pushed_state["platform_mode"] = str(platform_mode)
             if can_load_protocol is not None:
                 self._pushed_state["can_load_protocol"] = bool(can_load_protocol)
+            if can_cal_accel is not None:
+                self._pushed_state["can_cal_accel"] = bool(can_cal_accel)
+            if accel_cal_running is not None:
+                self._pushed_state["accel_cal_running"] = bool(accel_cal_running)
+            if accel_cal is not ...:
+                self._pushed_state["accel_cal"] = dict(accel_cal) if isinstance(accel_cal, dict) else None
             if protocol_name is not None:
                 self._pushed_state["protocol_name"] = str(protocol_name)
                 self.protocol_name = str(protocol_name)
@@ -1048,7 +1087,8 @@ class DashboardServer:
                     "status", "cop_baseline_mm", "cop_baseline_stale", "cop_measuring", "running",
                     "can_start", "can_measure_cop", "can_pause", "can_kneel", "can_ready_position",
                     "can_quit", "has_relay", "platform_mode",
-                    "can_load_protocol", "protocol_name", "protocol_path", "subject",
+                    "can_load_protocol", "can_cal_accel", "accel_cal_running", "accel_cal",
+                    "protocol_name", "protocol_path", "subject",
                     "wake_motion", "wake_active", "pause_between_blocks", "paused_between_blocks",
                     "paused_mid_run", "pausing", "next_block_name", "next_trial_num",
                     "total_protocol_trials", "audio_cues", "grade_feedback", "last_grade",
@@ -1080,6 +1120,9 @@ class DashboardServer:
             has_relay=st.get("has_relay"),
             platform_mode=st.get("platform_mode"),
             can_load_protocol=bool(st.get("can_load_protocol", False)),
+            can_cal_accel=bool(st.get("can_cal_accel", False)),
+            accel_cal_running=bool(st.get("accel_cal_running", False)),
+            accel_cal=st.get("accel_cal"),
             protocol_name=str(st.get("protocol_name") or self.protocol_name),
             protocol_path=str(st.get("protocol_path") or self.protocol_path),
             subject=st.get("subject"),

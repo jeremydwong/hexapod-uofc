@@ -295,9 +295,15 @@ uv run hexapod-expt-report --open
 uv run hexapod-expt-report path/to/session.npz --out-dir path/to/report --open
 ```
 
-### Pre- & Post-Experiment Accelerometer Calibration (`hexapod-accel-cal`)
+### Pre- & Post-Experiment Accelerometer Calibration (`Cal Accel` & `hexapod-accel-cal`)
 
-Run `experiments/accel_cal_sweep.json` (~25 s, **plates empty**) before and after an experiment to calibrate `ai13–ai15` → platform acceleration (`m/s²`), measure exact SDK pose lag (`Δt_pose`), fit pure unloaded plate inertia (`K_plate`), and verify the sensor did not shift or rotate during the session:
+Run the optional ~25 s unloaded horizontal sweep (`experiments/accel_cal_sweep.json`, **plates empty**, `< 100 N` safety interlock) anytime before or after an experiment to calibrate `ai13–ai15` → platform acceleration (`m/s²`), measure exact SDK pose lag (`Δt_pose`), fit pure unloaded plate inertia (`K_plate`), and verify the sensor did not shift or rotate:
+
+- **One-click in the live dashboard:** enter the Subject name (optional) and click **`Cal Accel`** in the session bar (or load `experiments/accel_cal_sweep.json` from the Protocol dropdown and press `Start`).
+  - **Immediate results on `DONE`:** automatically saves timestamped `accel_cal_<YYYYMMDD_HHMMSS>.json` + `.png` straight into the subject's folder (`<Documents>/hexapod-data-shortterm/expt/YYYY-MM-DD_<subject>/`), updates the live **`Cal:`** badge, and restores your previous experiment protocol automatically.
+  - **Automatic pre- vs. post-mount check:** clicking **`Cal Accel`** a second time at the end of the session automatically compares against the earlier calibration in that subject folder and displays **`PASS` / `WARN` / `FAIL`** (`Δθ°`, gain drift `%`, cross-validated shear residual `N`).
+  - **Live true-accel & inertia-subtracted Scope channels:** once calibrated (or auto-loaded from an existing file in the subject folder), open the **`Scope`** drawer to plot `cal_a_surge_ms2`, `cal_a_sway_ms2`, `cal_fy_comp_N`, and `cal_fx_comp_N` live.
+- **Offline CLI (for any saved `.npz`):**
 
 ```bash
 # 1. Pre-experiment calibration (saves accel_cal.json + accel_cal_report.png alongside the .npz):

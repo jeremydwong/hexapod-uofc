@@ -840,18 +840,23 @@ def generate_html_report(
     Returns dict with keys: `html_path`, `out_dir`, `figures` (list[Path]), `analysis`.
     """
     res = analyze_session(npz_path)
-    # Optional unloaded accel_cal.json overlay
-    resolved_cal = Path(cal_path).expanduser() if cal_path is not None else (res["path"].parent / "accel_cal.json")
-    if resolved_cal.is_file() and res["inertial"].get("available") and res["inertial"].get("comp"):
+    # Optional unloaded accel_cal*.json overlay (newest timestamped cal in same folder if --cal omitted)
+    if res["inertial"].get("available") and res["inertial"].get("comp"):
         try:
             from uofc_hexa.expt import accel_cal
-            cal_obj = accel_cal.load_calibration_json(resolved_cal)
-            K_tot = np.asarray(cal_obj["K_total"], dtype=np.float64)
-            comp = res["inertial"]["comp"]
-            ai_stack = np.column_stack([comp["m_ai"][ch] for ch in accel_cal.AUX_CHANNELS])
-            fy_art = ai_stack @ K_tot[1]
-            comp["fy_cal"] = comp["m_fy"] - fy_art
-            res["accel_cal_used"] = str(resolved_cal)
+            if cal_path is not None:
+                resolved_cal = Path(cal_path).expanduser()
+            else:
+                cands = accel_cal.find_calibration_jsons(res["path"].parent)
+                resolved_cal = cands[-1] if cands else (res["path"].parent / "accel_cal.json")
+            if resolved_cal.is_file():
+                cal_obj = accel_cal.load_calibration_json(resolved_cal)
+                K_tot = np.asarray(cal_obj["K_total"], dtype=np.float64)
+                comp = res["inertial"]["comp"]
+                ai_stack = np.column_stack([comp["m_ai"][ch] for ch in accel_cal.AUX_CHANNELS])
+                fy_art = ai_stack @ K_tot[1]
+                comp["fy_cal"] = comp["m_fy"] - fy_art
+                res["accel_cal_used"] = str(resolved_cal)
         except Exception:
             pass
     target_dir = Path(out_dir).expanduser() if out_dir is not None else (res["path"].parent / f"{res['stem']}_report")

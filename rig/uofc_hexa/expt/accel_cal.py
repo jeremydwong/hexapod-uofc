@@ -104,16 +104,16 @@ def _detect_aux_channels(data: np.ndarray, col: dict[str, int], t_rel: np.ndarra
     return {"channels": info, "active_mask": active_mask, "warnings": warnings}
 
 
-def _extract_fresh_pose_samples(
-    z: Any,
+def _extract_fresh_pose_samples_arrays(
     t_sg: np.ndarray,
     pose_1k: np.ndarray,
+    relay_arr: np.ndarray | None = None,
+    relay_fields: list[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, str]:
     """Extract unique fresh ForceSeatDI pose readback timestamps & `[sway, surge]` (mm) without FOH artifacts."""
-    if "relay" in z and len(z["relay"]) > 5 and "relay_fields" in z:
-        relay = z["relay"].astype(np.float64)
-        rfields = [str(f) for f in z["relay_fields"]]
-        rcol = {f: i for i, f in enumerate(rfields)}
+    if relay_arr is not None and len(relay_arr) > 5 and relay_fields:
+        relay = np.asarray(relay_arr, dtype=np.float64)
+        rcol = {str(f): i for i, f in enumerate(relay_fields)}
         if all(k in rcol for k in ("sg_t", "act_sway", "act_surge", "read_err")):
             r_t = relay[:, rcol["sg_t"]]
             r_xy = np.column_stack([relay[:, rcol["act_sway"]], relay[:, rcol["act_surge"]]])
@@ -122,7 +122,6 @@ def _extract_fresh_pose_samples(
             r_t = r_t[ok]
             r_xy = r_xy[ok]
             if len(r_t) >= 5:
-                # Keep every fresh poll where pose actually updated, plus anchor points every ~50 ms while still
                 keep = [0]
                 last_t = float(r_t[0])
                 for i in range(1, len(r_t)):
@@ -135,10 +134,19 @@ def _extract_fresh_pose_samples(
                 idx = np.asarray(keep, dtype=int)
                 return r_t[idx], r_xy[idx], "relay_fresh_polls"
 
-    # Fallback: subsample pose_1khz_mm cleanly (every 10 ms)
     valid = np.all(np.isfinite(pose_1k[:, :2]), axis=1)
     idx = np.flatnonzero(valid)[::10]
     return t_sg[idx], pose_1k[idx, :2], "pose_1khz_subsampled"
+
+
+def _extract_fresh_pose_samples(
+    z: Any,
+    t_sg: np.ndarray,
+    pose_1k: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    relay_arr = z["relay"] if ("relay" in z and len(z["relay"]) > 5) else None
+    relay_fields = [str(f) for f in z["relay_fields"]] if ("relay_fields" in z) else None
+    return _extract_fresh_pose_samples_arrays(t_sg, pose_1k, relay_arr=relay_arr, relay_fields=relay_fields)
 
 
 def _extract_move_segments(
@@ -258,29 +266,61 @@ def _double_integrate_move(
     return ai_z, d_acc
 
 
-def calibrate_from_npz(
-    npz_path: str | Path,
+def is_calibration_protocol(protocol_name: str | None, protocol_spec: dict[str, Any] | None = None) -> bool:
+    """Return True if this protocol is an accelerometer calibration sweep."""
+    if isinstance(protocol_spec, dict) and bool(protocol_spec.get("calibration_sweep")):
+        return True
+    return "accel_cal" in str(protocol_name or "").strip().lower()
+
+
+def find_calibration_jsons(folder: str | Path) -> list[Path]:
+    """Return timestamped `accel_cal_*.json` (and legacy `accel_cal.json`) in `folder`, oldest -> newest."""
+    root = Path(folder)
+    if not root.is_dir():
+        return []
+    found = [
+        p for p in root.glob("accel_cal*.json")
+        if p.is_file() and (p.name == "accel_cal.json" or p.name.startswith("accel_cal_"))
+    ]
+    found.sort(key=lambda p: (p.stat().st_mtime, p.name))
+    return found
+
+
+def calibrate_from_arrays(
+    t: np.ndarray,
+    data: np.ndarray,
+    fields: list[str],
     *,
+    pose_1khz_mm: np.ndarray | None = None,
+    relay_arr: np.ndarray | None = None,
+    relay_fields: list[str] | None = None,
+    source_label: str = "live_stream",
+    protocol_name: str = "accel_cal_sweep",
     max_lag_ms: int = 200,
 ) -> dict[str, Any]:
-    """Fit accelerometer-to-platform calibration `S`, pose lag `Δt_pose`, and unloaded `K_plate`."""
-    path = Path(npz_path).expanduser().resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"Calibration recording not found: {path}")
+    """Fit accelerometer-to-platform calibration `S`, pose lag `Δt_pose`, and unloaded `K_plate` from arrays."""
+    t_arr = np.asarray(t, dtype=np.float64)
+    data_arr = np.asarray(data, dtype=np.float64)
+    col = {str(f): i for i, f in enumerate(fields)}
+    t_rel = t_arr - t_arr[0] if len(t_arr) else np.zeros(0)
+    pose_1k = (
+        np.asarray(pose_1khz_mm, dtype=np.float64)
+        if (pose_1khz_mm is not None and len(pose_1khz_mm) == len(t_arr))
+        else np.full((len(t_arr), 3), np.nan)
+    )
+    t_pose, xy_pose_mm, pose_source = _extract_fresh_pose_samples_arrays(
+        t_arr, pose_1k, relay_arr=relay_arr, relay_fields=relay_fields
+    )
+    # If pose_1k wasn't supplied directly, build it from fresh pose samples for soft-start arrival checks
+    if pose_1khz_mm is None and len(t_pose) >= 2 and len(t_arr) > 0:
+        pose_1k = np.full((len(t_arr), 3), np.nan, dtype=np.float64)
+        pose_1k[:, 0] = np.interp(t_arr, t_pose, xy_pose_mm[:, 0], left=np.nan, right=np.nan)
+        pose_1k[:, 1] = np.interp(t_arr, t_pose, xy_pose_mm[:, 1], left=np.nan, right=np.nan)
 
-    with np.load(path, allow_pickle=False) as z:
-        fields = [str(f) for f in z["fields"]]
-        col = {f: i for i, f in enumerate(fields)}
-        data = z["data"].astype(np.float64)
-        t = z["t"].astype(np.float64) if "t" in z else data[:, col["t"]].astype(np.float64)
-        t_rel = t - t[0] if len(t) else np.zeros(0)
-        pose_1k = (
-            z["pose_1khz_mm"].astype(np.float64)
-            if ("pose_1khz_mm" in z and len(z["pose_1khz_mm"]) == len(t))
-            else np.full((len(t), 3), np.nan)
-        )
-        meta = json.loads(str(z["meta_json"])) if "meta_json" in z else {}
-        t_pose, xy_pose_mm, pose_source = _extract_fresh_pose_samples(z, t, pose_1k)
+    path = Path(source_label)
+    t = t_arr
+    data = data_arr
+    meta = {"name": protocol_name}
 
     if len(t) < 200:
         raise ValueError("Recording is too short for calibration (< 200 samples).")
@@ -535,6 +575,134 @@ def calibrate_from_npz(
         },
     }
     return cal
+
+
+def calibrate_from_npz(
+    npz_path: str | Path,
+    *,
+    max_lag_ms: int = 200,
+) -> dict[str, Any]:
+    """Fit accelerometer-to-platform calibration `S`, pose lag `Δt_pose`, and unloaded `K_plate` from a `.npz`."""
+    path = Path(npz_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Calibration recording not found: {path}")
+
+    with np.load(path, allow_pickle=False) as z:
+        fields = [str(f) for f in z["fields"]]
+        col = {f: i for i, f in enumerate(fields)}
+        data = z["data"].astype(np.float64)
+        t = z["t"].astype(np.float64) if "t" in z else data[:, col["t"]].astype(np.float64)
+        pose_1k = (
+            z["pose_1khz_mm"].astype(np.float64)
+            if ("pose_1khz_mm" in z and len(z["pose_1khz_mm"]) == len(t))
+            else None
+        )
+        relay_arr = z["relay"].astype(np.float64) if ("relay" in z and len(z["relay"]) > 5) else None
+        relay_fields = [str(f) for f in z["relay_fields"]] if ("relay_fields" in z) else None
+        meta = json.loads(str(z["meta_json"])) if "meta_json" in z else {}
+
+    return calibrate_from_arrays(
+        t,
+        data,
+        fields,
+        pose_1khz_mm=pose_1k,
+        relay_arr=relay_arr,
+        relay_fields=relay_fields,
+        source_label=str(path),
+        protocol_name=str(meta.get("name") or path.stem),
+        max_lag_ms=max_lag_ms,
+    )
+
+
+def calibrate_from_raw_streams(
+    state_bin: str | Path,
+    relay_bin: str | Path | None = None,
+    *,
+    sg_t_start: float | None = None,
+    sg_t_end: float | None = None,
+    protocol_name: str = "accel_cal_sweep",
+    max_lag_ms: int = 200,
+) -> dict[str, Any]:
+    """Calibrate directly from live flushed `.bin` streams during an active `hexapod-expt-run` session."""
+    from uofc_hexa.expt import packet, recorder, relay as relay_mod
+
+    _state_hdr, state_rec = recorder.read_binary_stream(state_bin)
+    if len(state_rec) < 200:
+        raise ValueError(f"Not enough flushed state samples yet ({len(state_rec)})")
+    state_fields = list(state_rec.dtype.names or packet.FIELDS)
+    if state_fields and state_fields[0] == "host_t":
+        pkt_fields = state_fields[1:]
+    else:
+        pkt_fields = list(packet.FIELDS)
+    data = recorder._struct_to_2d(state_rec, pkt_fields)
+    col = {f: i for i, f in enumerate(pkt_fields)}
+    t = data[:, col["t"]].astype(np.float64)
+
+    mask = np.ones(len(t), dtype=bool)
+    if sg_t_start is not None:
+        mask &= t >= (float(sg_t_start) - 1.0)
+    if sg_t_end is not None:
+        mask &= t <= (float(sg_t_end) + 1.0)
+    t = t[mask]
+    data = data[mask]
+
+    relay_arr = None
+    relay_fields = None
+    if relay_bin is not None and Path(relay_bin).is_file():
+        _r_hdr, r_rec = recorder.read_binary_stream(relay_bin)
+        if len(r_rec) > 5:
+            rf = list(r_rec.dtype.names or relay_mod.FIELDS)
+            if rf and rf[0] == "sg_seq":
+                rf = rf[1:]
+            r_all = recorder._struct_to_2d(r_rec, rf)
+            rcol = {f: i for i, f in enumerate(rf)}
+            if "sg_t" in rcol and len(t) > 0:
+                rm = np.isfinite(r_all[:, rcol["sg_t"]]) & (r_all[:, rcol["sg_t"]] >= t[0] - 0.5) & (r_all[:, rcol["sg_t"]] <= t[-1] + 0.5)
+                r_all = r_all[rm]
+            if len(r_all) > 5:
+                relay_arr = r_all
+                relay_fields = rf
+
+    return calibrate_from_arrays(
+        t,
+        data,
+        pkt_fields,
+        relay_arr=relay_arr,
+        relay_fields=relay_fields,
+        source_label=str(state_bin),
+        protocol_name=protocol_name,
+        max_lag_ms=max_lag_ms,
+    )
+
+
+def compute_live_calibrated_sample(
+    s_pkt: Any,
+    cal: dict[str, Any],
+    ai_baseline_v: np.ndarray | list[float] | None = None,
+) -> tuple[float, float, float, float]:
+    """Compute live `(a_sway_ms2, a_surge_ms2, fx_comp_N, fy_comp_N)` from one Speedgoat state packet."""
+    ai13 = float(getattr(s_pkt, "ai13", 0.0))
+    ai14 = float(getattr(s_pkt, "ai14", 0.0))
+    ai15 = float(getattr(s_pkt, "ai15", 0.0))
+    if ai_baseline_v is not None and len(ai_baseline_v) == 3:
+        b0, b1, b2 = float(ai_baseline_v[0]), float(ai_baseline_v[1]), float(ai_baseline_v[2])
+    else:
+        aux = cal.get("aux_channels") or {}
+        b0 = float((aux.get("ai13") or {}).get("baseline_v", 0.0))
+        b1 = float((aux.get("ai14") or {}).get("baseline_v", 0.0))
+        b2 = float((aux.get("ai15") or {}).get("baseline_v", 0.0))
+    d0, d1, d2 = ai13 - b0, ai14 - b1, ai15 - b2
+
+    S = cal.get("S_ms2_per_v") or [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    a_sway = S[0][0] * d0 + S[0][1] * d1 + S[0][2] * d2
+    a_surge = S[1][0] * d0 + S[1][1] * d1 + S[1][2] * d2
+
+    K_tot = cal.get("K_total") or [[0.0, 0.0, 0.0]] * 6
+    fx_raw = (float(getattr(s_pkt, "ai1", 0.0)) + float(getattr(s_pkt, "ai7", 0.0))) * float(BERTEC_GAINS[0])
+    fy_raw = (float(getattr(s_pkt, "ai2", 0.0)) + float(getattr(s_pkt, "ai8", 0.0))) * float(BERTEC_GAINS[1])
+    fx_art = K_tot[0][0] * d0 + K_tot[0][1] * d1 + K_tot[0][2] * d2
+    fy_art = K_tot[1][0] * d0 + K_tot[1][1] * d1 + K_tot[1][2] * d2
+    return (float(a_sway), float(a_surge), float(fx_raw - fx_art), float(fy_raw - fy_art))
 
 
 def strip_cal_diagnostics(cal: dict[str, Any]) -> dict[str, Any]:
