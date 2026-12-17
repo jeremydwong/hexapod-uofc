@@ -734,29 +734,147 @@ def load_calibration_json(path: str | Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def _zero_phase_lowpass(x: np.ndarray, *, fs_hz: float = 1000.0, cutoff_hz: float = 30.0) -> np.ndarray:
+    """Zero-phase pure-NumPy low-pass filter (two-pass boxcar, -3 dB at `cutoff_hz`)."""
+    arr = np.asarray(x, dtype=np.float64)
+    if cutoff_hz <= 0.0 or fs_hz <= 0.0 or arr.shape[0] < 5:
+        return arr.copy()
+    win = int(round(0.319 * float(fs_hz) / float(cutoff_hz)))
+    win = max(3, win | 1)
+    if win >= arr.shape[0]:
+        return arr.copy()
+    kernel = np.full(win, 1.0 / win, dtype=np.float64)
+    half = win // 2
+
+    def _filt_1d(sig: np.ndarray) -> np.ndarray:
+        y = np.convolve(np.pad(sig, half, mode="edge"), kernel, mode="valid")
+        y = np.convolve(np.pad(y[::-1], half, mode="edge"), kernel, mode="valid")[::-1]
+        return y
+
+    if arr.ndim == 1:
+        return _filt_1d(arr)
+    return np.column_stack([_filt_1d(arr[:, j]) for j in range(arr.shape[1])])
+
+
+def _estimate_quiet_drift_baseline(
+    t: np.ndarray,
+    ai_aux: np.ndarray,
+    quiet_mask: np.ndarray,
+    *,
+    pad_s: float = 0.20,
+    max_chunk_s: float = 5.0,
+) -> np.ndarray:
+    """Track slow accelerometer DC drift across an entire session from stationary (quiet) windows.
+
+    Erodes `quiet_mask` by `±pad_s` around moving intervals so deceleration tails cannot bias
+    the baseline, computes `(t_mid, median_v)` anchors across each quiet interval (splitting long
+    quiet-stance blocks every `max_chunk_s`), and linearly interpolates `baseline_v(t)` smoothly.
+    """
+    n = len(t)
+    q = np.asarray(quiet_mask, dtype=bool).copy()
+    if n < 20 or int(np.sum(q)) < 10:
+        return np.broadcast_to(np.median(ai_aux, axis=0), ai_aux.shape).copy()
+
+    # Erode quiet mask by pad_s around any non-quiet (moving) samples
+    dt_med = float(np.median(np.diff(t))) if n > 1 else 0.001
+    pad_n = max(1, int(round(pad_s / max(dt_med, 1e-4))))
+    moving = ~q
+    if np.any(moving):
+        # Fast morphological dilation of `moving` via prefix sum
+        cs = np.concatenate([[0], np.cumsum(moving.astype(np.int64))])
+        idx = np.arange(n)
+        lo = np.maximum(0, idx - pad_n)
+        hi = np.minimum(n, idx + pad_n + 1)
+        eroded_q = (cs[hi] - cs[lo]) == 0
+        if int(np.sum(eroded_q)) >= 20:
+            q = eroded_q
+
+    # Extract contiguous quiet spans and split long spans into max_chunk_s anchors
+    anchors_t: list[float] = []
+    anchors_v: list[np.ndarray] = []
+    max_chunk_n = max(50, int(round(max_chunk_s / max(dt_med, 1e-4))))
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], q.astype(np.int8), [0]])))
+    for i0, i1 in zip(edges[0::2], edges[1::2]):
+        span = int(i1 - i0)
+        if span < 20:
+            continue
+        n_chunks = max(1, int(math.ceil(span / max_chunk_n)))
+        bounds = np.linspace(i0, i1, n_chunks + 1, dtype=int)
+        for c0, c1 in zip(bounds[:-1], bounds[1:]):
+            if c1 - c0 >= 10:
+                anchors_t.append(float(0.5 * (t[c0] + t[c1 - 1])))
+                anchors_v.append(np.median(ai_aux[c0:c1], axis=0))
+
+    if len(anchors_t) < 2:
+        med = np.median(ai_aux[q], axis=0) if int(np.sum(q)) >= 5 else np.median(ai_aux, axis=0)
+        return np.broadcast_to(med, ai_aux.shape).copy()
+
+    at = np.asarray(anchors_t, dtype=np.float64)
+    av = np.vstack(anchors_v)
+    return np.column_stack([np.interp(t, at, av[:, j]) for j in range(ai_aux.shape[1])])
+
+
 def apply_plate_inertial_compensation(
     data: np.ndarray,
     col: dict[str, int],
     cal: dict[str, Any],
     *,
     baseline_mask: np.ndarray | None = None,
+    t: np.ndarray | None = None,
+    track_drift: bool = True,
+    lp_hz: float | None = 30.0,
+    fs_hz: float = 1000.0,
 ) -> dict[str, np.ndarray]:
-    """Subtract calibrated unloaded plate-top inertia `K_plate * ai_aux` from 1 kHz force-plate data.
+    """Post-hoc, non-destructive subtraction of calibrated unloaded plate-top inertia `K_plate * ai_aux`.
 
-    Returns dict with raw & compensated `F_right`, `F_left`, `F_total` (each `(N, 6)` in N / N*m)
-    and calibrated platform acceleration `accel_ms2` (`(N, 2)` `[sway, surge]` in m/s²).
+    Parameters
+    ----------
+    data, col : 1 kHz `(N, K)` state array and `{field: col_idx}` map from a `.npz` bundle.
+    cal : dict loaded from `accel_cal_*.json` (or returned by `calibrate_from_npz`).
+    baseline_mask : optional boolean `(N,)` mask marking stationary samples; defaults to
+        `state not in (S_MOVETGT, S_RETURN)` when `state` is present.
+    t : optional `(N,)` timestamps in seconds (defaults to `data[:, col["t"]]` or `arange / fs_hz`).
+    track_drift : if True (default), smoothly interpolates the quiet accelerometer DC baseline
+        across the entire session to remove slow thermal/electrical drift without distorting moves.
+    lp_hz : optional zero-phase low-pass cutoff (Hz) applied to the accelerometer before multiplying
+        by `K_plate` (default 30 Hz, matching Bertec plate bandwidth and preventing high-frequency
+        accel noise injection). Pass `None` to disable filtering.
+
+    Returns dict with untouched raw forces, compensated forces (`F_right_comp`, `F_left_comp`,
+    `F_total_comp`), subtracted inertial forces, recomputed `cop_comp_mm`, drift-removed
+    `accel_ms2` (`(N, 2)` `[sway, surge]` m/s²), and the subtracted `accel_baseline_v` (`(N, 3)` V).
     """
     arr = np.asarray(data, dtype=np.float64)
+    n = len(arr)
     ai_aux = np.column_stack([arr[:, col[ch]] for ch in AUX_CHANNELS])
+
+    if t is not None and len(t) == n:
+        t_arr = np.asarray(t, dtype=np.float64)
+    elif "t" in col:
+        t_arr = arr[:, col["t"]].astype(np.float64)
+    else:
+        t_arr = np.arange(n, dtype=np.float64) / max(float(fs_hz), 1.0)
+
     if baseline_mask is not None and int(np.sum(baseline_mask)) >= 5:
-        base = np.median(ai_aux[baseline_mask], axis=0)
+        q_mask = np.asarray(baseline_mask, dtype=bool)
     elif "state" in col:
         st = np.rint(arr[:, col["state"]]).astype(int)
-        q = (st != S_MOVETGT) & (st != S_RETURN)
-        base = np.median(ai_aux[q], axis=0) if int(np.sum(q)) >= 10 else np.median(ai_aux, axis=0)
+        q_mask = (st != S_MOVETGT) & (st != S_RETURN)
     else:
-        base = np.median(ai_aux, axis=0)
-    ai_d = ai_aux - base[None, :]
+        q_mask = np.ones(n, dtype=bool)
+
+    if track_drift and baseline_mask is None:
+        base_curve = _estimate_quiet_drift_baseline(t_arr, ai_aux, q_mask)
+    else:
+        med = np.median(ai_aux[q_mask], axis=0) if int(np.sum(q_mask)) >= 5 else np.median(ai_aux, axis=0)
+        base_curve = np.broadcast_to(med, ai_aux.shape).copy()
+
+    ai_d = ai_aux - base_curve
+    ai_for_k = (
+        _zero_phase_lowpass(ai_d, fs_hz=fs_hz, cutoff_hz=float(lp_hz))
+        if (lp_hz is not None and float(lp_hz) > 0.0)
+        else ai_d
+    )
 
     K_r = np.asarray(cal["K_right"], dtype=np.float64)
     K_l = np.asarray(cal["K_left"], dtype=np.float64)
@@ -764,19 +882,38 @@ def apply_plate_inertial_compensation(
 
     F_r_raw = arr[:, [col[f"ai{i}"] for i in range(1, 7)]] * BERTEC_GAINS[None, :]
     F_l_raw = arr[:, [col[f"ai{i}"] for i in range(7, 13)]] * BERTEC_GAINS[None, :]
-    F_r_art = ai_d @ K_r.T
-    F_l_art = ai_d @ K_l.T
+    F_r_raw[:, 2] *= float(forces.FZ_SIGN)
+    F_l_raw[:, 2] *= float(forces.FZ_SIGN)
+
+    F_r_art = ai_for_k @ K_r.T
+    F_l_art = ai_for_k @ K_l.T
     F_r_comp = F_r_raw - F_r_art
     F_l_comp = F_l_raw - F_l_art
+
+    # Recompute combined CoP from compensated per-plate loads
+    loads_comp = np.stack([F_r_comp, F_l_comp], axis=1)  # (N, 2, 6)
+    pc, loaded = forces.plate_cops(loads_comp)
+    fz_p = loads_comp[:, :, 2]
+    w = np.where(loaded, fz_p, 0.0)
+    wsum = w.sum(axis=-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cop_comp_mm = (np.nan_to_num(pc) * w[:, :, None]).sum(axis=1) / wsum[:, None]
+    cop_comp_mm[wsum <= 0.0] = np.nan
+
     return {
         "F_right_raw": F_r_raw,
         "F_left_raw": F_l_raw,
         "F_total_raw": F_r_raw + F_l_raw,
+        "F_right_inertial": F_r_art,
+        "F_left_inertial": F_l_art,
+        "F_total_inertial": F_r_art + F_l_art,
         "F_right_comp": F_r_comp,
         "F_left_comp": F_l_comp,
         "F_total_comp": F_r_comp + F_l_comp,
-        "F_total_inertial": F_r_art + F_l_art,
-        "accel_ms2": ai_d @ S.T,
+        "cop_comp_mm": cop_comp_mm,
+        "accel_ms2": ai_for_k @ S.T,
+        "accel_raw_ms2": ai_d @ S.T,
+        "accel_baseline_v": base_curve,
     }
 
 

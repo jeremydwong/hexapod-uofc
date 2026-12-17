@@ -408,6 +408,48 @@ class TestAccelCalibration(unittest.TestCase):
             self.assertTrue(srv.handle_command("cal_accel"))
             self.assertEqual(cmds_seen, ["cal_accel"])
 
+    def test_continuous_drift_removal_and_standalone_compensate_forces(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "compensate_forces_standalone", REPO_ROOT / "examples" / "compensate_forces.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cal_npz = td_p / "cal.npz"
+            drift_npz = td_p / "drifting_session.npz"
+            _make_unloaded_cal_npz(cal_npz, mount_yaw_deg=15.0, pose_lag_ms=10, plate_mass_kg_each=9.0, drift_mv_min=0.0, seed=5)
+            # Heavy +300 mV/min thermal drift (70 mV over 14 s!)
+            _make_unloaded_cal_npz(drift_npz, mount_yaw_deg=15.0, pose_lag_ms=10, plate_mass_kg_each=9.0, drift_mv_min=300.0, seed=6)
+
+            cal = accel_cal.calibrate_from_npz(cal_npz)
+            cal_json = accel_cal.save_calibration_json(cal, td_p / "accel_cal_20261216_150000.json")
+
+            with np.load(drift_npz, allow_pickle=False) as z:
+                fields = [str(f) for f in z["fields"]]
+                col = {f: i for i, f in enumerate(fields)}
+                t = z["t"].astype(np.float64)
+                data = z["data"].astype(np.float64)
+
+            comp_static = accel_cal.apply_plate_inertial_compensation(data, col, cal, t=t, track_drift=False, lp_hz=30.0)
+            comp_drift = accel_cal.apply_plate_inertial_compensation(data, col, cal, t=t, track_drift=True, lp_hz=30.0)
+            standalone = mod.compensate_session(drift_npz, cal_json, track_drift=True, lp_hz=30.0)
+
+            # Static median leaves a big baseline error under 300 mV/min drift; continuous tracking eliminates it!
+            rms_static = float(np.sqrt(np.mean(comp_static["F_total_comp"][:, 1]**2)))
+            rms_drift = float(np.sqrt(np.mean(comp_drift["F_total_comp"][:, 1]**2)))
+            self.assertLess(rms_drift, rms_static * 0.4)
+            self.assertLess(rms_drift, 1.5)
+
+            # Standalone script matches accel_cal to machine precision
+            np.testing.assert_allclose(standalone["F_total_comp"], comp_drift["F_total_comp"], atol=1e-9)
+            np.testing.assert_allclose(standalone["accel_ms2"], comp_drift["accel_ms2"], atol=1e-9)
+            np.testing.assert_allclose(standalone["accel_baseline_v"], comp_drift["accel_baseline_v"], atol=1e-9)
+
 
 if __name__ == "__main__":
     unittest.main()
