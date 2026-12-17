@@ -823,6 +823,203 @@ def _plot_inertial(res: dict[str, Any], out_svg: Path) -> Path | None:
     return saved
 
 
+def _plot_surge_pos_and_forces(res: dict[str, Any], out_svg: Path) -> Path | None:
+    """Plot time-aligned surges with Position + Raw vs. Compensated Forces stacked on ONE shared X-axis."""
+    trials = res.get("trials") or []
+    surge_trials = [ti for ti in trials if ti.get("axis") == "surge"]
+    if not surge_trials:
+        return None
+
+    data = res["data"]
+    col = res["col"]
+    t_arr = res["t"]
+    n = len(t_arr)
+    pre_n, post_n = 200, 1100  # -200 .. +1100 ms at 1 kHz
+    t_ep_ms = np.arange(-pre_n, post_n, dtype=np.float64)
+    step = 2  # 500 Hz display decimation keeps SVG crisp and lightweight
+    t_plot = t_ep_ms[::step]
+
+    sp_su = data[:, col["sp_surge"]].astype(np.float64)
+    has_pose = bool(res.get("has_pose"))
+    pose_su = res["pose_1k"][:, 1].astype(np.float64) if has_pose else np.full(n, np.nan)
+
+    cal_comp = res.get("cal_comp")
+    cal_obj = res.get("cal_obj") or {}
+    pose_lag_n = int(cal_obj.get("pose_lag_ms", 0) or 0)
+    force_lag_ms = int(cal_obj.get("force_lag_ms", 0) or 0)
+
+    if cal_comp is not None:
+        from uofc_hexa.expt import accel_cal
+        f_raw = cal_comp["F_total_raw"]
+        f_comp = cal_comp["F_total_comp"]
+        f_inert = cal_comp["F_total_inertial"]
+        # 20 Hz matched LP view for clean visual comparison alongside raw 1 kHz
+        f_raw_lp = accel_cal._zero_phase_lowpass(f_raw, fs_hz=1000.0, cutoff_hz=20.0)
+        f_comp_lp = accel_cal._zero_phase_lowpass(f_comp, fs_hz=1000.0, cutoff_hz=20.0)
+        comp_label = f"Calibrated K_plate (20 Hz LP, amp lag {force_lag_ms:+d} ms)"
+    else:
+        inert = res.get("inertial") or {}
+        comp = inert.get("comp") or {}
+        if not comp or not inert.get("available"):
+            return None
+        f_raw = res["F_tot"]
+        ch_dom = inert["surge_channel"]
+        ai_dom = inert["detrended_dom"]
+        f_inert = np.zeros_like(f_raw)
+        f_inert[:, 1] = float(comp.get("k_early_n_per_v", 0.0)) * ai_dom
+        f_comp = f_raw - f_inert
+        f_raw_lp = np.column_stack([_smooth(f_raw[:, j], 15) for j in range(3)])
+        f_comp_lp = np.column_stack([_smooth(f_comp[:, j], 15) for j in range(3)])
+        comp_label = f"Empirical {ch_dom} early-fit"
+
+    # Classify surge trials into unloaded (Fz < 100 N) vs loaded participant (Fz >= 100 N)
+    valid_surges: list[tuple[dict[str, Any], float]] = []
+    for ti in surge_trials:
+        oi = int(ti["onset_idx"])
+        if oi >= pre_n and oi + post_n <= n:
+            fz_med = float(np.median(f_raw[oi - pre_n : oi + post_n, 2]))
+            valid_surges.append((ti, fz_med))
+    if not valid_surges:
+        return None
+
+    unloaded_surges = [ti for ti, fz in valid_surges if fz < 100.0]
+    loaded_surges = [ti for ti, fz in valid_surges if fz >= 100.0]
+
+    # Build up to 2 columns: (Unloaded | Loaded) if both present, else (Individual | Mean)
+    col_specs: list[tuple[str, list[dict[str, Any]], bool]] = []
+    if unloaded_surges and loaded_surges:
+        col_specs.append((f"Unloaded Calibration Surges (Fz ≈ 0 N, N={len(unloaded_surges)})", unloaded_surges[:4], False))
+        col_specs.append((f"Loaded Participant Surges (Fz ≈ {np.median([fz for _, fz in valid_surges if fz >= 100.0]):.0f} N, N={len(loaded_surges)})", loaded_surges[:4], False))
+    else:
+        grp = loaded_surges if loaded_surges else unloaded_surges
+        tag = "Loaded Participant" if loaded_surges else "Unloaded"
+        col_specs.append((f"{tag} Individual Surges (first {min(4, len(grp))})", grp[:4], False))
+        col_specs.append((f"{tag} Sign-Aligned Surge Average (N={len(grp)})", grp, True))
+
+    n_cols = len(col_specs)
+    fig, axes = plt.subplots(3, n_cols, figsize=(7.2 * n_cols, 9.6), sharex=True, squeeze=False)
+    fig.suptitle(
+        f"Time-Aligned Surges: Platform Position + Raw vs. Compensated Forces — {res['stem']}\n({comp_label})",
+        fontsize=12.2, fontweight="bold",
+    )
+
+    palette = ("#2563eb", "#ea580c", "#10b981", "#7c3aed")
+    for c_i, (col_title, grp, is_avg) in enumerate(col_specs):
+        ax_pos = axes[0, c_i]
+        ax_fy = axes[1, c_i]
+        ax_fxz = axes[2, c_i]
+
+        if not is_avg:
+            rms_raw_list: list[float] = []
+            rms_cmp_list: list[float] = []
+            for k, ti in enumerate(grp):
+                oi = int(ti["onset_idx"])
+                sl = slice(oi - pre_n, oi + post_n)
+                clr = palette[k % len(palette)]
+                lbl = f"T{ti['trial']} ({ti['distance_mm']:+.0f} mm)"
+                # Position (cmd dashed, actual solid lag-shifted if calibrated)
+                ax_pos.plot(t_plot, sp_su[sl][::step], ls="--", lw=1.0, color=clr, alpha=0.65)
+                if has_pose:
+                    p_sl = slice(max(0, oi - pre_n + pose_lag_n), min(n, oi + post_n + pose_lag_n))
+                    p_seg = pose_su[p_sl]
+                    if len(p_seg) == pre_n + post_n:
+                        ax_pos.plot(t_plot, p_seg[::step], lw=1.6, color=clr, label=lbl)
+                    else:
+                        ax_pos.plot(t_plot, pose_su[sl][::step], lw=1.6, color=clr, label=lbl)
+                else:
+                    ax_pos.plot(t_plot, sp_su[sl][::step], lw=1.5, color=clr, label=lbl)
+
+                # Zero pre-onset baseline on forces for clean overlay
+                fy_r0 = float(np.median(f_raw_lp[oi - pre_n : oi, 1]))
+                fy_c0 = float(np.median(f_comp_lp[oi - pre_n : oi, 1]))
+                fy_r = f_raw_lp[sl, 1] - fy_r0
+                fy_c = f_comp_lp[sl, 1] - fy_c0
+                fy_i = f_inert[sl, 1] - float(np.median(f_inert[oi - pre_n : oi, 1]))
+                rms_raw_list.append(float(np.sqrt(np.mean(fy_r ** 2))))
+                rms_cmp_list.append(float(np.sqrt(np.mean(fy_c ** 2))))
+
+                ax_fy.plot(t_plot, fy_r[::step], lw=1.0, ls="--", color=clr, alpha=0.45,
+                           label="Raw Fy (dashed)" if k == 0 else None)
+                ax_fy.plot(t_plot, fy_c[::step], lw=1.8, color=clr,
+                           label=f"Comp Fy {lbl}" if k < 2 else None)
+                if k == 0:
+                    ax_fy.plot(t_plot, fy_i[::step], lw=1.0, ls=":", color="#0f766e", alpha=0.85,
+                               label="Subtracted K·acc (T" + str(ti["trial"]) + ")")
+
+                # Row 3: Fx (ML shear) raw vs comp on first 2 surges + Fz delta on first surge
+                if k < 2:
+                    fx_r = f_raw_lp[sl, 0] - float(np.median(f_raw_lp[oi - pre_n : oi, 0]))
+                    fx_c = f_comp_lp[sl, 0] - float(np.median(f_comp_lp[oi - pre_n : oi, 0]))
+                    ax_fxz.plot(t_plot, fx_r[::step], lw=0.9, ls="--", color=clr, alpha=0.45,
+                                label="Raw Fx (dashed)" if k == 0 else None)
+                    ax_fxz.plot(t_plot, fx_c[::step], lw=1.4, color=clr,
+                                label=f"Comp Fx T{ti['trial']}")
+                if k == 0:
+                    fz_r = f_raw_lp[sl, 2] - float(np.median(f_raw_lp[oi - pre_n : oi, 2]))
+                    fz_c = f_comp_lp[sl, 2] - float(np.median(f_comp_lp[oi - pre_n : oi, 2]))
+                    ax_fxz.plot(t_plot, fz_r[::step], lw=0.9, ls="--", color="#64748b", alpha=0.5, label="Raw ΔFz")
+                    ax_fxz.plot(t_plot, fz_c[::step], lw=1.2, color="#0f172a", alpha=0.85, label="Comp ΔFz")
+
+            ax_pos.set_title(col_title + " — Position (dashed=cmd, solid=actual)", fontsize=9.8, fontweight="bold")
+            ax_fy.set_title(
+                f"AP Shear Fy: Raw → Compensated (mean RMS {np.mean(rms_raw_list):.1f} → {np.mean(rms_cmp_list):.1f} N)",
+                fontsize=9.6, fontweight="bold",
+            )
+            ax_fxz.set_title("ML Shear Fx & Vertical ΔFz: Raw (dashed) vs. Compensated (solid)", fontsize=9.6, fontweight="bold")
+        else:
+            # Sign-aligned average (flip negative surges so all surges point +)
+            sp_mat, act_mat, fyr_mat, fyc_mat, fyi_mat, fxr_mat, fxc_mat = [], [], [], [], [], [], []
+            for ti in grp:
+                oi = int(ti["onset_idx"])
+                sl = slice(oi - pre_n, oi + post_n)
+                sgn = 1.0 if float(ti["distance_mm"]) >= 0.0 else -1.0
+                sp_mat.append(sgn * sp_su[sl])
+                if has_pose:
+                    p_sl = slice(max(0, oi - pre_n + pose_lag_n), min(n, oi + post_n + pose_lag_n))
+                    p_seg = pose_su[p_sl]
+                    act_mat.append(sgn * (p_seg if len(p_seg) == pre_n + post_n else pose_su[sl]))
+                fyr_mat.append(sgn * (f_raw_lp[sl, 1] - float(np.median(f_raw_lp[oi - pre_n : oi, 1]))))
+                fyc_mat.append(sgn * (f_comp_lp[sl, 1] - float(np.median(f_comp_lp[oi - pre_n : oi, 1]))))
+                fyi_mat.append(sgn * (f_inert[sl, 1] - float(np.median(f_inert[oi - pre_n : oi, 1]))))
+                fxr_mat.append(f_raw_lp[sl, 0] - float(np.median(f_raw_lp[oi - pre_n : oi, 0])))
+                fxc_mat.append(f_comp_lp[sl, 0] - float(np.median(f_comp_lp[oi - pre_n : oi, 0])))
+            m_sp = np.mean(sp_mat, axis=0)
+            ax_pos.plot(t_plot, m_sp[::step], ls="--", lw=1.4, color="#2563eb", label="Mean cmd surge")
+            if act_mat:
+                m_act = np.nanmean(act_mat, axis=0)
+                ax_pos.plot(t_plot, m_act[::step], lw=1.8, color="#dc2626", label=f"Mean actual surge (lag -{pose_lag_n} ms)")
+            m_fyr = np.mean(fyr_mat, axis=0)
+            m_fyc = np.mean(fyc_mat, axis=0)
+            m_fyi = np.mean(fyi_mat, axis=0)
+            ax_fy.plot(t_plot, m_fyr[::step], lw=1.3, ls="--", color="#64748b", label="Mean Raw Fy")
+            ax_fy.plot(t_plot, m_fyc[::step], lw=2.0, color="#7c3aed", label="Mean Compensated Fy")
+            ax_fy.plot(t_plot, m_fyi[::step], lw=1.2, ls=":", color="#0f766e", label="Mean Subtracted K·acc")
+            ax_fxz.plot(t_plot, np.mean(fxr_mat, axis=0)[::step], lw=1.2, ls="--", color="#64748b", label="Mean Raw Fx")
+            ax_fxz.plot(t_plot, np.mean(fxc_mat, axis=0)[::step], lw=1.8, color="#2563eb", label="Mean Compensated Fx")
+            ax_pos.set_title(col_title + " — Position", fontsize=9.8, fontweight="bold")
+            ax_fy.set_title(
+                f"Mean AP Shear Fy: {np.sqrt(np.mean(m_fyr**2)):.1f} → {np.sqrt(np.mean(m_fyc**2)):.1f} N RMS",
+                fontsize=9.6, fontweight="bold",
+            )
+            ax_fxz.set_title("Mean ML Shear Fx: Raw vs. Compensated", fontsize=9.6, fontweight="bold")
+
+        for ax in (ax_pos, ax_fy, ax_fxz):
+            ax.axvline(0.0, color="#0f172a", ls=":", lw=1.0, alpha=0.7)
+            ax.axhline(0.0, color="#94a3b8", lw=0.7)
+            ax.set_xlim(-pre_n, post_n)
+            ax.grid(True, alpha=0.3)
+            ax.legend(loc="best", fontsize=7.6, ncol=2)
+        ax_pos.set_ylabel("Surge Position (mm)")
+        ax_fy.set_ylabel("AP Force Fy (N)")
+        ax_fxz.set_ylabel("Fx / ΔFz (N)")
+        ax_fxz.set_xlabel("Time from Speedgoat perturbation onset (ms)")
+
+    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    saved, _ = svg_utils.save_svg(fig, out_svg)
+    plt.close(fig)
+    return saved
+
+
 def _fmt_num(val: float, fmt: str = ".1f", suffix: str = "") -> str:
     return f"{val:{fmt}}{suffix}" if np.isfinite(val) else "—"
 
@@ -841,7 +1038,7 @@ def generate_html_report(
     """
     res = analyze_session(npz_path)
     # Optional unloaded accel_cal*.json overlay (newest timestamped cal in same folder if --cal omitted)
-    if res["inertial"].get("available") and res["inertial"].get("comp"):
+    if res["inertial"].get("available"):
         try:
             from uofc_hexa.expt import accel_cal
             if cal_path is not None:
@@ -851,12 +1048,20 @@ def generate_html_report(
                 resolved_cal = cands[-1] if cands else (res["path"].parent / "accel_cal.json")
             if resolved_cal.is_file():
                 cal_obj = accel_cal.load_calibration_json(resolved_cal)
-                K_tot = np.asarray(cal_obj["K_total"], dtype=np.float64)
-                comp = res["inertial"]["comp"]
-                ai_stack = np.column_stack([comp["m_ai"][ch] for ch in accel_cal.AUX_CHANNELS])
-                fy_art = ai_stack @ K_tot[1]
-                comp["fy_cal"] = comp["m_fy"] - fy_art
+                cal_comp = accel_cal.apply_plate_inertial_compensation(
+                    res["data"], res["col"], cal_obj, t=res["t"], track_drift=True, lp_hz=20.0
+                )
+                res["cal_obj"] = cal_obj
+                res["cal_comp"] = cal_comp
                 res["accel_cal_used"] = str(resolved_cal)
+                if res["inertial"].get("comp"):
+                    K_tot = np.asarray(cal_obj["K_total"], dtype=np.float64)
+                    comp = res["inertial"]["comp"]
+                    ai_stack = np.column_stack([comp["m_ai"][ch] for ch in accel_cal.AUX_CHANNELS])
+                    f_lag = int(cal_obj.get("force_lag_ms", 0) or 0)
+                    ai_stack = accel_cal._shift_rows(ai_stack, f_lag)
+                    fy_art = ai_stack @ K_tot[1]
+                    comp["fy_cal"] = comp["m_fy"] - fy_art
         except Exception:
             pass
     target_dir = Path(out_dir).expanduser() if out_dir is not None else (res["path"].parent / f"{res['stem']}_report")
@@ -879,6 +1084,11 @@ def generate_html_report(
     if p4 is not None:
         figs.append(("4. AI 13–15 Accelerometer & Surge Inertial Compensation",
                      "Auxiliary analog accelerometer diagnostics, kinematic lag & sensitivity fit against commanded surge acceleration, TTL sync verification, and compensated AP shear.", p4))
+
+    p5 = _plot_surge_pos_and_forces(res, target_dir / "05_surge_pos_and_forces.svg")
+    if p5 is not None:
+        figs.append(("5. Time-Aligned Surges: Position + Raw vs. Compensated Forces (Shared X-Axis)",
+                     "Direct stacked comparison of commanded/actual surge position above raw vs. inertia-compensated Fy, Fx, and ΔFz on one shared time axis.", p5))
 
     d = res["drops"]
     subj = res["subject"]

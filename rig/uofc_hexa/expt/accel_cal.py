@@ -866,26 +866,47 @@ def calibrate_from_arrays(
             best_cmd_rms = rms_c
             best_cmd_lag = L
 
-    # ── Unloaded Force-Plate Inertial Matrix K_plate (6x3 per plate, zero lag shift!) ──
-    X_f_rows = []
-    Yr_rows = []
-    Yl_rows = []
+    # ── Unloaded Force-Plate Inertial Matrix K_plate (6x3 per plate) ──
+    # Apply matched 20 Hz zero-phase LP to eliminate errors-in-variables attenuation from >20 Hz
+    # actuator buzz, and fit hardware force-plate filter lag `force_lag_ms` (e.g. +4 ms Bertec amp delay).
+    k_fit_lp_hz = 20.0
+    seg_x_lp: list[np.ndarray] = []
+    seg_yr_lp: list[np.ndarray] = []
+    seg_yl_lp: list[np.ndarray] = []
     for md in move_data:
         t_seg = md["t_seg"]
+        dt_s = float(np.median(np.diff(t_seg))) if len(t_seg) > 1 else 0.001
+        fs_seg = 1.0 / max(dt_s, 1e-4)
         pre = t_seg < (md["meta"]["t_start"] - 0.005)
         fr0 = np.mean(md["f_r"][pre], axis=0) if int(np.sum(pre)) >= 5 else md["f_r"][0]
         fl0 = np.mean(md["f_l"][pre], axis=0) if int(np.sum(pre)) >= 5 else md["f_l"][0]
-        X_f_rows.append(md["ai_z"][:, active_cols])
-        Yr_rows.append(md["f_r"] - fr0[None, :])
-        Yl_rows.append(md["f_l"] - fl0[None, :])
+        seg_x_lp.append(_zero_phase_lowpass(md["ai_z"][:, active_cols], fs_hz=fs_seg, cutoff_hz=k_fit_lp_hz))
+        seg_yr_lp.append(_zero_phase_lowpass(md["f_r"] - fr0[None, :], fs_hz=fs_seg, cutoff_hz=k_fit_lp_hz))
+        seg_yl_lp.append(_zero_phase_lowpass(md["f_l"] - fl0[None, :], fs_hz=fs_seg, cutoff_hz=k_fit_lp_hz))
 
-    X_f = np.vstack(X_f_rows)
-    Y_r = np.vstack(Yr_rows)
-    Y_l = np.vstack(Yl_rows)
+    Y_r = np.vstack(seg_yr_lp)
+    Y_l = np.vstack(seg_yl_lp)
     Y_tot = Y_r + Y_l
 
-    Wr, *_ = np.linalg.lstsq(X_f, Y_r, rcond=None)
-    Wl, *_ = np.linalg.lstsq(X_f, Y_l, rcond=None)
+    best_force_lag = 0
+    best_f_score = float("inf")
+    best_Wr = best_Wl = None
+    best_X_f = None
+    for f_lag in range(-4, 15):
+        X_cand = np.vstack([_shift_rows(xs, f_lag) for xs in seg_x_lp])
+        Wr_c, *_ = np.linalg.lstsq(X_cand, Y_r, rcond=None)
+        Wl_c, *_ = np.linalg.lstsq(X_cand, Y_l, rcond=None)
+        res_tot = Y_tot - X_cand @ (Wr_c + Wl_c)
+        # Score by sum of Fx, Fy, Fz RMS residuals (N)
+        score = sum(float(np.sqrt(np.mean(res_tot[:, i] ** 2))) for i in range(3))
+        if score < best_f_score:
+            best_f_score = score
+            best_force_lag = f_lag
+            best_Wr, best_Wl = Wr_c, Wl_c
+            best_X_f = X_cand
+
+    assert best_Wr is not None and best_Wl is not None and best_X_f is not None
+    Wr, Wl, X_f = best_Wr, best_Wl, best_X_f
     K_right = np.zeros((6, 3), dtype=np.float64)
     K_left = np.zeros((6, 3), dtype=np.float64)
     K_right[:, active_cols] = Wr.T
@@ -956,6 +977,8 @@ def calibrate_from_arrays(
         "pose_fit_r2": r2_per_axis,
         "cmd_actuation_lag_ms": int(best_cmd_lag),
         "cmd_fit_rms_mm": round(best_cmd_rms, 3),
+        "force_lag_ms": int(best_force_lag),
+        "k_fit_lp_hz": float(k_fit_lp_hz),
         "estimated_sens_mv_per_g": sens_mv_per_g,
         "K_right": [[round(float(v), 4) for v in row] for row in K_right],
         "K_left": [[round(float(v), 4) for v in row] for row in K_left],
@@ -1121,6 +1144,23 @@ def load_calibration_json(path: str | Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def _shift_rows(x: np.ndarray, shift_samples: int) -> np.ndarray:
+    """Delay `x` by `shift_samples` (>0 delays `x` so `x(t - shift)` aligns with a lagged signal)."""
+    arr = np.asarray(x, dtype=np.float64)
+    k = int(shift_samples)
+    if k == 0 or len(arr) == 0:
+        return arr
+    out = np.zeros_like(arr)
+    if k > 0:
+        if k < len(arr):
+            out[k:] = arr[:-k]
+    else:
+        n = -k
+        if n < len(arr):
+            out[:-n] = arr[n:]
+    return out
+
+
 def _zero_phase_lowpass(x: np.ndarray, *, fs_hz: float = 1000.0, cutoff_hz: float = 30.0) -> np.ndarray:
     """Zero-phase pure-NumPy low-pass filter (two-pass boxcar, -3 dB at `cutoff_hz`)."""
     arr = np.asarray(x, dtype=np.float64)
@@ -1263,6 +1303,9 @@ def apply_plate_inertial_compensation(
         if (lp_hz is not None and float(lp_hz) > 0.0)
         else ai_d
     )
+    force_lag_ms = int(cal.get("force_lag_ms", 0) or 0)
+    shift_n = int(round(force_lag_ms * float(fs_hz) / 1000.0))
+    ai_for_k_aligned = _shift_rows(ai_for_k, shift_n)
 
     K_r = np.asarray(cal["K_right"], dtype=np.float64)
     K_l = np.asarray(cal["K_left"], dtype=np.float64)
@@ -1273,8 +1316,8 @@ def apply_plate_inertial_compensation(
     F_r_raw[:, 2] *= float(forces.FZ_SIGN)
     F_l_raw[:, 2] *= float(forces.FZ_SIGN)
 
-    F_r_art = ai_for_k @ K_r.T
-    F_l_art = ai_for_k @ K_l.T
+    F_r_art = ai_for_k_aligned @ K_r.T
+    F_l_art = ai_for_k_aligned @ K_l.T
     F_r_comp = F_r_raw - F_r_art
     F_l_comp = F_l_raw - F_l_art
 
@@ -1366,7 +1409,16 @@ def compare_calibrations(
     post_moves = post_diag.get("move_data") or []
     if post_moves:
         K_pre_tot = np.asarray(pre["K_total"], dtype=np.float64)
-        X_post = np.vstack([md["ai_z"] for md in post_moves])
+        pre_f_lag = int(pre.get("force_lag_ms", 0) or 0)
+        pre_lp = float(pre.get("k_fit_lp_hz", 20.0) or 0.0)
+        X_post_rows = []
+        for md in post_moves:
+            t_seg = md["t_seg"]
+            dt_s = float(np.median(np.diff(t_seg))) if len(t_seg) > 1 else 0.001
+            fs_seg = 1.0 / max(dt_s, 1e-4)
+            ax_seg = _zero_phase_lowpass(md["ai_z"], fs_hz=fs_seg, cutoff_hz=pre_lp) if pre_lp > 0.0 else md["ai_z"]
+            X_post_rows.append(_shift_rows(ax_seg, pre_f_lag))
+        X_post = np.vstack(X_post_rows)
         Y_post = post_diag["Y_tot"]
         Y_pred_pre = X_post @ K_pre_tot.T
         cross_fx_rms = round(float(np.sqrt(np.mean((Y_post[:, 0] - Y_pred_pre[:, 0])**2))), 3)
@@ -1566,7 +1618,7 @@ def format_calibration_summary(cal: dict[str, Any], comparison: dict[str, Any] |
         f"  Active channels  : {', '.join(cal['active_aux_channels'])} (axes excited: {', '.join(cal['axes_excited'])})",
         f"  Moves used       : {cal['n_moves_used']} / {cal['n_moves_total']} | Fz median: {cal['fz_median_N']:.1f} N",
         f"  Pose readback lag: {cal['pose_lag_ms']} ms (RMS {cal['pose_fit_rms_mm']:.2f} mm, R² {cal['pose_fit_r2']})",
-        f"  Actuation lag    : {cal['cmd_actuation_lag_ms']} ms (cmd -> physical accel)",
+        f"  Actuation / Force: cmd lag {cal['cmd_actuation_lag_ms']} ms | Bertec amp lag {cal.get('force_lag_ms', 0):+d} ms",
         f"  Sensitivity      : {cal['estimated_sens_mv_per_g']} mV/g | Apparent plate mass: {cal['apparent_plate_mass_kg']} kg",
         f"  Plate Fx cancel  : {cal['plate_cancellation']['Fx_N']['raw_rms']:.2f} -> {cal['plate_cancellation']['Fx_N']['residual_rms']:.2f} N ({cal['plate_cancellation']['Fx_N']['reduction_pct']:.1f}%)",
         f"  Plate Fy cancel  : {cal['plate_cancellation']['Fy_N']['raw_rms']:.2f} -> {cal['plate_cancellation']['Fy_N']['residual_rms']:.2f} N ({cal['plate_cancellation']['Fy_N']['reduction_pct']:.1f}%)",

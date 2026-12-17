@@ -190,7 +190,8 @@ class TestTrialReviewer(unittest.TestCase):
 
             rep = session_report.generate_html_report(npz_path, out_dir=Path(td) / "report_out")
             self.assertTrue(rep["html_path"].is_file() and rep["html_path"].stat().st_size > 20000)
-            self.assertEqual(len(rep["figures"]), 4)
+            self.assertEqual(len(rep["figures"]), 5)
+            self.assertTrue(any(fp.name == "05_surge_pos_and_forces.svg" for fp in rep["figures"]))
             for fp in rep["figures"]:
                 self.assertEqual(fp.suffix, ".svg")
                 self.assertTrue(fp.is_file() and fp.stat().st_size > 2000)

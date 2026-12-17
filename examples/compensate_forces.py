@@ -184,6 +184,14 @@ def compensate_forces(
         if (lp_hz is not None and float(lp_hz) > 0.0)
         else ai_d
     )
+    force_lag_ms = int(cal.get("force_lag_ms", 0) or 0)
+    shift_n = int(round(force_lag_ms * float(fs_hz) / 1000.0))
+    if shift_n > 0 and shift_n < len(ai_filt):
+        ai_aligned = np.vstack([np.zeros((shift_n, ai_filt.shape[1])), ai_filt[:-shift_n]])
+    elif shift_n < 0 and (-shift_n) < len(ai_filt):
+        ai_aligned = np.vstack([ai_filt[-shift_n:], np.zeros((-shift_n, ai_filt.shape[1]))])
+    else:
+        ai_aligned = ai_filt
 
     K_r = np.asarray(cal["K_right"], dtype=np.float64)
     K_l = np.asarray(cal["K_left"], dtype=np.float64)
@@ -191,8 +199,8 @@ def compensate_forces(
 
     F_r_raw = arr[:, [col[f"ai{i}"] for i in range(1, 7)]] * BERTEC_GAINS[None, :]
     F_l_raw = arr[:, [col[f"ai{i}"] for i in range(7, 13)]] * BERTEC_GAINS[None, :]
-    F_r_art = ai_filt @ K_r.T
-    F_l_art = ai_filt @ K_l.T
+    F_r_art = ai_aligned @ K_r.T
+    F_l_art = ai_aligned @ K_l.T
     F_r_comp = F_r_raw - F_r_art
     F_l_comp = F_l_raw - F_l_art
 
