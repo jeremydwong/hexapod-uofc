@@ -58,7 +58,7 @@ from uofc_hexa.expt import (
     relay_worker,
     scope,
 )
-from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_HOMED, S_IDLE, S_MOVETGT, S_RETURN, S_WAIT_COP
+from uofc_hexa.expt.fsm import S_DONE, S_FAULT, S_HOMED, S_IDLE, S_MOVETGT, S_PRE_COP, S_RETURN, S_WAIT_COP
 from uofc_hexa.expt.live_view import (
     animate,
     attach_control_bar,
@@ -75,7 +75,7 @@ from uofc_hexa.hexapod import test_from_park as tfp
 
 SPEEDGOAT_DIR = Path(__file__).resolve().parents[2] / "speedgoat"
 _TERMINAL_STATES = (S_IDLE, S_DONE, S_FAULT)
-_ACTIVE_TTL_STATES = (S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN)
+_ACTIVE_TTL_STATES = (S_PRE_COP, S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN)
 
 
 def _get_voice_engine_cls():
@@ -642,7 +642,7 @@ class Session:
     def pause(self) -> bool:
         """Mid-block pause: latch pause_requested so current trial's recovery finishes cleanly.
 
-        - In S_HOMED: drop start_flag immediately -> HOMED->IDLE without perturbation (resume at k).
+        - In S_PRE_COP / S_HOMED: drop start_flag immediately -> IDLE without perturbation (resume at k).
         - In S_MOVETGT / S_WAIT_COP: keep start_flag=True until S_RETURN starts, then drop (resume at k+1).
         - In S_RETURN: drop start_flag immediately -> finish RETURN->IDLE (resume at k+1).
         """
@@ -656,7 +656,7 @@ class Session:
         self.pause_requested = True
         self._pausing_for_block_idx = None
         self._reset_full_on_idle = False
-        if st in (S_HOMED, S_IDLE):
+        if st in (S_PRE_COP, S_HOMED, S_IDLE):
             self._pause_dropped_in_return = False
             self.cmd.start_flag = False
             self.status = "Pausing (cancelling pre-perturbation wait)..."
@@ -1488,7 +1488,7 @@ class Session:
             self.status = cal_msg
 
         # Track quiet-state aux channel baseline EMA so live calibrated Scope channels ignore slow warm-up drift
-        if st in (S_IDLE, S_HOMED):
+        if st in (S_IDLE, S_PRE_COP, S_HOMED):
             cur_aux = [float(getattr(s, "ai13", 0.0)), float(getattr(s, "ai14", 0.0)), float(getattr(s, "ai15", 0.0))]
             if all(math.isfinite(v) for v in cur_aux):
                 if self._aux_baseline_v is None:

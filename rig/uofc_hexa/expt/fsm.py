@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-S_IDLE, S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN, S_DONE, S_FAULT = 0, 1, 2, 3, 4, 5, 9
+S_IDLE, S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN, S_DONE, S_PRE_COP, S_FAULT = 0, 1, 2, 3, 4, 5, 6, 9
 # Measured safe single-axis targets at home height (M10 limits minus 25 mm), as in load_trials.m.
 LIMITS_MM = {1: (-281.0, 248.0), 2: (-241.0, 241.0)}  # 1 surge, 2 sway
 COLUMNS = ["random_s", "axis", "distance_mm", "peak_speed_mm_s", "thresh_seconds_cop_stable",
@@ -75,7 +75,7 @@ class FsmExpt:
                                and cop_sd < T["cop_sd_mm"])
         sp = self.sp_last.copy()
 
-        if not host_ok and self.st in (S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN):
+        if not host_ok and self.st in (S_PRE_COP, S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN):
             self.st, self.t_enter = S_FAULT, t
             events += 16
 
@@ -85,12 +85,28 @@ class FsmExpt:
                 self.ctr = self.m.copy() if self.auto else self.center0.copy()
                 self.tr, k = 1, 0
                 T = table[0]
-                self.st, self.t_enter = S_HOMED, t
+                self.stable = 0.0
+                self.st, self.t_enter = S_PRE_COP, t
+        elif self.st == S_PRE_COP:
+            # Pre-Beep 1 CoP gate at home: wait indefinitely until CoP is continuously centred
+            # for thresh_seconds_cop_stable (no timeout; Stop / start=False returns to IDLE).
+            # Empty plates (unloaded) and quiet-stance trials (distance_mm == 0) pass at once.
+            sp = np.zeros(3)
+            if not start:
+                self.stable = 0.0
+                self.st, self.t_enter = S_IDLE, t
+            else:
+                self.stable = self.stable + dt if centred else 0.0
+                if unloaded or abs(T["distance_mm"]) < 1e-6 or (centred and self.stable >= T["thresh_seconds_cop_stable"]):
+                    self.stable = 0.0
+                    self.st, self.t_enter = S_HOMED, t
         elif self.st == S_HOMED:
+            # Foreperiod starting at Beep 1: CoP is intentionally unconstrained here so
+            # anticipatory postural adjustments after the warning beeps are never gated.
             sp = np.zeros(3)
             if not start:
                 self.st, self.t_enter = S_IDLE, t
-            elif t - self.t_enter >= T["random_s"] and centred:
+            elif t - self.t_enter >= T["random_s"]:
                 self.p0, self.p1 = np.zeros(3), np.zeros(3)
                 self.p1[1 if int(T["axis"]) == 1 else 0] = T["distance_mm"]
                 self.move_T = max(self.min_move, 1.875 * abs(T["distance_mm"]) / T["peak_speed_mm_s"])
@@ -119,7 +135,8 @@ class FsmExpt:
                 sp = np.zeros(3)
                 events += 8
                 self.tr += 1
-                self.st = S_IDLE if not start else (S_DONE if self.tr > n_trials else S_HOMED)
+                self.stable = 0.0
+                self.st = S_IDLE if not start else (S_DONE if self.tr > n_trials else S_PRE_COP)
                 self.t_enter = t
                 k = min(self.tr, n) - 1
                 T = table[k]

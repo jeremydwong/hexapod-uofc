@@ -29,7 +29,7 @@ _PACK_VER3 = struct.Struct("<d").pack(float(VERSION))
 
 DEFAULT_PORT = 25000  # outside Simulink Real-Time's reserved 1-1023 and 5500-5560
 
-STATES = {0: "IDLE", 1: "HOMED", 2: "MOVETGT", 3: "WAIT_COP", 4: "RETURN", 5: "DONE", 9: "FAULT"}
+STATES = {0: "IDLE", 6: "PRE_COP", 1: "HOMED", 2: "MOVETGT", 3: "WAIT_COP", 4: "RETURN", 5: "DONE", 9: "FAULT"}
 EVENTS = {1: "perturbation start", 2: "arrived", 4: "return start", 8: "trial done", 16: "fault"}
 
 

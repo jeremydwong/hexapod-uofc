@@ -12,10 +12,10 @@
     plate_side_mm: 200.0,
     plate_names: ["right", "left"],
     force_ylim: { fz: [-50.0, 1200.0], fxy: [-300.0, 300.0], mom: [-150.0, 150.0] },
-    states: { "0": "IDLE", "1": "HOMED", "2": "MOVETGT", "3": "WAIT_COP", "4": "RETURN", "5": "DONE", "9": "FAULT" },
-    state_order: [0, 1, 2, 3, 4, 5, 9],
+    states: { "0": "IDLE", "6": "PRE_COP", "1": "HOMED", "2": "MOVETGT", "3": "WAIT_COP", "4": "RETURN", "5": "DONE", "9": "FAULT" },
+    state_order: [0, 6, 1, 2, 3, 4, 5, 9],
     state_colors: {
-      "0": "#9e9e9e", "1": "#2e86c1", "2": "#e67e22", "3": "#8e44ad",
+      "0": "#9e9e9e", "6": "#b58900", "1": "#2e86c1", "2": "#e67e22", "3": "#8e44ad",
       "4": "#16a085", "5": "#2c3e50", "9": "#c0392b",
     },
     controls_enabled: false,
@@ -549,7 +549,7 @@
 
     _updateYRange(history) {
       if (this.mode === "state") {
-        const n = (geom.state_order && geom.state_order.length) || 7;
+        const n = (geom.state_order && geom.state_order.length) || DEFAULT_GEOMETRY.state_order.length;
         this.yMin = -0.5;
         this.yMax = n - 0.5;
         return;

@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 
 from uofc_hexa.expt import forces, packet
-from uofc_hexa.expt.fsm import S_FAULT, S_HOMED, S_IDLE, S_MOVETGT, S_RETURN, S_WAIT_COP
+from uofc_hexa.expt.fsm import S_FAULT, S_HOMED, S_IDLE, S_MOVETGT, S_PRE_COP, S_RETURN, S_WAIT_COP
 
 _COL = {f: i for i, f in enumerate(packet.FIELDS)}
 _SEQ_COL = _COL["seq"]
@@ -515,8 +515,13 @@ def grade_trial_response(
     fz_total = fz_plates.sum(axis=-1)
 
     pre_mask = (dt >= (-_PRE_BASELINE_MAX_S - 1e-9)) & (dt < 0.0)
-    if has_states and bool(np.any(pre_mask & (states_win == S_HOMED))):
-        pre_mask = pre_mask & (states_win == S_HOMED)
+    if has_states:
+        pre_homed = pre_mask & (states_win == S_HOMED)
+        pre_quiet = pre_mask & ((states_win == S_HOMED) | (states_win == S_PRE_COP))
+        if int(np.sum(pre_homed)) >= 5:
+            pre_mask = pre_homed
+        elif bool(np.any(pre_quiet)):
+            pre_mask = pre_quiet
 
     post_mask = (dt >= 0.0) & (t_win <= (post_end_t + 1e-9))
     if has_states:

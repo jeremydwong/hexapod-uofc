@@ -110,19 +110,25 @@ with its MATLAB block.
 ## States
 
 ```
-IDLE --Start--> HOMED --random_s elapsed AND CoP centred--> MOVETGT --arrived--> WAIT_COP
-  ^               ^                                               | CoP within cop_radius_mm of centre,
-  |               '------------- next trial <---- RETURN <--------'  SD < cop_sd_mm, for thresh_seconds_cop_stable
-  '-- Start = 0 (after returning home)            '-- last trial --> DONE      (or max_wait_s, if > 0)
-host_ok = 0 in HOMED/MOVETGT/WAIT_COP/RETURN --> FAULT (setpoint frozen; restart the app)
+IDLE --Start--> PRE_COP --CoP centred for thresh_seconds_cop_stable (no timeout)--> HOMED (Beep 1)
+  ^               ^                                                                   |
+  |               |                                                random_s elapsed   | (CoP unconstrained)
+  |               |                                                                   v
+  |               '------------- next trial <---- RETURN <--- WAIT_COP <--arrived-- MOVETGT
+  '-- Start = 0 (at once in PRE_COP/HOMED,       '-- last --> DONE   (CoP centred for thresh_seconds_cop_stable,
+      or after returning home)                                        or max_wait_s if > 0)
+host_ok = 0 in PRE_COP/HOMED/MOVETGT/WAIT_COP/RETURN --> FAULT (setpoint frozen; restart the app)
 ```
 
 Moves are open-loop smoothsteps: duration = 1.875 × distance / peak speed (minimum 0.2 s).
-Heave stays 0. "CoP centred" (both gates) = total Fz at least `min_fz_N`, CoP within
-`cop_radius_mm` of the centre, running SD below `cop_sd_mm`. **Empty-plate override:** with total
-Fz below `noise_floor_N` both gates pass, so the protocol runs on an empty platform; loads
-between the noise floor and `min_fz_N` (both in `expt_cal.m`; someone stepping on or off) wait. `max_wait_s` still
-lets a loaded trial return if the CoP never settles.
+Heave stays 0. "CoP centred" (`PRE_COP` and `WAIT_COP`) = total Fz at least `min_fz_N`, CoP within
+`cop_radius_mm` of the centre, running SD below `cop_sd_mm`. `PRE_COP` waits indefinitely before
+Beep 1 (passing immediately if plates are empty or `distance_mm == 0` for quiet stance; Stop returns
+to `IDLE`). Once `HOMED` begins (Beep 1), CoP is unconstrained so anticipatory postural adjustments
+are never gated or delayed. **Empty-plate override:** with total Fz below `noise_floor_N` both CoP
+gates pass, so the protocol runs on an empty platform; loads between the noise floor and `min_fz_N`
+(both in `expt_cal.m`; someone stepping on or off) wait. `max_wait_s` lets a loaded trial return
+from `WAIT_COP` if the CoP never settles.
 
 ## Before a real run
 

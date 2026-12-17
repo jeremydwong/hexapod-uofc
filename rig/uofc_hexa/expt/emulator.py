@@ -23,7 +23,7 @@ import time
 import numpy as np
 
 from uofc_hexa.expt import command, packet
-from uofc_hexa.expt.fsm import FsmExpt, S_HOMED, S_MOVETGT, S_RETURN, S_WAIT_COP, load_trials
+from uofc_hexa.expt.fsm import FsmExpt, S_HOMED, S_MOVETGT, S_PRE_COP, S_RETURN, S_WAIT_COP, load_trials
 
 DT = 0.001
 TTL_HIGH_V = 5.0
@@ -106,7 +106,7 @@ def main():
                 out["ai16"] = 0.001 * float(rng.standard_normal())
                 # Hardware TTL DAC outputs (mirrors rig/speedgoat/sync_ttl.m)
                 st_code = int(out["state"])
-                out["ao1"] = TTL_HIGH_V if st_code in (S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN) else 0.0
+                out["ao1"] = TTL_HIGH_V if st_code in (S_PRE_COP, S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN) else 0.0
                 if int(out["events"]) & 1:
                     pulse_rem = TTL_PULSE_STEPS
                 if pulse_rem > 0:

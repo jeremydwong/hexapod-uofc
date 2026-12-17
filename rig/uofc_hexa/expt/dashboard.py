@@ -43,9 +43,10 @@ PORT_SCAN_COUNT = 21  # inclusive scan: port .. port + 20
 MAX_HISTORY_POINTS = 300
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
-STATE_ORDER = [0, 1, 2, 3, 4, 5, 9]
+STATE_ORDER = [0, 6, 1, 2, 3, 4, 5, 9]
 STATE_COLORS = {
     0: "#9e9e9e",
+    6: "#b58900",
     1: "#2e86c1",
     2: "#e67e22",
     3: "#8e44ad",

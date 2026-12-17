@@ -35,7 +35,16 @@ from uofc_hexa import vendor
 from uofc_hexa.expt import dashboard, forces, packet, svg_utils
 from uofc_hexa.hexapod import level_move as lm
 
-STATE_COLORS = {0: "#9e9e9e", 1: "#2e86c1", 2: "#e67e22", 3: "#8e44ad", 4: "#16a085", 5: "#2c3e50", 9: "#c0392b"}
+STATE_COLORS = {
+    0: "#9e9e9e",
+    6: "#b58900",
+    1: "#2e86c1",
+    2: "#e67e22",
+    3: "#8e44ad",
+    4: "#16a085",
+    5: "#2c3e50",
+    9: "#c0392b",
+}
 ROW = {code: i for i, code in enumerate(STATE_COLORS)}  # evenly spaced rows in the state plot
 COL = {f: i for i, f in enumerate(packet.FIELDS)}
 AI0 = COL["ai1"]  # ai1..ai12 are contiguous
