@@ -361,6 +361,12 @@ class ExperimentBuilderApp:
         self.root.title("Hexapod Experiment Builder — UofC")
         self.root.geometry("1360x880")
         self.root.minsize(1040, 680)
+        try:
+            ico_path = Path(__file__).resolve().parent / "web" / "hexapod_builder.ico"
+            if ico_path.is_file() and sys.platform == "win32":
+                self.root.iconbitmap(default=str(ico_path))
+        except Exception:
+            pass
 
         self._style = ttk.Style(root)
         # Use clam on non-macOS/non-Windows or keep clean consistent styling
