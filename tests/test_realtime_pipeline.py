@@ -541,6 +541,7 @@ class TestRealtimeStack(unittest.TestCase):
                  "--dashboard-port", str(dash_port),
                  "--ui", "web",
                  "--no-browser",
+                 "--start-delay", "0",
                  "--mock-hexapod",
                  "--out", str(out_dir)],
                 env=env,
@@ -693,6 +694,46 @@ class TestRealtimeStack(unittest.TestCase):
         self.assertIn("power-cycle", b2)
         self.assertIn("stop_ms_processes.bat", b2)
         self.assertIn("/tmp/test.log", b2)
+
+    def test_start_countdown_delay_and_cancel(self):
+        from types import SimpleNamespace
+        from uofc_hexa.expt import command, run_expt
+        from uofc_hexa.expt.fsm import S_IDLE
+
+        trials = [{"axis": 1, "distance_mm": 50.0, "peak_speed_mm_s": 200.0, "random_s": 0.5,
+                   "thresh_seconds_cop_stable": 0.5, "cop_radius_mm": 40.0, "cop_sd_mm": 15.0, "max_wait_s": 2.0}]
+        vals = {f: 0.0 for f in packet.FIELDS}
+        vals.update({
+            "magic": packet.MAGIC, "version": packet.VERSION, "t": 1.0, "state": float(S_IDLE),
+            "n_trials": 1.0, "n_loaded": 1.0, "table_sum": command.table_sum(trials), "host_ok": 1.0,
+        })
+        pkt = packet.State(*[vals[f] for f in packet.FIELDS])
+        rx = SimpleNamespace(last=pkt, bad=0, sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)))
+        cmd = SimpleNamespace(start_flag=False)
+
+        sess = run_expt.Session(rx, cmd, trials, False, False, wake_motion=False, start_delay_s=0.18, no_audio=True)
+        # 1. Start initiates countdown without asserting start_flag yet
+        sess.start()
+        self.assertFalse(cmd.start_flag)
+        ui = sess.ui_state()
+        self.assertGreater(ui["start_countdown_s"], 0.0)
+        self.assertTrue(ui["running"])
+        self.assertFalse(ui["can_start"])
+        # 2. Stop cancels countdown cleanly
+        sess.stop()
+        self.assertEqual(sess.ui_state()["start_countdown_s"], 0.0)
+        self.assertFalse(cmd.start_flag)
+        # 3. Start again -> wait for countdown expiry -> asserts start_flag!
+        sess.start()
+        time.sleep(0.22)
+        sess.poll()
+        self.assertTrue(cmd.start_flag)
+        self.assertEqual(sess.ui_state()["start_countdown_s"], 0.0)
+        # 4. Option toggle works via set_options
+        sess.set_options({"start_delay_s": False})
+        self.assertEqual(sess.start_delay_s, 0.0)
+        sess.set_options({"start_delay_s": True})
+        self.assertEqual(sess.start_delay_s, 5.0)
 
 
 if __name__ == "__main__":

@@ -122,6 +122,7 @@
     inpSubjName: document.getElementById("inp-subj-name"),
     inpSubjHeight: document.getElementById("inp-subj-height"),
     inpSubjLeg: document.getElementById("inp-subj-leg"),
+    chkStartDelay: document.getElementById("chk-start-delay"),
     chkWakeMotion: document.getElementById("chk-wake-motion"),
     chkPauseBlocks: document.getElementById("chk-pause-blocks"),
     chkAudioCues: document.getElementById("chk-audio-cues"),
@@ -1712,6 +1713,8 @@
     if (geom.controls_enabled) {
       const pausedAny = Boolean(summary.paused_between_blocks || summary.paused_mid_run);
       const waking = Boolean(summary.wake_active);
+      const countdownS = Number(summary.start_countdown_s || 0);
+      const countingDown = Number.isFinite(countdownS) && countdownS > 0.01;
       const pausing = Boolean(summary.pausing);
       const canMeasure = !pmLocked && (typeof summary.can_measure_cop === "boolean"
         ? summary.can_measure_cop
@@ -1726,10 +1729,12 @@
       dom.btnStart.disabled = !canStartBtn;
       dom.btnStart.classList.toggle("ready", Boolean(canStartBtn && !pausedAny));
       dom.btnStart.classList.toggle("resume", Boolean(canStartBtn && pausedAny));
-      dom.btnStart.classList.toggle("waking", waking);
-      dom.btnStart.classList.toggle("dim", Boolean((summary.running && !waking) || summary.cop_measuring || pmLocked));
+      dom.btnStart.classList.toggle("waking", waking || countingDown);
+      dom.btnStart.classList.toggle("dim", Boolean((summary.running && !waking && !countingDown) || summary.cop_measuring || pmLocked));
       if (dom.btnStartLbl) {
-        const lbl = waking ? "Waking..." : (pausedAny ? "Resume" : "Start");
+        const lbl = countingDown
+          ? ("In " + Math.max(1, Math.ceil(countdownS)) + "s...")
+          : (waking ? "Waking..." : (pausedAny ? "Resume" : "Start"));
         setTextIfChanged(dom.btnStartLbl, lbl);
       }
 
@@ -1779,6 +1784,9 @@
         dom.btnKneelPark.disabled = !showHoldPark || !summary.can_kneel;
       }
 
+      if (dom.chkStartDelay && document.activeElement !== dom.chkStartDelay && typeof summary.start_delay_s === "number") {
+        dom.chkStartDelay.checked = summary.start_delay_s > 0;
+      }
       if (dom.chkWakeMotion && document.activeElement !== dom.chkWakeMotion && typeof summary.wake_motion === "boolean") {
         dom.chkWakeMotion.checked = summary.wake_motion;
       }
@@ -2049,12 +2057,16 @@
     ws.send(JSON.stringify({
       cmd: "set_options",
       options: {
+        start_delay_s: (dom.chkStartDelay && dom.chkStartDelay.checked) ? 5.0 : 0.0,
         wake_motion: Boolean(dom.chkWakeMotion && dom.chkWakeMotion.checked),
         pause_between_blocks: Boolean(dom.chkPauseBlocks && dom.chkPauseBlocks.checked),
         audio_cues: Boolean(dom.chkAudioCues && dom.chkAudioCues.checked),
         grade_feedback: Boolean(dom.chkGradeFeedback && dom.chkGradeFeedback.checked),
       },
     }));
+  }
+  if (dom.chkStartDelay) {
+    dom.chkStartDelay.addEventListener("change", () => { sendRuntimeOptions(); dom.chkStartDelay.blur(); });
   }
   if (dom.chkWakeMotion) {
     dom.chkWakeMotion.addEventListener("change", () => { sendRuntimeOptions(); dom.chkWakeMotion.blur(); });

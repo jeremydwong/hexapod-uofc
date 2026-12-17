@@ -117,6 +117,10 @@
 
       <div class="meta-sep" aria-hidden="true"></div>
 
+      <label class="meta-check" title="Run a 5-second audible countdown after clicking Start/Resume so you can step into position (solo testing); click Stop to cancel">
+        <input id="chk-start-delay" type="checkbox" checked>
+        <span>5s delay</span>
+      </label>
       <label class="meta-check" title="Run a gentle ~2 s heave (±5 mm) before Start/Resume to wake all actuators and avoid idle soft-start">
         <input id="chk-wake-motion" type="checkbox" checked>
         <span>Wake motion</span>
@@ -138,7 +142,7 @@
     <div class="session-bar-right">
       <span id="badge-grade" class="badge badge-grade hidden" title="Last trial postural response grade">Grade: --</span>
       <span id="badge-cal" class="badge badge-cal hidden" title="Accelerometer calibration status">Cal: --</span>
-      <button id="btn-cal-accel" class="btn-cal hidden" type="button" title="Run ~25 s unloaded accelerometer calibration sweep (empty plates required; saves timestamped JSON + PNG in subject folder)">
+      <button id="btn-cal-accel" class="btn-cal hidden" type="button" title="Run ~30 s unloaded 3D accelerometer calibration sweep (empty plates required; saves timestamped JSON + SVG in subject folder)">
         <span id="btn-cal-accel-lbl">Cal Accel</span>
       </button>
       <button id="btn-toggle-scope" class="btn-scope" type="button" title="Toggle live signal scope (DAC triggers, aux AI, or custom Python variables)">

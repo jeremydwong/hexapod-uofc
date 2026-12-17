@@ -265,6 +265,8 @@ def build_payload(
     subject: dict | None = None,
     wake_motion: bool = True,
     wake_active: bool = False,
+    start_delay_s: float = 0.0,
+    start_countdown_s: float = 0.0,
     pause_between_blocks: bool = False,
     paused_between_blocks: bool = False,
     paused_mid_run: bool = False,
@@ -363,6 +365,8 @@ def build_payload(
                 "subject": clean_subject,
                 "wake_motion": bool(wake_motion),
                 "wake_active": bool(wake_active),
+                "start_delay_s": round(max(0.0, float(start_delay_s)), 2),
+                "start_countdown_s": round(max(0.0, float(start_countdown_s)), 2),
                 "pause_between_blocks": bool(pause_between_blocks),
                 "paused_between_blocks": bool(paused_between_blocks),
                 "paused_mid_run": bool(paused_mid_run),
@@ -442,6 +446,8 @@ def build_payload(
         "subject": clean_subject,
         "wake_motion": bool(wake_motion),
         "wake_active": bool(wake_active),
+        "start_delay_s": round(max(0.0, float(start_delay_s)), 2),
+        "start_countdown_s": round(max(0.0, float(start_countdown_s)), 2),
         "pause_between_blocks": bool(pause_between_blocks),
         "paused_between_blocks": bool(paused_between_blocks),
         "paused_mid_run": bool(paused_mid_run),
@@ -983,6 +989,8 @@ class DashboardServer:
         subject: dict | None = None,
         wake_motion: bool | None = None,
         wake_active: bool | None = None,
+        start_delay_s: float | None = None,
+        start_countdown_s: float | None = None,
         pause_between_blocks: bool | None = None,
         paused_between_blocks: bool | None = None,
         paused_mid_run: bool | None = None,
@@ -1042,6 +1050,10 @@ class DashboardServer:
                 self._pushed_state["wake_motion"] = bool(wake_motion)
             if wake_active is not None:
                 self._pushed_state["wake_active"] = bool(wake_active)
+            if start_delay_s is not None:
+                self._pushed_state["start_delay_s"] = max(0.0, float(start_delay_s))
+            if start_countdown_s is not None:
+                self._pushed_state["start_countdown_s"] = max(0.0, float(start_countdown_s))
             if pause_between_blocks is not None:
                 self._pushed_state["pause_between_blocks"] = bool(pause_between_blocks)
             if paused_between_blocks is not None:
@@ -1089,7 +1101,8 @@ class DashboardServer:
                     "can_quit", "has_relay", "platform_mode",
                     "can_load_protocol", "can_cal_accel", "accel_cal_running", "accel_cal",
                     "protocol_name", "protocol_path", "subject",
-                    "wake_motion", "wake_active", "pause_between_blocks", "paused_between_blocks",
+                    "wake_motion", "wake_active", "start_delay_s", "start_countdown_s",
+                    "pause_between_blocks", "paused_between_blocks",
                     "paused_mid_run", "pausing", "next_block_name", "next_trial_num",
                     "total_protocol_trials", "audio_cues", "grade_feedback", "last_grade",
                 ):
@@ -1128,6 +1141,8 @@ class DashboardServer:
             subject=st.get("subject"),
             wake_motion=bool(st.get("wake_motion", True)),
             wake_active=bool(st.get("wake_active", False)),
+            start_delay_s=float(st.get("start_delay_s", 0.0)),
+            start_countdown_s=float(st.get("start_countdown_s", 0.0)),
             pause_between_blocks=bool(st.get("pause_between_blocks", False)),
             paused_between_blocks=bool(st.get("paused_between_blocks", False)),
             paused_mid_run=bool(st.get("paused_mid_run", False)),
@@ -1190,6 +1205,9 @@ class DashboardServer:
                 with self._state_lock:
                     if "wake_motion" in opts:
                         self._pushed_state["wake_motion"] = bool(opts["wake_motion"])
+                    if "start_delay_s" in opts:
+                        v = opts["start_delay_s"]
+                        self._pushed_state["start_delay_s"] = (5.0 if v else 0.0) if isinstance(v, bool) else max(0.0, float(v))
                     if "pause_between_blocks" in opts:
                         self._pushed_state["pause_between_blocks"] = bool(opts["pause_between_blocks"])
                     if "audio_cues" in opts:

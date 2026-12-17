@@ -300,6 +300,7 @@ class Session:
         subject: dict | None = None,
         subject_out_path: Path | str | None = None,
         wake_motion: bool = True,
+        start_delay_s: float = 0.0,
         pause_between_blocks: bool = False,
         audio_cues: bool | None = None,
         grade_feedback: bool | None = None,
@@ -327,6 +328,9 @@ class Session:
         self._reset_full_on_idle = False
         self._stopped_mid_trial = False
         self.wake_motion = bool(wake_motion)
+        self.start_delay_s = max(0.0, float(start_delay_s))
+        self._start_countdown_deadline: float | None = None
+        self._start_countdown_last_sec: int | None = None
         self.pause_between_blocks = bool(pause_between_blocks)
         self._wake_token: int | None = None
         self._wake_is_cal_heave: bool = False
@@ -488,6 +492,16 @@ class Session:
         if "wake_motion" in opts:
             self.wake_motion = bool(opts["wake_motion"])
             print(f"Option updated: Wake motion = {'ON' if self.wake_motion else 'OFF'}")
+        if "start_delay_s" in opts:
+            val = opts["start_delay_s"]
+            if isinstance(val, bool):
+                self.start_delay_s = 5.0 if val else 0.0
+            else:
+                try:
+                    self.start_delay_s = max(0.0, float(val))
+                except (TypeError, ValueError):
+                    pass
+            print(f"Option updated: Start countdown = {self.start_delay_s:g} s")
         if "pause_between_blocks" in opts:
             self.pause_between_blocks = bool(opts["pause_between_blocks"])
             print(f"Option updated: Pause between blocks = {'ON' if self.pause_between_blocks else 'OFF'}")
@@ -513,10 +527,10 @@ class Session:
         return ""
 
     def can_load_protocol(self) -> bool:
-        """True only when idle/done, platform ready, and not measuring CoP or running wake motion."""
+        """True only when idle/done, platform ready, and not measuring CoP, counting down, or running wake motion."""
         if self.platform_locked:
             return False
-        if self._wake_token is not None:
+        if self._wake_token is not None or self._start_countdown_deadline is not None:
             return False
         if self.pause_requested or self._pausing_for_block_idx is not None:
             return False
@@ -540,7 +554,7 @@ class Session:
             return True
         if pm != "ready":
             return False
-        if self._wake_token is not None:
+        if self._wake_token is not None or self._start_countdown_deadline is not None:
             return False
         if self.pause_requested or self._pausing_for_block_idx is not None:
             return False
@@ -1080,10 +1094,13 @@ class Session:
         print("unpause_check: running wake heave before starting/resuming")
         return True
 
-    def start(self):
+    def start(self, *, skip_delay: bool = False):
         if self.platform_locked:
             self.status = "Start blocked: lift platform to Ready Position first"
             print(self.status)
+            return
+        if self._start_countdown_deadline is not None:
+            self.status = "Start countdown already in progress..."
             return
         if self._wake_token is not None:
             self.status = "Wake motion in progress..."
@@ -1105,6 +1122,22 @@ class Session:
             return
         if not relay_ok:
             print("Start ignored: hexapod relay is not ready or has faulted")
+            return
+        if (
+            not skip_delay
+            and self.start_delay_s > 0.0
+            and not accel_cal.is_calibration_protocol(self.protocol_name, self.protocol_spec)
+        ):
+            self._start_countdown_deadline = time.perf_counter() + self.start_delay_s
+            sec0 = max(1, int(math.ceil(self.start_delay_s)))
+            self._start_countdown_last_sec = sec0
+            if not self.no_audio:
+                try:
+                    audio.play_beep(660.0, 90)
+                except Exception:
+                    pass
+            self.status = f"Starting in {sec0} s — get into position (Stop to cancel)"
+            print(f"Start countdown: {self.start_delay_s:g} s (press Stop to cancel)")
             return
         if self.unpause_check():
             return
@@ -1135,7 +1168,14 @@ class Session:
             self.status = "Platform transition held — choose Ready Position or Kneel"
             print(self.status)
             return
-        # 2. Stop during wake motion cancels wake (keeps any paused resume point intact)
+        # 2. Stop during Start countdown cancels countdown cleanly (keeps paused resume point intact)
+        if self._start_countdown_deadline is not None:
+            self._start_countdown_deadline = None
+            self._start_countdown_last_sec = None
+            self.status = "Start countdown cancelled"
+            print("Start countdown cancelled")
+            return
+        # 3. Stop during wake motion cancels wake (keeps any paused resume point intact)
         if self._wake_token is not None:
             self._wake_token = None
             self._wake_is_cal_heave = False
@@ -1488,7 +1528,37 @@ class Session:
                 self.status = "Cal Accel: vertical heave sweep (±45 mm, ~4 s)..."
                 print("Cal Accel: running unloaded vertical heave sweep before horizontal sweep")
                 return
-            self.start()
+            self.start(skip_delay=True)
+
+        # Active pre-Start countdown (e.g. 5 s solo-testing delay to get into position)
+        if self._start_countdown_deadline is not None:
+            if self.platform_locked or (self.relay is not None and (self.relay.fault or self.relay.blind)):
+                self._start_countdown_deadline = None
+                self._start_countdown_last_sec = None
+            else:
+                rem = self._start_countdown_deadline - time.perf_counter()
+                if rem <= 0.0:
+                    self._start_countdown_deadline = None
+                    self._start_countdown_last_sec = None
+                    if not self.no_audio:
+                        try:
+                            audio.play_beep(990.0, 140)
+                        except Exception:
+                            pass
+                    self.start(skip_delay=True)
+                    if self._wake_token is not None:
+                        return
+                else:
+                    sec_left = max(1, int(math.ceil(rem)))
+                    if sec_left != self._start_countdown_last_sec:
+                        self._start_countdown_last_sec = sec_left
+                        if not self.no_audio:
+                            try:
+                                audio.play_beep(660.0, 80)
+                            except Exception:
+                                pass
+                    self.status = f"Starting in {sec_left} s — get into position (Stop to cancel)"
+                    return
 
         # Complete pending wake motion (or Cal Accel heave sweep) -> assert Start automatically
         if self._wake_token is not None:
@@ -1611,7 +1681,7 @@ class Session:
                 )
             else:
                 if self.auto_start:
-                    self.start()
+                    self.start(skip_delay=True)
                 if cal_msg:
                     self.status = cal_msg
                 elif self.cop_baseline_stale:
@@ -1643,6 +1713,12 @@ class Session:
         s = self.rx.last
         cop_measuring = bool(self.cop_est is not None and self.cop_est.active)
         wake_active = bool(self._wake_token is not None)
+        start_countdown_s = (
+            max(0.0, self._start_countdown_deadline - time.perf_counter())
+            if self._start_countdown_deadline is not None
+            else 0.0
+        )
+        counting_down = self._start_countdown_deadline is not None
         cop_baseline_mm = self.cop_est.center_mm if self.cop_est is not None else None
         pm = self.platform_mode
         platform_locked = self.platform_locked
@@ -1654,6 +1730,7 @@ class Session:
             and not platform_locked
             and not cop_measuring
             and not wake_active
+            and not counting_down
             and not pausing
             and self.loaded(s)
             and st in (S_IDLE, S_DONE)
@@ -1666,11 +1743,12 @@ class Session:
             and not platform_locked
             and not cop_measuring
             and not wake_active
+            and not counting_down
             and not pausing
             and st in (S_IDLE, S_DONE)
             and not self.cmd.start_flag
         )
-        running = bool(wake_active or self.cmd.start_flag or (st is not None and st not in _TERMINAL_STATES))
+        running = bool(counting_down or wake_active or self.cmd.start_flag or (st is not None and st not in _TERMINAL_STATES))
         can_quit = pm not in ("kneeling", "lifting")
         with self._cal_lock:
             cal_running = bool(self._cal_running or self._cal_auto_start_pending)
@@ -1698,6 +1776,8 @@ class Session:
             "subject": dict(self.subject),
             "wake_motion": self.wake_motion,
             "wake_active": wake_active,
+            "start_delay_s": self.start_delay_s,
+            "start_countdown_s": round(start_countdown_s, 2),
             "pause_between_blocks": self.pause_between_blocks,
             "paused_between_blocks": self.paused_between_blocks,
             "paused_mid_run": self.paused_mid_run,
@@ -1860,8 +1940,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="web dashboard window launcher: frameless browser --app window or optional pywebview")
     parser.add_argument("--window", action=_WindowArgAction, default=20.0, metavar="SEC",
                         help="seconds of history in the time plots (default: 20.0; also accepts 'pywebview')")
-    parser.add_argument("--headless", metavar="PNG", help="no window: run, then save the last frame here")
-    parser.add_argument("--no-plot", action="store_true", help="no UI window or PNG (terminal-only runner)")
+    parser.add_argument("--headless", metavar="SVG", help="no window: run, then save the last frame here")
+    parser.add_argument("--no-plot", action="store_true", help="no UI window or SVG (terminal-only runner)")
     parser.add_argument("--timeout", type=float, default=600.0, help="headless/no-plot: give up after this many s")
     parser.add_argument("--out", default=str(protocol.default_data_dir() / "expt"),
                         help="base directory for recorded sessions; files save into a YYYY-MM-DD[_subject] subfolder "
@@ -1882,6 +1962,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--subject-leg-length", type=float, default=None, help="optional leg length (cm) in metadata")
     parser.add_argument("--wake-motion", action=argparse.BooleanOptionalAction, default=True,
                         help="run a gentle ~2 s heave wake motion before Start/Resume (default: on)")
+    parser.add_argument("--start-delay", type=float, default=5.0,
+                        help="countdown seconds after clicking Start/Resume before motion begins (default: 5; 0 to disable)")
     parser.add_argument("--pause-between-blocks", action=argparse.BooleanOptionalAction, default=False,
                         help="auto-pause at block boundaries so Start toggles to Resume (default: off)")
     parser.add_argument("--audio-cues", action=argparse.BooleanOptionalAction, default=None,
@@ -2189,6 +2271,7 @@ def main(argv: list[str] | None = None):
                 subject=init_subject,
                 subject_out_path=subject_json,
                 wake_motion=bool(args.wake_motion),
+                start_delay_s=0.0 if (args.auto_start or headless_mode) else max(0.0, float(args.start_delay)),
                 pause_between_blocks=bool(args.pause_between_blocks),
                 audio_cues=args.audio_cues,
                 grade_feedback=args.grade_feedback,
