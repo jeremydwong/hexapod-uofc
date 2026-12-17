@@ -62,6 +62,7 @@ FORCE_YLIM = {
 
 _COL = {f: i for i, f in enumerate(packet.FIELDS)}
 _AI0 = _COL["ai1"]
+_AUX_IDX = [_COL["ai13"], _COL["ai14"], _COL["ai15"]]
 _SUPPORTED_COMMANDS = frozenset({
     "measure_cop", "start", "pause", "stop", "kneel", "ready_position", "toggle_kneel", "cal_accel", "close",
 })
@@ -238,6 +239,70 @@ def build_geometry(
     }
 
 
+def _extract_live_comp_matrices(
+    active_accel_cal: dict | None,
+    aux_baseline_v: list[float] | tuple[float, ...] | np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return `(K_right (6,3), K_left (6,3), baseline_v (3,))` if `active_accel_cal` is valid, else None."""
+    if not isinstance(active_accel_cal, dict):
+        return None
+    kr_raw = active_accel_cal.get("K_right")
+    kl_raw = active_accel_cal.get("K_left")
+    if kr_raw is None or kl_raw is None:
+        return None
+    try:
+        K_r = np.asarray(kr_raw, dtype=np.float64)
+        K_l = np.asarray(kl_raw, dtype=np.float64)
+        if K_r.shape != (6, 3) or K_l.shape != (6, 3):
+            return None
+        if aux_baseline_v is not None and len(aux_baseline_v) == 3:
+            base = np.asarray(aux_baseline_v, dtype=np.float64)
+        else:
+            aux = active_accel_cal.get("aux_channels") or {}
+            base = np.array([
+                float((aux.get("ai13") or {}).get("baseline_v", 0.0)),
+                float((aux.get("ai14") or {}).get("baseline_v", 0.0)),
+                float((aux.get("ai15") or {}).get("baseline_v", 0.0)),
+            ], dtype=np.float64)
+        if not (np.all(np.isfinite(K_r)) and np.all(np.isfinite(K_l)) and np.all(np.isfinite(base))):
+            return None
+        return K_r, K_l, base
+    except Exception:
+        return None
+
+
+def _combined_from_loads(loads: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute `(fz_total, cop_mm)` directly from plate loads of shape `(..., 2, 6)`."""
+    pc, loaded = forces.plate_cops(loads)
+    fz = loads[..., 2]
+    fz_tot = fz.sum(axis=-1)
+    w = np.where(loaded, fz, 0.0)
+    wsum = w.sum(axis=-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cop = (np.nan_to_num(pc) * w[..., None]).sum(axis=-2) / wsum[..., None]
+    if loads.ndim == 2:
+        if float(wsum) <= 0.0:
+            cop = np.array([np.nan, np.nan], dtype=np.float64)
+        return float(fz_tot), cop
+    cop[wsum <= 0.0] = np.nan
+    return fz_tot, cop
+
+
+def _plates_for_scene_from_loads(loads_now: np.ndarray) -> list[dict]:
+    pc, loaded = forces.plate_cops(loads_now)
+    out = []
+    for k in range(2):
+        fz_k = float(loads_now[k, 2])
+        if bool(loaded[k]):
+            out.append({
+                "cop_mm": [float(pc[k, 0]), float(pc[k, 1])],
+                "force_N": [float(loads_now[k, 0]), float(loads_now[k, 1]), fz_k],
+            })
+        else:
+            out.append({"cop_mm": None, "force_N": [0.0, 0.0, 0.0]})
+    return out
+
+
 def build_payload(
     rx,
     pose_src=None,
@@ -277,6 +342,9 @@ def build_payload(
     audio_cues: bool = False,
     grade_feedback: bool = False,
     last_grade: dict | None = None,
+    compensate_forces: bool = True,
+    active_accel_cal: dict | None = None,
+    aux_baseline_v: list[float] | tuple[float, ...] | None = None,
     scope_registry: scope.ScopeRegistry | None = None,
     scope_channels: list[str] | tuple[str, ...] | None = None,
     include_history: bool = True,
@@ -377,6 +445,8 @@ def build_payload(
                 "audio_cues": bool(audio_cues),
                 "grade_feedback": bool(grade_feedback),
                 "last_grade": clean_grade,
+                "compensate_forces": bool(compensate_forces),
+                "compensate_forces_active": False,
                 "scope_catalog_ver": scope_cat_ver,
             },
             "history": None,
@@ -384,10 +454,22 @@ def build_payload(
         }
 
     ai12 = forces.from_state(s)
-    loads_now = forces.plate_loads(ai12)
+    loads_now = forces.plate_loads(ai12).astype(np.float64, copy=True)
+    comp_mats = _extract_live_comp_matrices(active_accel_cal, aux_baseline_v) if compensate_forces else None
+    comp_active = comp_mats is not None
+    if comp_mats is not None:
+        K_r, K_l, base_v = comp_mats
+        d_ai_now = np.array([
+            float(getattr(s, "ai13", 0.0)) - base_v[0],
+            float(getattr(s, "ai14", 0.0)) - base_v[1],
+            float(getattr(s, "ai15", 0.0)) - base_v[2],
+        ], dtype=np.float64)
+        if np.all(np.isfinite(d_ai_now)):
+            loads_now[0] -= K_r @ d_ai_now
+            loads_now[1] -= K_l @ d_ai_now
     pc_now, loaded_now = forces.plate_cops(loads_now)
-    fz_now, cop_now = forces.combined(ai12)
-    plates = _sanitize_plates_for_scene(forces.plates_for_scene(ai12))
+    fz_now, cop_now = _combined_from_loads(loads_now)
+    plates = _sanitize_plates_for_scene(_plates_for_scene_from_loads(loads_now))
 
     sp_vals = [s.sp_sway, s.sp_surge, s.sp_heave]
     sp_mm = sp_vals if all(math.isfinite(float(v)) for v in sp_vals) else None
@@ -458,6 +540,8 @@ def build_payload(
         "audio_cues": bool(audio_cues),
         "grade_feedback": bool(grade_feedback),
         "last_grade": clean_grade,
+        "compensate_forces": bool(compensate_forces),
+        "compensate_forces_active": bool(comp_active),
         "scope_catalog_ver": scope_cat_ver,
     }
 
@@ -481,11 +565,16 @@ def build_payload(
             t_last = float(t_col[-1]) if math.isfinite(float(t_col[-1])) else 0.0
             ts = ds[:, _COL["t"]] - t_last
 
-            loads = forces.plate_loads(ds[:, _AI0:_AI0 + 12])  # (m, 2, 6)
+            loads = forces.plate_loads(ds[:, _AI0:_AI0 + 12]).astype(np.float64, copy=True)  # (m, 2, 6)
+            if comp_mats is not None:
+                K_r, K_l, base_v = comp_mats
+                ai_ds = np.nan_to_num(ds[:, _AUX_IDX].astype(np.float64) - base_v[None, :], nan=0.0)
+                loads[:, 0, :] -= ai_ds @ K_r.T
+                loads[:, 1, :] -= ai_ds @ K_l.T
             fz_r = loads[:, 0, 2]
             fz_l = loads[:, 1, 2]
             fz_sum = loads[:, :, 2].sum(axis=1)
-            _, cop_ds = forces.combined_many(ds[:, _AI0:_AI0 + 12])
+            _, cop_ds = _combined_from_loads(loads)
 
             if math.isfinite(float(t_col[-1])):
                 tr = d[t_col >= t_col[-1] - trail_s]
@@ -495,7 +584,13 @@ def build_payload(
                 tr = d
             tr_step = max(1, -(-len(tr) // max_pts))
             tr = tr[::-1][::tr_step][::-1]
-            _, cop_tr = forces.combined_many(tr[:, _AI0:_AI0 + 12])
+            tr_loads = forces.plate_loads(tr[:, _AI0:_AI0 + 12]).astype(np.float64, copy=True)
+            if comp_mats is not None:
+                K_r, K_l, base_v = comp_mats
+                ai_tr = np.nan_to_num(tr[:, _AUX_IDX].astype(np.float64) - base_v[None, :], nan=0.0)
+                tr_loads[:, 0, :] -= ai_tr @ K_r.T
+                tr_loads[:, 1, :] -= ai_tr @ K_l.T
+            _, cop_tr = _combined_from_loads(tr_loads)
 
             state_vals = ds[:, _COL["state"]]
             state_row = [
@@ -1105,6 +1200,7 @@ class DashboardServer:
                     "pause_between_blocks", "paused_between_blocks",
                     "paused_mid_run", "pausing", "next_block_name", "next_trial_num",
                     "total_protocol_trials", "audio_cues", "grade_feedback", "last_grade",
+                    "compensate_forces", "active_accel_cal", "aux_baseline_v",
                 ):
                     if key in res:
                         state[key] = res[key]
@@ -1153,6 +1249,9 @@ class DashboardServer:
             audio_cues=bool(st.get("audio_cues", False)),
             grade_feedback=bool(st.get("grade_feedback", False)),
             last_grade=st.get("last_grade"),
+            compensate_forces=bool(st.get("compensate_forces", True)),
+            active_accel_cal=st.get("active_accel_cal"),
+            aux_baseline_v=st.get("aux_baseline_v"),
             scope_registry=self.scope_registry,
             scope_channels=st.get("scope_channels"),
             include_history=include_history,
@@ -1214,6 +1313,8 @@ class DashboardServer:
                         self._pushed_state["audio_cues"] = bool(opts["audio_cues"])
                     if "grade_feedback" in opts:
                         self._pushed_state["grade_feedback"] = bool(opts["grade_feedback"])
+                    if "compensate_forces" in opts:
+                        self._pushed_state["compensate_forces"] = bool(opts["compensate_forces"])
                 if callable(self.on_options):
                     try:
                         self.on_options(dict(opts))

@@ -485,11 +485,21 @@ class TestAccelCalibration(unittest.TestCase):
             post_saved = accel_cal.load_calibration_json(cal_jsons2[-1])
             self.assertEqual(post_saved["pre_vs_post"]["status"], "PASS")
 
-            # 4. Dashboard payload & command validation
+            # 4. Dashboard payload & command validation (including live compensated force-plate plotting!)
             ui = session.ui_state()
-            payload = dashboard.build_payload(rx, None, **ui)
-            decoded = json.loads(json.dumps(payload, allow_nan=False))
+            payload_comp = dashboard.build_payload(rx, None, **ui)
+            decoded = json.loads(json.dumps(payload_comp, allow_nan=False))
             self.assertEqual(decoded["summary"]["accel_cal"]["status"], "PASS")
+            self.assertTrue(decoded["summary"]["compensate_forces"])
+            self.assertTrue(decoded["summary"]["compensate_forces_active"])
+            # Verify live subtraction actually cancels inertial Fy on a moving packet!
+            with np.load(npz_path, allow_pickle=False) as z_mv:
+                mv_row = z_mv["data"][1120]
+            mv_pkt = packet.State(*[float(v) for v in mv_row])
+            mv_rx = SimpleNamespace(last=mv_pkt, bad=0, received=100, lost=0, snapshot=lambda n: np.tile(mv_row, (5, 1)))
+            p_raw = dashboard.build_payload(mv_rx, None, active_accel_cal=session.active_accel_cal, compensate_forces=False)
+            p_cmp = dashboard.build_payload(mv_rx, None, active_accel_cal=session.active_accel_cal, compensate_forces=True)
+            self.assertLess(abs(p_cmp["history"]["fy_r"][-1]), abs(p_raw["history"]["fy_r"][-1]) * 0.25)
             cmds_seen: list[str] = []
             srv = dashboard.DashboardServer(rx, on_command=cmds_seen.append, open_window=False, bind=False)
             self.assertTrue(srv.handle_command("cal_accel"))

@@ -127,6 +127,7 @@
     chkPauseBlocks: document.getElementById("chk-pause-blocks"),
     chkAudioCues: document.getElementById("chk-audio-cues"),
     chkGradeFeedback: document.getElementById("chk-grade-feedback"),
+    chkCompForces: document.getElementById("chk-comp-forces"),
     badgeGrade: document.getElementById("badge-grade"),
     badgeCal: document.getElementById("badge-cal"),
     btnCalAccel: document.getElementById("btn-cal-accel"),
@@ -1799,6 +1800,13 @@
       if (dom.chkGradeFeedback && document.activeElement !== dom.chkGradeFeedback && typeof summary.grade_feedback === "boolean") {
         dom.chkGradeFeedback.checked = summary.grade_feedback;
       }
+      if (dom.chkCompForces) {
+        const hasCal = Boolean(summary.accel_cal && summary.accel_cal.path);
+        dom.chkCompForces.disabled = !hasCal;
+        if (document.activeElement !== dom.chkCompForces && typeof summary.compensate_forces === "boolean") {
+          dom.chkCompForces.checked = summary.compensate_forces;
+        }
+      }
 
       if (dom.btnCalAccel) {
         const calRun = Boolean(summary.accel_cal_running);
@@ -2062,8 +2070,12 @@
         pause_between_blocks: Boolean(dom.chkPauseBlocks && dom.chkPauseBlocks.checked),
         audio_cues: Boolean(dom.chkAudioCues && dom.chkAudioCues.checked),
         grade_feedback: Boolean(dom.chkGradeFeedback && dom.chkGradeFeedback.checked),
+        compensate_forces: Boolean(dom.chkCompForces && dom.chkCompForces.checked),
       },
     }));
+  }
+  if (dom.chkCompForces) {
+    dom.chkCompForces.addEventListener("change", () => { sendRuntimeOptions(); dom.chkCompForces.blur(); });
   }
   if (dom.chkStartDelay) {
     dom.chkStartDelay.addEventListener("change", () => { sendRuntimeOptions(); dom.chkStartDelay.blur(); });

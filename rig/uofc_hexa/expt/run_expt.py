@@ -329,6 +329,7 @@ class Session:
         self._stopped_mid_trial = False
         self.wake_motion = bool(wake_motion)
         self.start_delay_s = max(0.0, float(start_delay_s))
+        self.compensate_forces: bool = True
         self._start_countdown_deadline: float | None = None
         self._start_countdown_last_sec: int | None = None
         self.pause_between_blocks = bool(pause_between_blocks)
@@ -513,6 +514,9 @@ class Session:
         if "grade_feedback" in opts:
             self.grade_feedback = bool(opts["grade_feedback"])
             print(f"Option updated: Trial grades = {'ON' if self.grade_feedback else 'OFF'}")
+        if "compensate_forces" in opts:
+            self.compensate_forces = bool(opts["compensate_forces"])
+            print(f"Option updated: Live compensated forces = {'ON' if self.compensate_forces else 'OFF'}")
 
     def _find_span_for_global_trial(self, global_idx: int) -> dict | None:
         for sp in self.block_spans:
@@ -1756,6 +1760,7 @@ class Session:
         with self._cal_lock:
             cal_running = bool(self._cal_running or self._cal_auto_start_pending)
             cal_status = dict(self.accel_cal_status) if isinstance(self.accel_cal_status, dict) else None
+            active_cal = self.active_accel_cal
         return {
             "status": self.status,
             "cop_baseline_mm": cop_baseline_mm,
@@ -1791,6 +1796,9 @@ class Session:
             "audio_cues": self.audio_cues,
             "grade_feedback": self.grade_feedback,
             "last_grade": dict(self.last_grade) if isinstance(self.last_grade, dict) else None,
+            "compensate_forces": self.compensate_forces,
+            "active_accel_cal": active_cal,
+            "aux_baseline_v": list(self._aux_baseline_v) if self._aux_baseline_v is not None else None,
         }
 
 
