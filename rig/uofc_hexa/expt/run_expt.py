@@ -32,6 +32,7 @@ import inspect
 import json
 import math
 import multiprocessing as mp
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -1924,6 +1925,84 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def _format_startup_troubleshooting(
+    err_msg: str,
+    *,
+    port: int = 25000,
+    target_ip: str = "192.168.7.5",
+    log_path: Path | None = None,
+) -> tuple[str, str]:
+    """Build a human-friendly `(title, checklist_text)` for pre-GUI startup failures."""
+    msg = str(err_msg or "Unknown startup error").strip()
+    low = msg.lower()
+    if any(k in low for k in ("no state packets", "speedgoat", "io worker")):
+        title = "Hexapod Experiment — Cannot Reach Speedgoat"
+        steps = [
+            f"1. Check Speedgoat power (green LED) and Ethernet cable to this PC ({target_ip}, UDP {port}).",
+            f"2. Confirm Ethernet link works (e.g. `ping {target_ip}` in a terminal).",
+            "3. If Speedgoat was rebooted without its startup app, re-run with `--start-target` (or run `install_startup_expt` in MATLAB).",
+        ]
+    elif any(k in low for k in ("hexapod", "forceseat", "relay", "library", "prepare", "sdk", "usb", "access denied")):
+        title = "Hexapod Experiment — Cannot Communicate with Hexapod"
+        steps = [
+            "1. Check hexapod main power and the USB / Ethernet cable to the controller box.",
+            "2. Check that the red E-stop is released and the yellow Kneel button is not held.",
+            "3. Close ForceSeatPM and run `stop_ms_processes.bat` (Motion Systems tray/services hold the USB port).",
+            "4. If still unresponsive, power-cycle the hexapod controller (off 10 s, then back on) and relaunch.",
+        ]
+    else:
+        title = "Hexapod Experiment — Startup Failed"
+        steps = [
+            "1. Check that Speedgoat and the Hexapod controller are powered on and connected.",
+            "2. Review the error details below and the session .log file.",
+        ]
+
+    lines = [
+        f"Error: {msg}",
+        "",
+        "What to check:",
+        *steps,
+    ]
+    if log_path is not None:
+        lines += ["", f"Log file: {log_path}"]
+    return title, "\n".join(lines)
+
+
+def _show_windows_error_dialog(title: str, body: str) -> bool:
+    """Show a native Windows error MessageBox on interactive Windows runs; no-op elsewhere."""
+    if sys.platform != "win32" or os.environ.get("HEXAPOD_NO_ERROR_DIALOG") == "1":
+        return False
+    try:
+        import ctypes
+        # MB_OK (0x0) | MB_ICONERROR (0x10) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
+        ctypes.windll.user32.MessageBoxW(0, str(body), str(title), 0x00050010)
+        return True
+    except Exception:
+        return False
+
+
+def _notify_startup_failure(
+    err_msg: str,
+    *,
+    port: int = 25000,
+    target_ip: str = "192.168.7.5",
+    log_path: Path | None = None,
+    headless: bool = False,
+) -> None:
+    """Print an unmistakable troubleshooting box to stderr and pop up a Windows dialog if interactive."""
+    title, body = _format_startup_troubleshooting(err_msg, port=port, target_ip=target_ip, log_path=log_path)
+    border = "=" * 72
+    print(f"\n{border}\n{title}\n{border}\n{body}\n{border}\n", file=sys.stderr, flush=True)
+    if not headless:
+        shown = _show_windows_error_dialog(title, body)
+        marker = os.environ.get("HEXAPOD_STARTUP_ERR_FILE")
+        if shown and marker:
+            try:
+                Path(marker).write_text(title + "\n" + body + "\n", encoding="utf-8")
+            except OSError:
+                pass
+
+
 def main(argv: list[str] | None = None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1931,8 +2010,14 @@ def main(argv: list[str] | None = None):
         args.ui = "matplotlib"
 
     use_relay = bool(args.hexapod or args.mock_hexapod)
+    headless_req = bool(args.headless or args.no_plot)
     if args.hexapod and not args.mock_hexapod and not args.library:
-        parser.error(f"--hexapod needs --library (or ${vendor.LIBRARY_ENV})")
+        err = (
+            f"ForceSeatDI library not found (--hexapod needs --library or ${vendor.LIBRARY_ENV}). "
+            "Check that Motion Systems ForceSeatDI SDK is installed."
+        )
+        _notify_startup_failure(err, port=args.port, target_ip=args.target, headless=headless_req)
+        raise SystemExit(err)
     if args.hexapod and not args.mock_hexapod and not args.ip:
         vendor.warn_if_ms_running()
 
@@ -2012,6 +2097,7 @@ def main(argv: list[str] | None = None):
         io_proc = relay_proc = scene = dash_srv = None
         session = None
         headless_mode = bool(args.headless or args.no_plot)
+        gui_started = False
 
         try:
             io_proc = io_worker.start_io_worker(
@@ -2027,24 +2113,28 @@ def main(argv: list[str] | None = None):
             )
 
             if use_relay:
-                print(f"Waiting for Speedgoat state stream on UDP {args.port} before preparing hexapod...")
+                print(f"[1/3] Waiting for Speedgoat state stream on UDP {args.port} ({args.target})...", flush=True)
                 t0 = time.perf_counter()
-                hinted = False
+                next_log_s = 3.0
                 while rx.last is None:
                     if not io_proc.is_alive():
                         raise SystemExit("IO worker exited unexpectedly before receiving Speedgoat packets")
                     elapsed = time.perf_counter() - t0
-                    if elapsed > 5.0 and not hinted:
-                        hinted = True
-                        print("Still waiting for Speedgoat packets: if expt_rt is not running on the target, "
-                              "re-run with --start-target (or run install_startup_expt once in MATLAB).")
+                    if elapsed >= next_log_s:
+                        print(
+                            f"      Still waiting for Speedgoat packets ({elapsed:.0f}/30 s)... "
+                            f"Check Speedgoat power & Ethernet ({args.target}), or run with --start-target.",
+                            flush=True,
+                        )
+                        next_log_s += 5.0
                     if elapsed > 30.0:
                         raise SystemExit(
                             f"No state packets on UDP {args.port} after 30 s; hexapod not touched. "
-                            "Re-run with --start-target (or run install_startup_expt once in MATLAB)."
+                            "Check Speedgoat power/Ethernet or re-run with --start-target."
                         )
                     time.sleep(0.05)
 
+                print(f"[2/3] Speedgoat connected! Starting Hexapod relay ({args.relay_rate:g} Hz) and lifting to home...", flush=True)
                 relay_proc = relay_worker.start_relay_worker(
                     bus,
                     trials,
@@ -2063,17 +2153,25 @@ def main(argv: list[str] | None = None):
                     lift_hold_s=0.2 if args.mock_hexapod else 2.0,
                     rt_info_path=relay_rt_json,
                 )
-                print("Hexapod relay process started: running path precheck and lift to home...")
                 t_prep = time.perf_counter()
+                next_prep_log_s = 10.0
                 while not relay_view.ready:
                     if relay_view.fault:
                         raise SystemExit(f"Hexapod prepare failed: {relay_view.fault}")
                     if not relay_proc.is_alive():
-                        raise SystemExit("Hexapod relay process exited during prepare")
-                    if time.perf_counter() - t_prep > 90.0:
-                        raise SystemExit("Hexapod prepare timed out after 90 s")
+                        raise SystemExit("Hexapod relay process exited during prepare (check USB/power/ForceSeatPM)")
+                    prep_el = time.perf_counter() - t_prep
+                    if prep_el >= next_prep_log_s:
+                        print(
+                            f"      Still preparing/lifting Hexapod ({prep_el:.0f}/90 s)... "
+                            "Check E-stop, power, and USB connection.",
+                            flush=True,
+                        )
+                        next_prep_log_s += 10.0
+                    if prep_el > 90.0:
+                        raise SystemExit("Hexapod prepare timed out after 90 s (check power, USB cable, and E-stop)")
                     time.sleep(0.05)
-                print("Hexapod ready at home (isolated relay process streaming)")
+                print("[3/3] Hexapod ready at home! Opening live dashboard...", flush=True)
 
             session = Session(
                 rx,
@@ -2140,6 +2238,7 @@ def main(argv: list[str] | None = None):
                     print(f"[{datetime.now():%H:%M:%S}] {session.status}")
                     last_status = session.status
 
+            gui_started = True
             if args.no_plot:
                 t0 = time.perf_counter()
                 while not session.finished and time.perf_counter() - t0 < args.timeout:
@@ -2268,12 +2367,33 @@ def main(argv: list[str] | None = None):
                 timer.stop()
         except KeyboardInterrupt:
             pass
+        except SystemExit as exc:
+            if not gui_started and exc.code not in (None, 0):
+                _notify_startup_failure(
+                    str(exc.code),
+                    port=args.port,
+                    target_ip=args.target,
+                    log_path=None if args.no_log_file else log_path,
+                    headless=headless_mode,
+                )
+            raise
+        except Exception as exc:
+            if not gui_started:
+                _notify_startup_failure(
+                    f"{type(exc).__name__}: {exc}",
+                    port=args.port,
+                    target_ip=args.target,
+                    log_path=None if args.no_log_file else log_path,
+                    headless=headless_mode,
+                )
+            raise
         finally:
-            print("Shutting down: Start = 0, waiting for the Speedgoat to idle")
+            if rx.last is not None:
+                print("Shutting down: Start = 0, waiting for the Speedgoat to idle")
             if dash_srv is not None:
                 dash_srv.close()
             stop_scene(scene)
-            if io_proc is not None:
+            if io_proc is not None and rx.last is not None:
                 _wait_speedgoat_idle(bus, io_proc)
             read_failures = 0
             relay_fault = None

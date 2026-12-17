@@ -676,6 +676,24 @@ class TestRealtimeStack(unittest.TestCase):
                 ao1_col = z["data"][:, fields.index("ao1")]
                 self.assertGreaterEqual(float(np.max(ao1_col)), 4.9)
 
+    def test_startup_troubleshooting_messages(self):
+        from uofc_hexa.expt import run_expt
+
+        t1, b1 = run_expt._format_startup_troubleshooting(
+            "No state packets on UDP 25000 after 30 s", port=25000, target_ip="192.168.7.5"
+        )
+        self.assertIn("Speedgoat", t1)
+        self.assertIn("192.168.7.5", b1)
+        self.assertIn("--start-target", b1)
+
+        t2, b2 = run_expt._format_startup_troubleshooting(
+            "Hexapod prepare failed: ForceSeatDI connect error", log_path=Path("/tmp/test.log")
+        )
+        self.assertIn("Hexapod", t2)
+        self.assertIn("power-cycle", b2)
+        self.assertIn("stop_ms_processes.bat", b2)
+        self.assertIn("/tmp/test.log", b2)
+
 
 if __name__ == "__main__":
     unittest.main()
