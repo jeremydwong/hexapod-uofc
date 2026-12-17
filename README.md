@@ -297,20 +297,41 @@ uv run hexapod-expt-report path/to/session.npz --out-dir path/to/report --open
 
 ### Pre- & Post-Experiment Accelerometer Calibration (`Cal Accel` & `hexapod-accel-cal`)
 
-Run the optional ~25 s unloaded horizontal sweep (`experiments/accel_cal_sweep.json`, **plates empty**, `< 100 N` safety interlock) anytime before or after an experiment to calibrate `ai13–ai15` → platform acceleration (`m/s²`), measure exact SDK pose lag (`Δt_pose`), fit pure unloaded plate inertia (`K_plate`), and verify the sensor did not shift or rotate:
+Run the optional ~30 s unloaded 3D sweep (**plates empty**, `< 100 N` safety interlock) anytime before or after an experiment to calibrate `ai13–ai15` → platform acceleration (`[sway, surge, heave]` m/s², 3×3 matrix compensating arbitrary housing tilt/roll/pitch/yaw), measure exact SDK pose lag (`Δt_pose`), fit pure unloaded plate inertia (`K_plate` across `Fx, Fy, Fz, Mx, My, Mz`), check for a loose/wiggling mount, and verify the sensor did not shift between pre and post runs:
 
-- **One-click in the live dashboard:** enter the Subject name (optional) and click **`Cal Accel`** in the session bar (or load `experiments/accel_cal_sweep.json` from the Protocol dropdown and press `Start`).
+- **One-click in the live dashboard:** enter the Subject name (optional) and click **`Cal Accel`** in the session bar (automatically runs a ~4 s 4-move vertical heave sweep `±45 mm` on the host relay followed seamlessly by Speedgoat's horizontal `experiments/accel_cal_sweep.json` — no Speedgoat rebuild needed).
   - **Immediate results on `DONE`:** automatically saves timestamped `accel_cal_<YYYYMMDD_HHMMSS>.json` + `.png` straight into the subject's folder (`<Documents>/hexapod-data-shortterm/expt/YYYY-MM-DD_<subject>/`), updates the live **`Cal:`** badge, and restores your previous experiment protocol automatically.
-  - **Automatic pre- vs. post-mount check:** clicking **`Cal Accel`** a second time at the end of the session automatically compares against the earlier calibration in that subject folder and displays **`PASS` / `WARN` / `FAIL`** (`Δθ°`, gain drift `%`, cross-validated shear residual `N`).
+  - **Automatic loose-mount / wiggle check (`mount_health`):** every calibration checks >20 Hz rattle, post-stop ringing, mid-sweep resting tilt slip, fitted axis orthogonality (`~90°`), cross-axis sensitivity spread, and per-move fit RMS, surfacing `OK` / `WARN` / `FAIL` in the JSON, diagnostic PNG, terminal summary, and live **`Cal:`** badge.
+  - **Automatic pre- vs. post-mount check:** clicking **`Cal Accel`** a second time at the end of the session automatically compares against the earlier calibration in that subject folder and displays **`PASS` / `WARN` / `FAIL`** (3D `Δθ°`, gain drift `%`, cross-validated `Fx/Fy/Fz` residual `N`).
   - **Live true-accel & inertia-subtracted Scope channels:** once calibrated (or auto-loaded from an existing file in the subject folder), open the **`Scope`** drawer to plot `cal_a_surge_ms2`, `cal_a_sway_ms2`, `cal_fy_comp_N`, and `cal_fx_comp_N` live.
-- **Offline CLI (for any saved `.npz`):**
+- **Offline calibration CLI (for any saved `.npz`):**
 
 ```bash
 # 1. Pre-experiment calibration (saves accel_cal.json + accel_cal_report.png alongside the .npz):
 uv run hexapod-accel-cal path/to/accel_cal_sweep_pre.npz
 
-# 2. Pre vs. post mount-stability check (angle shift, gain drift, cross-validated force cancellation):
+# 2. Pre vs. post mount-stability check (3D angle shift, gain drift, cross-validated force cancellation):
 uv run hexapod-accel-cal path/to/accel_cal_sweep_pre.npz --post path/to/accel_cal_sweep_post.npz
+```
+
+- **Post-hoc inertial force compensation & drift removal (non-destructive; standalone script in [`examples/compensate_forces.py`](examples/compensate_forces.py) has zero repo dependencies and can be shared directly with collaborators):**
+
+```bash
+# CLI summary + optional save to <session>_compensated.npz:
+python examples/compensate_forces.py path/to/session.npz path/to/accel_cal_<timestamp>.json --save
+```
+
+```python
+from uofc_hexa.expt import accel_cal
+import numpy as np
+
+cal = accel_cal.load_calibration_json("path/to/accel_cal_<timestamp>.json")
+with np.load("path/to/session.npz", allow_pickle=False) as z:
+    col = {str(f): i for i, f in enumerate(z["fields"])}
+    out = accel_cal.apply_plate_inertial_compensation(
+        z["data"], col, cal, t=z["t"], track_drift=True, lp_hz=30.0
+    )
+# out["F_total_comp"] (N, 6) [Fx, Fy, Fz, Mx, My, Mz], out["cop_comp_mm"] (N, 2), out["accel_ms2"] (N, 3)
 ```
 
 ### Exporting to flat CSV (for MATLAB / R / Excel)

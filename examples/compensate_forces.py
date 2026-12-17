@@ -26,7 +26,7 @@ Quick usage in Python:
     F_r_comp   = out["F_right_comp"]      # (N, 6) right plate compensated
     F_l_comp   = out["F_left_comp"]       # (N, 6) left plate compensated
     cop_comp   = out["cop_comp_mm"]       # (N, 2) [x (+right), y (+front)] mm
-    accel_ms2  = out["accel_ms2"]         # (N, 2) [a_sway, a_surge] m/s^2
+    accel_ms2  = out["accel_ms2"]         # (N, 3) [a_sway, a_surge, a_heave] m/s^2 (or (N, 2) for 2D cal)
     drift_v    = out["accel_baseline_v"]  # (N, 3) subtracted [ai13, ai14, ai15] drift (V)
 
 Quick CLI usage:

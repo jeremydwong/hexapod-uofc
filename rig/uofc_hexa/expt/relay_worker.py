@@ -49,6 +49,41 @@ _MAX_SLEW_MM_S = relay.MAX_SLEW_MM_S
 
 WAKE_HEAVE_MM = 5.0       # gentle vertical heave (+5 mm up and back to 0) to wake all 6 actuators
 WAKE_DURATION_S = 2.0     # total duration (1 s up + 1 s back, deterministic smoothstep, ~9.4 mm/s peak)
+CAL_HEAVE_AMPLITUDE_MM = 45.0
+CAL_HEAVE_DURATION_S = 4.10
+
+
+def cal_heave_sweep_mm(elapsed_s: float, amplitude_mm: float = CAL_HEAVE_AMPLITUDE_MM) -> float:
+    """4-move unloaded vertical heave calibration trajectory (mm) for full 3x3 accelerometer calibration.
+
+    Schedule (total 4.10 s, all smoothstep with >= 0.35 s pre-rest and >= 0.55 s post-rest):
+      [0.00..0.35]: hold 0 mm
+      [0.35..0.80]: 0 -> +A mm  (0.45 s, ~188 mm/s peak)
+      [0.80..1.35]: hold +A mm
+      [1.35..1.80]: +A -> 0 mm  (0.45 s, ~188 mm/s peak)
+      [1.80..2.35]: hold 0 mm
+      [2.35..2.65]: 0 -> -A mm  (0.30 s, ~281 mm/s peak)
+      [2.65..3.20]: hold -A mm
+      [3.20..3.50]: -A -> 0 mm  (0.30 s, ~281 mm/s peak)
+      [3.50..4.10]: hold 0 mm
+    """
+    t = float(elapsed_s)
+    A = float(amplitude_mm)
+    if t <= 0.35 or t >= 3.50:
+        return 0.0
+    if t < 0.80:
+        return A * float(lm.smoothstep((t - 0.35) / 0.45))
+    if t < 1.35:
+        return A
+    if t < 1.80:
+        return A * (1.0 - float(lm.smoothstep((t - 1.35) / 0.45)))
+    if t < 2.35:
+        return 0.0
+    if t < 2.65:
+        return -A * float(lm.smoothstep((t - 2.35) / 0.30))
+    if t < 3.20:
+        return -A
+    return -A * (1.0 - float(lm.smoothstep((t - 3.20) / 0.30)))
 
 
 def unpause_motion_heave_mm(
@@ -428,6 +463,8 @@ def run_relay_worker(
             wake_t0 = 0.0
             wake_cur_req = int(bus.wake_ack)
             bus.wake_active = False
+            wake_is_cal = False
+            active_wake_dur = wake_dur
 
             kneel_seen = int(bus.kneel_ack)
             lift_seen = int(bus.lift_ack)
@@ -617,23 +654,36 @@ def run_relay_worker(
                     if not np.all(np.isfinite(sp)) or np.max(np.abs(sp)) > bound:
                         raise RuntimeError(f"Speedgoat setpoint {np.round(sp, 2)} outside ±{bound:g} mm")
 
-                    # Handle optional gentle wake heave (`unpause_motion()`) requested before Start / Resume
+                    # Handle optional gentle wake heave (`unpause_motion()`) or unloaded 4-move cal heave sweep
                     req_tok = bus.wake_req
                     if not wake_running and req_tok != wake_cur_req:
                         wake_running = True
                         wake_t0 = now
                         wake_cur_req = req_tok
+                        wake_is_cal = (bus.wake_mode == 1)
+                        active_wake_dur = (
+                            (0.6 if mock_device else CAL_HEAVE_DURATION_S)
+                            if wake_is_cal
+                            else wake_dur
+                        )
                         bus.wake_active = True
-                        print(f"relay: running unpause_motion() wake heave (+{WAKE_HEAVE_MM:g} mm, {wake_dur:g} s)")
+                        if wake_is_cal:
+                            print(f"relay: running unloaded heave calibration sweep (±{CAL_HEAVE_AMPLITUDE_MM:g} mm, {active_wake_dur:g} s)")
+                        else:
+                            print(f"relay: running unpause_motion() wake heave (+{WAKE_HEAVE_MM:g} mm, {active_wake_dur:g} s)")
                     if wake_running:
                         el_w = now - wake_t0
-                        if el_w >= wake_dur:
+                        if el_w >= active_wake_dur:
                             wake_running = False
                             bus.wake_active = False
                             bus.wake_ack = wake_cur_req
-                            print("relay: unpause_motion() wake heave complete")
+                            print("relay: unloaded heave calibration sweep complete" if wake_is_cal else "relay: unpause_motion() wake heave complete")
                         else:
-                            heave_off = unpause_motion_heave_mm(el_w, wake_dur, WAKE_HEAVE_MM)
+                            if wake_is_cal:
+                                t_scaled = el_w * (CAL_HEAVE_DURATION_S / max(active_wake_dur, 1e-6))
+                                heave_off = cal_heave_sweep_mm(t_scaled, CAL_HEAVE_AMPLITUDE_MM)
+                            else:
+                                heave_off = unpause_motion_heave_mm(el_w, active_wake_dur, WAKE_HEAVE_MM)
                             sp = sp.copy()
                             sp[2] = float(np.clip(sp[2] + heave_off, -bound, bound))
 

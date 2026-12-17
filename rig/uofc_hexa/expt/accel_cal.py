@@ -110,33 +110,39 @@ def _extract_fresh_pose_samples_arrays(
     relay_arr: np.ndarray | None = None,
     relay_fields: list[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, str]:
-    """Extract unique fresh ForceSeatDI pose readback timestamps & `[sway, surge]` (mm) without FOH artifacts."""
+    """Extract unique fresh ForceSeatDI pose readback timestamps & `[sway, surge, heave]` (mm) without FOH artifacts."""
     if relay_arr is not None and len(relay_arr) > 5 and relay_fields:
         relay = np.asarray(relay_arr, dtype=np.float64)
         rcol = {str(f): i for i, f in enumerate(relay_fields)}
         if all(k in rcol for k in ("sg_t", "act_sway", "act_surge", "read_err")):
             r_t = relay[:, rcol["sg_t"]]
-            r_xy = np.column_stack([relay[:, rcol["act_sway"]], relay[:, rcol["act_surge"]]])
+            r_hv = relay[:, rcol["act_heave"]] if "act_heave" in rcol else np.zeros(len(r_t), dtype=np.float64)
+            r_xyz = np.column_stack([relay[:, rcol["act_sway"]], relay[:, rcol["act_surge"]], r_hv])
             r_err = relay[:, rcol["read_err"]]
-            ok = np.isfinite(r_t) & np.all(np.isfinite(r_xy), axis=1) & (r_err == 0.0)
+            ok = np.isfinite(r_t) & np.all(np.isfinite(r_xyz), axis=1) & (r_err == 0.0)
             r_t = r_t[ok]
-            r_xy = r_xy[ok]
+            r_xyz = r_xyz[ok]
             if len(r_t) >= 5:
                 keep = [0]
                 last_t = float(r_t[0])
                 for i in range(1, len(r_t)):
                     if r_t[i] <= last_t + 1e-6:
                         continue
-                    changed = bool(np.any(np.abs(r_xy[i] - r_xy[keep[-1]]) > 1e-6))
+                    changed = bool(np.any(np.abs(r_xyz[i] - r_xyz[keep[-1]]) > 1e-6))
                     if changed or (r_t[i] - last_t >= 0.049):
                         keep.append(i)
                         last_t = float(r_t[i])
                 idx = np.asarray(keep, dtype=int)
-                return r_t[idx], r_xy[idx], "relay_fresh_polls"
+                return r_t[idx], r_xyz[idx], "relay_fresh_polls"
 
+    if pose_1k.shape[1] >= 3:
+        valid = np.all(np.isfinite(pose_1k[:, :3]), axis=1)
+        idx = np.flatnonzero(valid)[::10]
+        return t_sg[idx], pose_1k[idx, :3], "pose_1khz_subsampled"
     valid = np.all(np.isfinite(pose_1k[:, :2]), axis=1)
     idx = np.flatnonzero(valid)[::10]
-    return t_sg[idx], pose_1k[idx, :2], "pose_1khz_subsampled"
+    out_xyz = np.column_stack([pose_1k[idx, :2], np.zeros(len(idx), dtype=np.float64)])
+    return t_sg[idx], out_xyz, "pose_1khz_subsampled"
 
 
 def _extract_fresh_pose_samples(
@@ -208,6 +214,7 @@ def _extract_move_segments(
                     "axis": axis,
                     "d_sway_mm": round(d_sw, 2),
                     "d_surge_mm": round(d_su, 2),
+                    "d_heave_mm": 0.0,
                     "duration_s": round(dur_s, 4),
                     "t_start": t_start,
                     "t_end": t_end,
@@ -217,6 +224,89 @@ def _extract_move_segments(
                     "soft_start": soft_start,
                 })
         i = j
+    return moves
+
+
+def _extract_heave_move_segments(
+    t: np.ndarray,
+    state: np.ndarray,
+    cmd_hv: np.ndarray,
+    pose_1k: np.ndarray,
+    horiz_moves: list[dict[str, Any]],
+    *,
+    pre_pad_s: float = 0.15,
+    post_pad_s: float = 0.35,
+) -> list[dict[str, Any]]:
+    """Find clean rest-to-rest host-commanded vertical heave calibration moves (`|Δheave| >= 15 mm`)."""
+    n = len(t)
+    if n < 200 or not np.any(np.isfinite(cmd_hv)):
+        return []
+    hv = np.where(np.isfinite(cmd_hv), cmd_hv, 0.0)
+    if float(np.max(hv) - np.min(hv)) < 15.0:
+        return []
+
+    dt_med = float(np.median(np.diff(t))) if n > 1 else 0.001
+    vel = np.abs(np.gradient(hv, max(dt_med, 1e-4)))
+    # Smooth velocity slightly (~15 ms) so 100/200 Hz staircase steps don't fragment a move
+    k_w = max(3, int(round(0.015 / max(dt_med, 1e-4))) | 1)
+    vel_s = np.convolve(np.pad(vel, k_w // 2, mode="edge"), np.full(k_w, 1.0 / k_w), mode="valid")
+    moving = (vel_s > 12.0) & (state != S_MOVETGT) & (state != S_RETURN)
+
+    # Close tiny internal gaps < 50 ms
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], moving.astype(np.int8), [0]])))
+    spans: list[list[int]] = []
+    gap_max = int(round(0.05 / max(dt_med, 1e-4)))
+    for a, b in zip(edges[0::2], edges[1::2]):
+        if spans and (int(a) - spans[-1][1]) <= gap_max:
+            spans[-1][1] = int(b)
+        else:
+            spans.append([int(a), int(b)])
+
+    moves: list[dict[str, Any]] = []
+    for idx_s, (i0, i1) in enumerate(spans):
+        end_idx = max(i0, i1 - 1)
+        d_hv = float(hv[end_idx] - hv[i0])
+        dur_s = float(t[end_idx] - t[i0])
+        if abs(d_hv) < 15.0 or dur_s < 0.12 or dur_s > 2.5:
+            continue
+        t_start = float(t[i0])
+        t_end = float(t[end_idx])
+        # Skip if overlapping any horizontal Speedgoat move
+        if any(not (t_end + 0.05 < hm["t_start"] or t_start - 0.05 > hm["t_end"]) for hm in horiz_moves):
+            continue
+        chk = min(n - 1, end_idx + int(round(0.25 / max(dt_med, 1e-4))))
+        arr_err = 0.0
+        if pose_1k.shape[1] >= 3 and np.isfinite(pose_1k[chk, 2]):
+            arr_err = float(abs(hv[chk] - pose_1k[chk, 2]))
+        soft_start = arr_err > 12.0
+
+        win_start = max(float(t[0]), t_start - pre_pad_s)
+        win_end = min(float(t[-1]), t_end + post_pad_s)
+        if idx_s + 1 < len(spans):
+            win_end = min(win_end, float(t[spans[idx_s + 1][0]]) - 0.02)
+        if moves:
+            win_start = max(win_start, moves[-1]["t_end"] + 0.05)
+        for hm in horiz_moves:
+            if hm["t_start"] > t_end:
+                win_end = min(win_end, hm["t_start"] - 0.02)
+            elif hm["t_end"] < t_start:
+                win_start = max(win_start, hm["t_end"] + 0.05)
+
+        if win_end - win_start > dur_s + 0.15:
+            moves.append({
+                "kind": "heave_cal",
+                "axis": "heave",
+                "d_sway_mm": 0.0,
+                "d_surge_mm": 0.0,
+                "d_heave_mm": round(d_hv, 2),
+                "duration_s": round(dur_s, 4),
+                "t_start": t_start,
+                "t_end": t_end,
+                "win_start": win_start,
+                "win_end": win_end,
+                "arr_err_mm": round(arr_err, 2),
+                "soft_start": soft_start,
+            })
     return moves
 
 
@@ -286,6 +376,199 @@ def find_calibration_jsons(folder: str | Path) -> list[Path]:
     return found
 
 
+def assess_mount_quality(
+    move_data: list[dict[str, Any]],
+    S_ms2_per_v: np.ndarray,
+    *,
+    axis_names: list[str],
+    axes_excited: list[str],
+    pose_lag_ms: int,
+    active_cols: np.ndarray,
+    sens_mv_per_g: dict[str, float | None],
+) -> dict[str, Any]:
+    """Detect whether the accelerometer housing/mount is wiggling, rattling, flexing, or slipping.
+
+    Evaluates six physical indicators during the calibration sweep:
+      1. High-frequency rattle ratio (>15 Hz vs <=15 Hz acceleration during moves)
+      2. Post-stop ringing ratio (vibration RMS >180 ms after stop vs quiet pre-move floor)
+      3. Mid-sweep resting tilt slip (DC gravity shift between pre- and post-move rest)
+      4. Fitted axis orthogonality error (rows of S must be ~90 deg apart for a rigid mount)
+      5. Cross-axis sensitivity spread (large gain mismatch implies compliant/loose mounting)
+      6. Worst single-move displacement fit RMS (catches an isolated housing clunk/slip)
+    """
+    S = np.asarray(S_ms2_per_v, dtype=np.float64)
+    act_cols = np.asarray(active_cols, dtype=int)
+    valid_sens = [float(v) for v in sens_mv_per_g.values() if v is not None and v > 1.0]
+    sens_v_per_g = (float(np.median(valid_sens)) / 1000.0) if valid_sens else 0.40
+    lag_s = float(pose_lag_ms) / 1000.0
+    ax_idx_map = {name: i for i, name in enumerate(axis_names)}
+
+    rattle_ratios: list[float] = []
+    rattle_mgs: list[float] = []
+    ring_ratios: list[float] = []
+    ring_post_mgs: list[float] = []
+    slip_steps_v: list[float] = []
+    per_move_rms_mm: list[float] = []
+
+    for md in move_data:
+        t_seg = md["t_seg"]
+        if len(t_seg) < 40 or len(act_cols) == 0:
+            continue
+        dt_med = float(np.median(np.diff(t_seg)))
+        fs_hz = 1.0 / max(dt_med, 1e-4)
+        mv = md["meta"]
+        t_s = float(mv["t_start"])
+        t_e = float(mv["t_end"])
+        ax_i = ax_idx_map.get(str(mv.get("axis", "")))
+
+        ai_raw_act = md["ai_raw"][:, act_cols] if "ai_raw" in md else md["ai_z"][:, act_cols]
+        a_plat = md["ai_z"] @ S.T  # (M, n_dim) in m/s²
+
+        # 1. High-frequency rattle (>20 Hz vs <=20 Hz) along this move's excited platform axis
+        m_act = (t_seg >= t_s) & (t_seg <= t_e + 0.15)
+        if ax_i is not None and ax_i < a_plat.shape[1] and int(np.sum(m_act)) >= 20:
+            sig = a_plat[:, ax_i]
+            sig_lp = _zero_phase_lowpass(sig, fs_hz=fs_hz, cutoff_hz=20.0)
+            sig_hf = sig - sig_lp
+            lp_rms = float(np.sqrt(np.mean(sig_lp[m_act] ** 2)))
+            hf_rms = float(np.sqrt(np.mean(sig_hf[m_act] ** 2)))
+            if lp_rms > 0.05:
+                rattle_ratios.append(hf_rms / lp_rms)
+                rattle_mgs.append((hf_rms / 9.80665) * 1000.0)
+
+        # 2 & 3. Post-stop ringing (>250 ms after stop) & per-move resting tilt slip
+        pre_mask = t_seg <= (t_s - 0.02)
+        post_mask = t_seg >= (t_e + 0.25)
+        if int(np.sum(post_mask)) < 20:
+            post_mask = t_seg >= (t_e + 0.18)
+        n_pre = int(np.sum(pre_mask))
+        n_post = int(np.sum(post_mask))
+        if n_pre >= 20 and n_post >= 20:
+            pre_seg = ai_raw_act[pre_mask]
+            post_seg = ai_raw_act[post_mask]
+            pre_mean = np.mean(pre_seg, axis=0)
+            post_mean = np.mean(post_seg, axis=0)
+            # Per-move DC step (immune to slow 45 s thermal drift across the whole sweep)
+            slip_steps_v.append(float(np.linalg.norm(post_mean - pre_mean)))
+
+            # Ringing measured in projected physical acceleration (m/s²) so unexcited axes don't bias it
+            a_pre = a_plat[pre_mask]
+            a_post = a_plat[post_mask]
+            a_pre_rms = float(np.sqrt(np.mean(np.sum((a_pre - np.mean(a_pre, axis=0, keepdims=True)) ** 2, axis=1))))
+            a_post_rms = float(np.sqrt(np.mean(np.sum((a_post - np.mean(a_post, axis=0, keepdims=True)) ** 2, axis=1))))
+            post_mg = (a_post_rms / 9.80665) * 1000.0
+            ring_post_mgs.append(post_mg)
+            if post_mg > 15.0:
+                floor_ms2 = max(a_pre_rms, 0.002 * 9.80665)
+                ring_ratios.append(a_post_rms / floor_ms2)
+
+        # 6. Single-move displacement fit RMS at optimal pose lag
+        t_q = md["t_p"] - lag_s
+        pred_seg_m = md["d_acc"] @ S.T
+        n_dim = pred_seg_m.shape[1]
+        pred_interp = np.column_stack([
+            np.interp(t_q, t_seg, pred_seg_m[:, c], left=0.0, right=pred_seg_m[-1, c])
+            for c in range(n_dim)
+        ])
+        err_mm = (md["dp_m"] - pred_interp) * 1000.0
+        per_move_rms_mm.append(float(np.sqrt(np.mean(err_mm ** 2))))
+
+    hf_rattle = round(float(np.median(rattle_ratios)), 3) if rattle_ratios else 0.0
+    hf_rattle_mg = round(float(np.median(rattle_mgs)), 1) if rattle_mgs else 0.0
+    post_ring = round(float(np.median(ring_ratios)), 2) if ring_ratios else 1.0
+    med_post_ring_mg = round(float(np.median(ring_post_mgs)), 1) if ring_post_mgs else 0.0
+    max_slip_v = max(slip_steps_v) if slip_steps_v else 0.0
+    slip_deg = round(float(math.degrees(math.asin(min(1.0, max_slip_v / max(sens_v_per_g, 1e-3))))), 2)
+    p90_move_rms = round(float(np.percentile(per_move_rms_mm, 90)), 2) if per_move_rms_mm else 0.0
+
+    # 4. Pairwise orthogonality of excited rows of S
+    axis_angles_deg: dict[str, float] = {}
+    ortho_errs: list[float] = []
+    excited_indices = [i for i, ax in enumerate(axis_names) if ax in axes_excited and i < S.shape[0]]
+    for idx_a in range(len(excited_indices)):
+        for idx_b in range(idx_a + 1, len(excited_indices)):
+            i = excited_indices[idx_a]
+            j = excited_indices[idx_b]
+            ang = _vec_angle_deg(S[i], S[j])
+            if ang is not None:
+                key = f"{axis_names[i]}_{axis_names[j]}"
+                axis_angles_deg[key] = round(ang, 2)
+                ortho_errs.append(abs(ang - 90.0))
+    ortho_err_deg = round(float(max(ortho_errs)), 2) if ortho_errs else 0.0
+
+    # 5. Cross-axis sensitivity spread
+    if len(valid_sens) >= 2:
+        gain_spread_pct = round(
+            ((max(valid_sens) - min(valid_sens)) / max(float(np.mean(valid_sens)), 1e-6)) * 100.0,
+            1,
+        )
+    else:
+        gain_spread_pct = 0.0
+
+    issues: list[str] = []
+    fail = False
+    warn = False
+
+    if hf_rattle > 1.35 and hf_rattle_mg > 60.0:
+        fail = True
+        issues.append(f"Severe >20 Hz rattle during moves (ratio={hf_rattle:.2f}, {hf_rattle_mg:.0f} mg; mount likely loose)")
+    elif hf_rattle > 0.80 and hf_rattle_mg > 35.0:
+        warn = True
+        issues.append(f"Elevated >20 Hz vibration during moves (ratio={hf_rattle:.2f}, {hf_rattle_mg:.0f} mg; check housing stiffness)")
+
+    if post_ring > 6.5 and med_post_ring_mg > 55.0:
+        fail = True
+        issues.append(f"Post-stop ringing {post_ring:.1f}x quiet floor ({med_post_ring_mg:.0f} mg; board wiggling after stop)")
+    elif post_ring > 3.5 and med_post_ring_mg > 30.0:
+        warn = True
+        issues.append(f"Mild post-stop ringing {post_ring:.1f}x quiet floor ({med_post_ring_mg:.0f} mg)")
+
+    if slip_deg > 2.5:
+        fail = True
+        issues.append(f"Resting tilt shifted {slip_deg:.2f} deg mid-sweep (board slipped in housing)")
+    elif slip_deg > 1.2:
+        warn = True
+        issues.append(f"Resting tilt drifted {slip_deg:.2f} deg mid-sweep (possible housing play)")
+
+    if ortho_err_deg > 8.0:
+        fail = True
+        issues.append(f"Fitted axes non-orthogonal by {ortho_err_deg:.1f} deg ({axis_angles_deg}; mount flexing/slipping)")
+    elif ortho_err_deg > 4.0:
+        warn = True
+        issues.append(f"Axis orthogonality off by {ortho_err_deg:.1f} deg ({axis_angles_deg})")
+
+    if gain_spread_pct > 18.0:
+        fail = True
+        issues.append(f"Cross-axis sensitivity spread {gain_spread_pct:.1f}% ({sens_mv_per_g} mV/g; compliant axis?)")
+    elif gain_spread_pct > 10.0:
+        warn = True
+        issues.append(f"Cross-axis sensitivity spread {gain_spread_pct:.1f}% ({sens_mv_per_g} mV/g)")
+
+    if p90_move_rms > 7.5:
+        fail = True
+        issues.append(f"Per-move fit RMS (p90) {p90_move_rms:.2f} mm (possible clunk/slip during moves)")
+    elif p90_move_rms > 4.5:
+        warn = True
+        issues.append(f"Elevated per-move fit RMS (p90) {p90_move_rms:.2f} mm")
+
+    status = "FAIL" if fail else ("WARN" if warn else "OK")
+    return {
+        "status": status,
+        "metrics": {
+            "hf_rattle_ratio": hf_rattle,
+            "hf_rattle_mg": hf_rattle_mg,
+            "post_stop_ring_ratio": post_ring,
+            "post_stop_ring_mg": med_post_ring_mg,
+            "mid_sweep_slip_deg": slip_deg,
+            "orthogonality_err_deg": ortho_err_deg,
+            "gain_spread_pct": gain_spread_pct,
+            "p90_move_rms_mm": p90_move_rms,
+        },
+        "axis_angles_deg": axis_angles_deg,
+        "issues": issues,
+    }
+
+
 def calibrate_from_arrays(
     t: np.ndarray,
     data: np.ndarray,
@@ -308,14 +591,14 @@ def calibrate_from_arrays(
         if (pose_1khz_mm is not None and len(pose_1khz_mm) == len(t_arr))
         else np.full((len(t_arr), 3), np.nan)
     )
-    t_pose, xy_pose_mm, pose_source = _extract_fresh_pose_samples_arrays(
+    t_pose, xyz_pose_mm, pose_source = _extract_fresh_pose_samples_arrays(
         t_arr, pose_1k, relay_arr=relay_arr, relay_fields=relay_fields
     )
     # If pose_1k wasn't supplied directly, build it from fresh pose samples for soft-start arrival checks
     if pose_1khz_mm is None and len(t_pose) >= 2 and len(t_arr) > 0:
         pose_1k = np.full((len(t_arr), 3), np.nan, dtype=np.float64)
-        pose_1k[:, 0] = np.interp(t_arr, t_pose, xy_pose_mm[:, 0], left=np.nan, right=np.nan)
-        pose_1k[:, 1] = np.interp(t_arr, t_pose, xy_pose_mm[:, 1], left=np.nan, right=np.nan)
+        for c in range(3):
+            pose_1k[:, c] = np.interp(t_arr, t_pose, xyz_pose_mm[:, c], left=np.nan, right=np.nan)
 
     path = Path(source_label)
     t = t_arr
@@ -328,8 +611,32 @@ def calibrate_from_arrays(
     state = np.rint(data[:, col["state"]]).astype(int)
     sp_sw = data[:, col["sp_sway"]].astype(np.float64)
     sp_su = data[:, col["sp_surge"]].astype(np.float64)
+    sp_hv = data[:, col["sp_heave"]].astype(np.float64) if "sp_heave" in col else np.zeros(len(t), dtype=np.float64)
 
+    # Host-commanded heave (e.g. Cal Accel 4-move heave sweep in relay_worker) lives in relay["cmd_heave"]
+    cmd_hv = sp_hv.copy()
+    if relay_arr is not None and len(relay_arr) > 5 and relay_fields:
+        r_arr = np.asarray(relay_arr, dtype=np.float64)
+        rcol = {str(f): i for i, f in enumerate(relay_fields)}
+        if "sg_t" in rcol and "cmd_heave" in rcol:
+            rt_v = r_arr[:, rcol["sg_t"]]
+            rh_v = r_arr[:, rcol["cmd_heave"]]
+            ok_h = np.isfinite(rt_v) & np.isfinite(rh_v)
+            if int(np.sum(ok_h)) >= 5:
+                order_h = np.argsort(rt_v[ok_h], kind="mergesort")
+                cmd_hv_rel = np.interp(t, rt_v[ok_h][order_h], rh_v[ok_h][order_h], left=0.0, right=0.0)
+                if float(np.max(cmd_hv_rel) - np.min(cmd_hv_rel)) > float(np.max(cmd_hv) - np.min(cmd_hv)):
+                    cmd_hv = cmd_hv_rel
+
+    horiz_moves = _extract_move_segments(t, state, sp_sw, sp_su, pose_1k)
+    heave_moves = _extract_heave_move_segments(t, state, cmd_hv, pose_1k, horiz_moves)
+    all_moves = sorted(horiz_moves + heave_moves, key=lambda m: m["t_start"])
+
+    # Exclude both horizontal moves and heave moves from quiet_mask
     quiet_mask = (state != S_MOVETGT) & (state != S_RETURN)
+    for hm in heave_moves:
+        quiet_mask &= ~((t >= hm["t_start"] - 0.05) & (t <= hm["t_end"] + 0.20))
+
     aux_info = _detect_aux_channels(data, col, t_rel, quiet_mask)
     active_mask = aux_info["active_mask"]
     active_cols = np.flatnonzero(active_mask)
@@ -346,17 +653,19 @@ def calibrate_from_arrays(
             "Run accel_cal_sweep.json with empty plates for pure plate-inertia cancellation."
         )
 
-    all_moves = _extract_move_segments(t, state, sp_sw, sp_su, pose_1k)
     clean_moves = [m for m in all_moves if not m["soft_start"]]
     skipped_soft = len(all_moves) - len(clean_moves)
     if skipped_soft > 0:
         warnings.append(f"Excluded {skipped_soft} soft-start move(s) with > 12 mm arrival error from calibration fit.")
     if not clean_moves:
-        raise ValueError("No clean rest-to-rest surge/sway moves found in recording.")
+        raise ValueError("No clean rest-to-rest calibration moves found in recording.")
 
     axes_excited = sorted({m["axis"] for m in clean_moves})
+    has_heave = "heave" in axes_excited
+    n_dim = 3 if has_heave else 2
+    axis_names = ("sway", "surge", "heave") if has_heave else ("sway", "surge")
     if len(axes_excited) < 2:
-        warnings.append(f"Only {axes_excited[0]} moves found; run both surge and sway for full 2D orientation calibration.")
+        warnings.append(f"Only {axes_excited[0]} moves found; run both surge and sway for full orientation calibration.")
 
     # Precompute per-move double-integrated accel basis `D_acc` & fresh pose observations
     move_data: list[dict[str, Any]] = []
@@ -365,26 +674,32 @@ def calibrate_from_arrays(
         t_seg = t[m_mask]
         if len(t_seg) < 50:
             continue
-        ai_z, d_acc = _double_integrate_move(t_seg, ai_aux_all[m_mask], mv["t_start"], mv["t_end"])
+        ai_raw_seg = ai_aux_all[m_mask]
+        ai_z, d_acc = _double_integrate_move(t_seg, ai_raw_seg, mv["t_start"], mv["t_end"])
 
         # Fresh SDK pose samples inside this move's window (relative to pre-move rest pose)
         p_pre_mask = (t_pose >= mv["win_start"]) & (t_pose <= mv["t_start"] + 0.02)
         p_win_mask = (t_pose >= mv["t_start"]) & (t_pose <= mv["win_end"])
         if int(np.sum(p_win_mask)) < 4:
             continue
+        pose_cols = xyz_pose_mm[:, :n_dim]
         if int(np.sum(p_pre_mask)) >= 1:
-            p0 = np.median(xy_pose_mm[p_pre_mask], axis=0)
+            p0 = np.median(pose_cols[p_pre_mask], axis=0)
         else:
-            p0 = xy_pose_mm[np.flatnonzero(p_win_mask)[0]]
+            p0 = pose_cols[np.flatnonzero(p_win_mask)[0]]
         t_p = t_pose[p_win_mask]
-        dp_m = (xy_pose_mm[p_win_mask] - p0[None, :]) / 1000.0  # meters [sway, surge]
+        dp_m = (pose_cols[p_win_mask] - p0[None, :]) / 1000.0  # meters [sway, surge (, heave)]
 
         # Commanded displacement relative to t_start (for actuation-lag cross-check)
-        cmd_xy_m = np.column_stack([sp_sw[m_mask] - sp_sw[m_mask][0], sp_su[m_mask] - sp_su[m_mask][0]]) / 1000.0
+        cmd_cols = [sp_sw[m_mask] - sp_sw[m_mask][0], sp_su[m_mask] - sp_su[m_mask][0]]
+        if has_heave:
+            cmd_cols.append(cmd_hv[m_mask] - cmd_hv[m_mask][0])
+        cmd_xy_m = np.column_stack(cmd_cols) / 1000.0
 
         move_data.append({
             "meta": mv,
             "t_seg": t_seg,
+            "ai_raw": ai_raw_seg,
             "ai_z": ai_z,
             "d_acc": d_acc,
             "t_p": t_p,
@@ -397,11 +712,11 @@ def calibrate_from_arrays(
     if not move_data:
         raise ValueError("Could not align any move segments with hexapod pose readbacks.")
 
-    # When 3 axes are active on a horizontal sweep, exclude an orthogonal vertical (Z) axis
-    # whose double-integrated horizontal energy is tiny (<5% of dominant axis) so its noise
-    # cannot corrupt S_ms2_per_v or trigger false pre/post mount-rotation angles.
+    # When only horizontal moves are present and 3 axes are active, exclude an orthogonal vertical (Z) axis
+    # whose double-integrated horizontal energy is tiny (<5% of dominant axis) so its noise cannot corrupt S.
+    # When heave IS excited, all 3 axes have strong signal and fit the full 3x3 S_ms2_per_v!
     s_fit_cols = active_cols
-    if len(active_cols) >= 3:
+    if (not has_heave) and len(active_cols) >= 3:
         d_stack = np.vstack([md["d_acc"][:, active_cols] for md in move_data])
         col_energy = np.sum(d_stack**2, axis=0)
         max_e = float(np.max(col_energy)) if len(col_energy) else 0.0
@@ -417,7 +732,6 @@ def calibrate_from_arrays(
         for md in move_data:
             t_q = md["t_p"] - lag_s
             t_seg = md["t_seg"]
-            # Evaluate D_acc at physical time t_q = t_pose - lag
             cols_interp = np.column_stack([
                 np.interp(t_q, t_seg, md["d_acc"][:, c], left=0.0, right=md["d_acc"][-1, c])
                 for c in s_fit_cols
@@ -426,13 +740,12 @@ def calibrate_from_arrays(
             Y_rows.append(md["dp_m"])
         X = np.vstack(X_rows)
         Y = np.vstack(Y_rows)
-        # Solve X @ W ≈ Y  (W has shape (len(s_fit_cols), 2))
         W, *_ = np.linalg.lstsq(X, Y, rcond=None)
         Y_hat = X @ W
         err_mm = (Y - Y_hat) * 1000.0
         rms_mm = float(np.sqrt(np.mean(err_mm**2)))
-        S = np.zeros((2, 3), dtype=np.float64)
-        S[:, s_fit_cols] = W.T  # rows: [sway, surge], cols: [ai13, ai14, ai15]
+        S = np.zeros((n_dim, 3), dtype=np.float64)
+        S[:, s_fit_cols] = W.T  # rows: [sway, surge (, heave)], cols: [ai13, ai14, ai15]
         return rms_mm, S, Y * 1000.0, Y_hat * 1000.0
 
     # Coarse 2 ms scan then fine 1 ms scan over [0, max_lag_ms]
@@ -460,7 +773,7 @@ def calibrate_from_arrays(
     # Per-axis fit R² and sensitivity (mV/g)
     r2_per_axis: dict[str, float | None] = {}
     sens_mv_per_g: dict[str, float | None] = {}
-    for ax_i, ax_name in ((0, "sway"), (1, "surge")):
+    for ax_i, ax_name in enumerate(axis_names):
         if ax_name in axes_excited:
             y_true = Y_obs_mm[:, ax_i]
             y_hat = Y_pred_mm[:, ax_i]
@@ -482,10 +795,9 @@ def calibrate_from_arrays(
         for md in move_data:
             t_seg = md["t_seg"]
             pred_m = md["d_acc"] @ S_ms2_per_v.T
-            # Shift commanded displacement forward by lag_s: cmd(t - lag_s) ≈ pred(t)
             cmd_shifted = np.column_stack([
                 np.interp(t_seg - lag_s, t_seg, md["cmd_xy_m"][:, c], left=0.0, right=md["cmd_xy_m"][-1, c])
-                for c in (0, 1)
+                for c in range(n_dim)
             ])
             errs.append((cmd_shifted - pred_m) * 1000.0)
         rms_c = float(np.sqrt(np.mean(np.vstack(errs)**2)))
@@ -538,19 +850,32 @@ def calibrate_from_arrays(
 
     # Estimate effective apparent plate top mass along each excited axis (|K_F| / |S_a|)
     apparent_mass_kg: dict[str, float | None] = {}
-    for ax_i, (ax_name, f_idx) in enumerate((("sway", 0), ("surge", 1))):
+    for ax_i, ax_name in enumerate(axis_names):
         if ax_name in axes_excited:
             s_vec = S_ms2_per_v[ax_i]
             s_norm2 = float(np.dot(s_vec, s_vec))
             if s_norm2 > 1e-6:
-                apparent_mass_kg[ax_name] = round(abs(float(np.dot(K_total[f_idx], s_vec)) / s_norm2), 2)
+                apparent_mass_kg[ax_name] = round(abs(float(np.dot(K_total[ax_i], s_vec)) / s_norm2), 2)
             else:
                 apparent_mass_kg[ax_name] = None
         else:
             apparent_mass_kg[ax_name] = None
 
+    mount_health = assess_mount_quality(
+        move_data,
+        S_ms2_per_v,
+        axis_names=axis_names,
+        axes_excited=axes_excited,
+        pose_lag_ms=best_lag,
+        active_cols=active_cols,
+        sens_mv_per_g=sens_mv_per_g,
+    )
+    if mount_health["issues"]:
+        for iss in mount_health["issues"]:
+            warnings.append(f"MOUNT {mount_health['status']}: {iss}")
+
     cal = {
-        "schema_version": 1,
+        "schema_version": 2 if has_heave else 1,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "source_npz": str(path),
         "protocol_name": str(meta.get("name") or path.stem),
@@ -563,7 +888,7 @@ def calibrate_from_arrays(
         "aux_channels": aux_info["channels"],
         "active_aux_channels": [AUX_CHANNELS[c] for c in active_cols],
         "S_ms2_per_v": [[round(float(v), 5) for v in row] for row in S_ms2_per_v],
-        "S_rows": ["sway_ms2", "surge_ms2"],
+        "S_rows": [f"{ax}_ms2" for ax in axis_names],
         "S_cols": list(AUX_CHANNELS),
         "pose_lag_ms": int(best_lag),
         "pose_fit_rms_mm": round(pose_rms_mm, 3),
@@ -578,6 +903,7 @@ def calibrate_from_arrays(
         "K_cols": list(AUX_CHANNELS),
         "plate_cancellation": plate_stats,
         "apparent_plate_mass_kg": apparent_mass_kg,
+        "mount_health": mount_health,
         "warnings": warnings,
         "_diag": {
             "lag_curve_ms": lag_curve_ms,
@@ -842,7 +1168,8 @@ def apply_plate_inertial_compensation(
 
     Returns dict with untouched raw forces, compensated forces (`F_right_comp`, `F_left_comp`,
     `F_total_comp`), subtracted inertial forces, recomputed `cop_comp_mm`, drift-removed
-    `accel_ms2` (`(N, 2)` `[sway, surge]` m/s²), and the subtracted `accel_baseline_v` (`(N, 3)` V).
+    `accel_ms2` (`(N, 3)` `[sway, surge, heave]` when 3D calibrated, or `(N, 2)` `[sway, surge]`),
+    and the subtracted `accel_baseline_v` (`(N, 3)` V).
     """
     arr = np.asarray(data, dtype=np.float64)
     n = len(arr)
@@ -940,8 +1267,12 @@ def compare_calibrations(
     shared_axes = sorted(set(pre.get("axes_excited") or []) & set(post.get("axes_excited") or []))
     angle_shift_deg: dict[str, float | None] = {}
     gain_drift_pct: dict[str, float | None] = {}
-    for ax_i, ax_name in ((0, "sway"), (1, "surge")):
-        if ax_name in shared_axes:
+    max_rows = min(S_pre.shape[0], S_post.shape[0])
+    axis_pairs = [(0, "sway"), (1, "surge")]
+    if max_rows >= 3 or "heave" in shared_axes:
+        axis_pairs.append((2, "heave"))
+    for ax_i, ax_name in axis_pairs:
+        if ax_name in shared_axes and ax_i < max_rows:
             ang = _vec_angle_deg(S_pre[ax_i], S_post[ax_i])
             angle_shift_deg[ax_name] = round(ang, 3) if ang is not None else None
             n_pre = float(np.linalg.norm(S_pre[ax_i]))
@@ -965,7 +1296,7 @@ def compare_calibrations(
     lag_shift_ms = int(post["pose_lag_ms"]) - int(pre["pose_lag_ms"])
 
     # Cross-validate: apply K_total from PRE onto POST's unloaded move forces!
-    cross_fx_rms = cross_fy_rms = None
+    cross_fx_rms = cross_fy_rms = cross_fz_rms = None
     post_diag = post.get("_diag") or {}
     post_moves = post_diag.get("move_data") or []
     if post_moves:
@@ -975,6 +1306,8 @@ def compare_calibrations(
         Y_pred_pre = X_post @ K_pre_tot.T
         cross_fx_rms = round(float(np.sqrt(np.mean((Y_post[:, 0] - Y_pred_pre[:, 0])**2))), 3)
         cross_fy_rms = round(float(np.sqrt(np.mean((Y_post[:, 1] - Y_pred_pre[:, 1])**2))), 3)
+        if "heave" in shared_axes:
+            cross_fz_rms = round(float(np.sqrt(np.mean((Y_post[:, 2] - Y_pred_pre[:, 2])**2))), 3)
 
     issues: list[str] = []
     if max_ang > max_angle_deg:
@@ -985,6 +1318,8 @@ def compare_calibrations(
         issues.append(f"Cross-validated Fx residual {cross_fx_rms:.2f} N (> {max_cross_rms_n:g} N)")
     if cross_fy_rms is not None and cross_fy_rms > max_cross_rms_n and "surge" in shared_axes:
         issues.append(f"Cross-validated Fy residual {cross_fy_rms:.2f} N (> {max_cross_rms_n:g} N)")
+    if cross_fz_rms is not None and cross_fz_rms > max_cross_rms_n * 1.5 and "heave" in shared_axes:
+        issues.append(f"Cross-validated Fz residual {cross_fz_rms:.2f} N (> {max_cross_rms_n * 1.5:g} N)")
     if abs(lag_shift_ms) > 15:
         issues.append(f"Pose lag shifted by {lag_shift_ms:+d} ms")
 
@@ -1000,6 +1335,7 @@ def compare_calibrations(
         "pose_lag_shift_ms": lag_shift_ms,
         "cross_val_fx_rms_N": cross_fx_rms,
         "cross_val_fy_rms_N": cross_fy_rms,
+        "cross_val_fz_rms_N": cross_fz_rms,
         "issues": issues,
     }
 
@@ -1052,21 +1388,28 @@ def plot_calibration(
         if "sway" in pre["axes_excited"]:
             ax.plot(t_local, pred_mm[:, 0], lw=1.4, color="#2563eb", label="∫∫ accel Sway" if idx_m == 0 else None)
             ax.plot(t_p_aligned, dp_mm[:, 0], "^", ms=2.6, color="#ea580c", alpha=0.7, label="SDK pose Sway" if idx_m == 0 else None)
+        if "heave" in pre["axes_excited"] and pred_mm.shape[1] >= 3 and dp_mm.shape[1] >= 3:
+            ax.plot(t_local, pred_mm[:, 2], lw=1.4, color="#9333ea", label="∫∫ accel Heave" if idx_m == 0 else None)
+            ax.plot(t_p_aligned, dp_mm[:, 2], "s", ms=2.4, color="#db2777", alpha=0.7, label="SDK pose Heave" if idx_m == 0 else None)
         offset_s = float(t_local[-1]) + 0.15
     ax.set_xlabel("Concatenated Calibration Moves (s)")
     ax.set_ylabel("Relative Displacement (mm)")
-    ax.legend(loc="best", fontsize=7.8, ncol=2)
+    ax.legend(loc="best", fontsize=7.5, ncol=2)
     ax.grid(True, alpha=0.3)
 
-    # Panel 3: Unloaded force-plate shear cancellation (Raw vs K_plate compensated)
+    # Panel 3: Unloaded force-plate inertial cancellation (Raw vs K_plate compensated)
     ax = axes[1, 0]
     fy_st = pre["plate_cancellation"]["Fy_N"]
     fx_st = pre["plate_cancellation"]["Fx_N"]
-    ax.set_title(
-        f"Unloaded Plate Shear Cancellation (Fy: {fy_st['raw_rms']:.1f}→{fy_st['residual_rms']:.1f} N, "
-        f"Fx: {fx_st['raw_rms']:.1f}→{fx_st['residual_rms']:.1f} N)",
-        fontsize=9.8, fontweight="bold",
+    fz_st = pre["plate_cancellation"]["Fz_N"]
+    p3_title = (
+        f"Unloaded Plate Inertia Cancellation (Fy: {fy_st['raw_rms']:.1f}→{fy_st['residual_rms']:.1f} N, "
+        f"Fx: {fx_st['raw_rms']:.1f}→{fx_st['residual_rms']:.1f} N"
     )
+    if "heave" in pre["axes_excited"]:
+        p3_title += f", Fz: {fz_st['raw_rms']:.1f}→{fz_st['residual_rms']:.1f} N"
+    p3_title += ")"
+    ax.set_title(p3_title, fontsize=9.3, fontweight="bold")
     Y_tot = diag["Y_tot"]
     Y_hat = diag["Y_tot_hat"]
     t_cat = np.arange(len(Y_tot)) / 1000.0
@@ -1075,13 +1418,16 @@ def plot_calibration(
     if "sway" in pre["axes_excited"]:
         ax.plot(t_cat, Y_tot[:, 0], lw=0.8, color="#cbd5e1", alpha=0.8, label="Raw Fx_tot (Sway)")
         ax.plot(t_cat, Y_tot[:, 0] - Y_hat[:, 0], lw=0.9, color="#2563eb", alpha=0.85, label="Compensated Fx_tot")
+    if "heave" in pre["axes_excited"]:
+        ax.plot(t_cat, Y_tot[:, 2], lw=0.75, color="#e9d5ff", alpha=0.85, label="Raw Fz_tot (Heave)")
+        ax.plot(t_cat, Y_tot[:, 2] - Y_hat[:, 2], lw=0.9, color="#9333ea", alpha=0.85, label="Compensated Fz_tot")
     ax.axhline(0, color="#475569", lw=0.7)
     ax.set_xlabel("Concatenated Move Samples (s)")
-    ax.set_ylabel("Shear Force (N)")
-    ax.legend(loc="upper right", fontsize=8)
+    ax.set_ylabel("Force (N)")
+    ax.legend(loc="upper right", fontsize=7.6, ncol=2 if "heave" in pre["axes_excited"] else 1)
     ax.grid(True, alpha=0.3)
 
-    # Panel 4: Calibration Matrix & Pre/Post Summary Box
+    # Panel 4: Calibration Matrix, Mount Health & Pre/Post Summary Box
     ax = axes[1, 1]
     ax.axis("off")
     lines = [
@@ -1098,7 +1444,20 @@ def plot_calibration(
         f"  sway  : {pre['S_ms2_per_v'][0]}",
         f"  surge : {pre['S_ms2_per_v'][1]}",
     ]
+    if len(pre["S_ms2_per_v"]) >= 3:
+        lines.append(f"  heave : {pre['S_ms2_per_v'][2]}")
+    mh = pre.get("mount_health")
+    if isinstance(mh, dict):
+        mhm = mh.get("metrics") or {}
+        lines += [
+            "",
+            f"MOUNT HEALTH: [{mh.get('status', 'OK')}]  (angles: {mh.get('axis_angles_deg')})",
+            f"  HF rattle: {mhm.get('hf_rattle_ratio', 0):.2f} | Ring: {mhm.get('post_stop_ring_ratio', 1):.1f}x ({mhm.get('post_stop_ring_mg', 0):.0f} mg) | Slip: {mhm.get('mid_sweep_slip_deg', 0):.2f}°",
+        ]
     if comparison is not None:
+        cv_str = f"Fx={comparison['cross_val_fx_rms_N']} N, Fy={comparison['cross_val_fy_rms_N']} N"
+        if comparison.get("cross_val_fz_rms_N") is not None:
+            cv_str += f", Fz={comparison['cross_val_fz_rms_N']} N"
         lines += [
             "",
             f"PRE vs POST MOUNT CHECK: [{comparison['status']}]",
@@ -1106,7 +1465,7 @@ def plot_calibration(
             f"  Max gain drift     : {comparison['max_gain_drift_pct']:.2f}% ({comparison['gain_drift_pct']})",
             f"  DC shift (mV)      : {comparison['dc_shift_mv']}",
             f"  Pose lag shift     : {comparison['pose_lag_shift_ms']:+d} ms",
-            f"  Cross-val residual : Fx={comparison['cross_val_fx_rms_N']} N, Fy={comparison['cross_val_fy_rms_N']} N",
+            f"  Cross-val residual : {cv_str}",
         ]
         if comparison["issues"]:
             lines.append("  Issues: " + "; ".join(comparison["issues"]))
@@ -1147,15 +1506,31 @@ def format_calibration_summary(cal: dict[str, Any], comparison: dict[str, Any] |
         f"  Plate Fx cancel  : {cal['plate_cancellation']['Fx_N']['raw_rms']:.2f} -> {cal['plate_cancellation']['Fx_N']['residual_rms']:.2f} N ({cal['plate_cancellation']['Fx_N']['reduction_pct']:.1f}%)",
         f"  Plate Fy cancel  : {cal['plate_cancellation']['Fy_N']['raw_rms']:.2f} -> {cal['plate_cancellation']['Fy_N']['residual_rms']:.2f} N ({cal['plate_cancellation']['Fy_N']['reduction_pct']:.1f}%)",
     ]
+    if "heave" in (cal.get("axes_excited") or ()):
+        fz_c = cal["plate_cancellation"]["Fz_N"]
+        lines.append(
+            f"  Plate Fz cancel  : {fz_c['raw_rms']:.2f} -> {fz_c['residual_rms']:.2f} N ({fz_c['reduction_pct']:.1f}%)"
+        )
+    mh = cal.get("mount_health")
+    if isinstance(mh, dict):
+        mhm = mh.get("metrics") or {}
+        lines.append(
+            f"  Mount health     : [{mh.get('status', 'OK')}] rattle={mhm.get('hf_rattle_ratio', 0):.2f}, "
+            f"ring={mhm.get('post_stop_ring_ratio', 1):.1f}x ({mhm.get('post_stop_ring_mg', 0):.0f} mg), "
+            f"slip={mhm.get('mid_sweep_slip_deg', 0):.2f}°, ortho_err={mhm.get('orthogonality_err_deg', 0):.1f}°"
+        )
     for w in cal.get("warnings") or ():
         lines.append(f"  WARNING: {w}")
     if comparison is not None:
+        cv_str = f"Fx={comparison['cross_val_fx_rms_N']} N, Fy={comparison['cross_val_fy_rms_N']} N"
+        if comparison.get("cross_val_fz_rms_N") is not None:
+            cv_str += f", Fz={comparison['cross_val_fz_rms_N']} N"
         lines += [
             f"Pre vs Post Mount Check: [{comparison['status']}]",
             f"  Mount rotation   : {comparison['max_angle_shift_deg']:.2f}° ({comparison['angle_shift_deg']})",
             f"  Gain drift       : {comparison['max_gain_drift_pct']:.2f}% ({comparison['gain_drift_pct']})",
             f"  DC bias shift    : {comparison['dc_shift_mv']} mV | Pose lag shift: {comparison['pose_lag_shift_ms']:+d} ms",
-            f"  Cross-val cancel : Fx={comparison['cross_val_fx_rms_N']} N, Fy={comparison['cross_val_fy_rms_N']} N",
+            f"  Cross-val cancel : {cv_str}",
         ]
         for iss in comparison.get("issues") or ():
             lines.append(f"  ISSUE: {iss}")

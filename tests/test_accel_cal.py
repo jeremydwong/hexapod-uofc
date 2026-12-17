@@ -12,7 +12,19 @@ import unittest
 
 import numpy as np
 
-from uofc_hexa.expt import accel_cal, command, dashboard, forces, packet, protocol, recorder, relay, run_expt
+from uofc_hexa.expt import (
+    accel_cal,
+    command,
+    dashboard,
+    forces,
+    packet,
+    protocol,
+    recorder,
+    relay,
+    relay_worker,
+    run_expt,
+    shm_bus,
+)
 from uofc_hexa.expt.fsm import S_DONE, S_HOMED, S_IDLE, S_MOVETGT, S_RETURN, S_WAIT_COP
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -25,24 +37,44 @@ def _smoothstep(u: np.ndarray) -> np.ndarray:
     return uc**3 * (10.0 - 15.0 * uc + 6.0 * uc**2)
 
 
+def _rot3(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
+    cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+    cp, sp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    cr, sr = math.cos(math.radians(roll_deg)), math.sin(math.radians(roll_deg))
+    rz = np.array([[cy, sy, 0.0], [-sy, cy, 0.0], [0.0, 0.0, 1.0]])
+    ry = np.array([[cp, 0.0, -sp], [0.0, 1.0, 0.0], [sp, 0.0, cp]])
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, sr], [0.0, -sr, cr]])
+    return rx @ ry @ rz
+
+
 def _make_unloaded_cal_npz(
     path: Path,
     *,
     mount_yaw_deg: float = 25.0,
+    mount_pitch_deg: float = 0.0,
+    mount_roll_deg: float = 0.0,
+    include_heave: bool = False,
     sens_v_per_ms2: float = 0.040,
     pose_lag_ms: int = 64,
     cmd_lag_ms: int = 40,
     plate_mass_kg_each: float = 9.0,
-    dc_bias_v: tuple[float, float, float] = (1.30, 3.09, 1.48),
+    dc_bias_v: tuple[float, float, float] | None = None,
     drift_mv_min: float = 12.0,
+    wiggle_rattle_g: float = 0.0,
+    wiggle_ring_g: float = 0.0,
+    wiggle_slip_deg: float = 0.0,
     seed: int = 42,
 ) -> None:
-    """Synthesize a realistic 1 kHz unloaded Surge+Sway sweep with 20 Hz lagged SDK pose and rotated accel."""
+    """Synthesize a realistic 1 kHz unloaded calibration sweep (2D or 3D with heave) + optional loose-mount artifacts."""
     rng = np.random.default_rng(seed)
     dt = 0.001
-    n = 14000  # 14 s at 1 kHz
+    heave_offset = 5000 if include_heave else 0
+    n = 14000 + heave_offset
     t = np.arange(n, dtype=np.float64) * dt
     seq = np.arange(n, dtype=np.float64)
+
+    if dc_bias_v is None:
+        dc_bias_v = (0.90, 0.92, 1.32) if include_heave else (1.30, 3.09, 1.48)
 
     data = np.zeros((n, len(packet.FIELDS)), dtype=np.float64)
     data[:, _COL["magic"]] = packet.MAGIC
@@ -53,15 +85,24 @@ def _make_unloaded_cal_npz(
 
     sp_sw = np.zeros(n, dtype=np.float64)
     sp_su = np.zeros(n, dtype=np.float64)
+    cmd_hv = np.zeros(n, dtype=np.float64)
 
-    # 4 moves (Surge +60, Surge -60, Sway +60, Sway -60) + returns
+    # Optional host-side vertical heave sweep during IDLE right before the horizontal sweep
+    if include_heave:
+        t_hv_start = 0.30
+        for i in range(n):
+            el = t[i] - t_hv_start
+            if 0.0 <= el <= relay_worker.CAL_HEAVE_DURATION_S:
+                cmd_hv[i] = relay_worker.cal_heave_sweep_mm(el)
+
+    # 4 horizontal moves (Surge +60, Surge -60, Sway +60, Sway -60) + returns
     moves = [
-        (1000, 1, +60.0, 500),   # Surge +60 in 0.5 s -> return at 2200
-        (3800, 1, -60.0, 400),   # Surge -60 in 0.4 s -> return at 4900
-        (6800, 2, +60.0, 500),   # Sway +60 in 0.5 s  -> return at 8000
-        (9800, 2, -60.0, 400),   # Sway -60 in 0.4 s  -> return at 10900
+        (heave_offset + 1000, 1, +60.0, 500),
+        (heave_offset + 3800, 1, -60.0, 400),
+        (heave_offset + 6800, 2, +60.0, 500),
+        (heave_offset + 9800, 2, -60.0, 400),
     ]
-    data[500:, _COL["state"]] = S_HOMED
+    data[heave_offset + 500:, _COL["state"]] = S_HOMED
     for k, (i0, ax, dist, dur_ms) in enumerate(moves, 1):
         arr_i = i0 + dur_ms
         ret_i = arr_i + 700
@@ -83,21 +124,60 @@ def _make_unloaded_cal_npz(
     # True physical platform position lags command by cmd_lag_ms
     phys_sw = np.zeros(n, dtype=np.float64)
     phys_su = np.zeros(n, dtype=np.float64)
+    phys_hv = np.zeros(n, dtype=np.float64)
     phys_sw[cmd_lag_ms:] = sp_sw[:-cmd_lag_ms]
     phys_su[cmd_lag_ms:] = sp_su[:-cmd_lag_ms]
+    phys_hv[cmd_lag_ms:] = cmd_hv[:-cmd_lag_ms]
 
     # Exact physical acceleration (m/s²)
     a_sw = np.gradient(np.gradient(phys_sw / 1000.0, dt), dt)
     a_su = np.gradient(np.gradient(phys_su / 1000.0, dt), dt)
+    a_hv = np.gradient(np.gradient(phys_hv / 1000.0, dt), dt)
 
-    # Rotate [a_sw, a_su] into sensor [ai13, ai15] with mount_yaw_deg; ai14 pegged near +3.09 V rail!
-    th = math.radians(mount_yaw_deg)
-    s13 = math.cos(th) * a_sw + math.sin(th) * a_su
-    s15 = -math.sin(th) * a_sw + math.cos(th) * a_su
+    # Optional loose-mount artifacts (38 Hz rattle during moves, 28 Hz post-stop ringing, mid-sweep tilt slip)
+    rattle_mask = (np.abs(a_sw) + np.abs(a_su) + np.abs(a_hv)) > 0.15
+    if wiggle_rattle_g > 0.0:
+        rattle_sig = wiggle_rattle_g * 9.80665 * np.sin(2.0 * math.pi * 38.0 * t) * rattle_mask
+        a_sw = a_sw + rattle_sig
+        a_su = a_su + rattle_sig
+        if include_heave:
+            a_hv = a_hv + rattle_sig
+
+    if wiggle_ring_g > 0.0:
+        # Add persistent post-stop vibration across moves
+        for i0, _ax, _dist, dur_ms in moves:
+            stop_i = i0 + dur_ms
+            ring_sl = slice(stop_i, min(n, stop_i + 650))
+            tr = np.arange(ring_sl.stop - ring_sl.start) * dt
+            ring = wiggle_ring_g * 9.80665 * np.exp(-tr / 0.6) * np.sin(2.0 * math.pi * 28.0 * tr)
+            a_sw[ring_sl] += ring
+            a_su[ring_sl] += ring
+
     drift_v = (drift_mv_min / 1000.0) * (t / 60.0)
-    data[:, _COL["ai13"]] = dc_bias_v[0] + sens_v_per_ms2 * s13 + 0.5 * drift_v + rng.normal(0.0, 0.0015, n)
-    data[:, _COL["ai14"]] = dc_bias_v[1] + rng.normal(0.0, 0.002, n)  # railed!
-    data[:, _COL["ai15"]] = dc_bias_v[2] + sens_v_per_ms2 * s15 + drift_v + rng.normal(0.0, 0.0015, n)
+    if include_heave:
+        R = _rot3(mount_yaw_deg, mount_pitch_deg, mount_roll_deg)
+        a_sens = np.column_stack([a_sw, a_su, a_hv]) @ R.T
+        for ch_i, ch_name in enumerate(("ai13", "ai14", "ai15")):
+            data[:, _COL[ch_name]] = (
+                dc_bias_v[ch_i]
+                + sens_v_per_ms2 * a_sens[:, ch_i]
+                + (0.5 + 0.25 * ch_i) * drift_v
+                + rng.normal(0.0, 0.0012, n)
+            )
+    else:
+        # Rotate [a_sw, a_su] into sensor [ai13, ai15] with mount_yaw_deg; ai14 pegged near +3.09 V rail!
+        th = math.radians(mount_yaw_deg)
+        s13 = math.cos(th) * a_sw + math.sin(th) * a_su
+        s15 = -math.sin(th) * a_sw + math.cos(th) * a_su
+        data[:, _COL["ai13"]] = dc_bias_v[0] + sens_v_per_ms2 * s13 + 0.5 * drift_v + rng.normal(0.0, 0.0015, n)
+        data[:, _COL["ai14"]] = dc_bias_v[1] + rng.normal(0.0, 0.002, n)  # railed!
+        data[:, _COL["ai15"]] = dc_bias_v[2] + sens_v_per_ms2 * s15 + drift_v + rng.normal(0.0, 0.0015, n)
+
+    if wiggle_slip_deg > 0.0:
+        # Permanent resting tilt shift right in the middle of move 2
+        slip_i = moves[1][0] + 200
+        step_v = sens_v_per_ms2 * 9.80665 * math.sin(math.radians(wiggle_slip_deg))
+        data[slip_i:, _COL["ai13"]] += step_v
 
     # Pure unloaded plate-top inertial forces (N -> V via Bertec gains) on Right (ai1..6) and Left (ai7..12)
     gains = forces.GAINS
@@ -105,13 +185,16 @@ def _make_unloaded_cal_npz(
         i_ch = _COL[base_ch]
         data[:, i_ch + 0] = (plate_mass_kg_each * a_sw + rng.normal(0.0, 0.4, n)) / gains[0]
         data[:, i_ch + 1] = (plate_mass_kg_each * a_su + rng.normal(0.0, 0.4, n)) / gains[1]
-        data[:, i_ch + 2] = rng.normal(0.0, 0.5, n) / gains[2]
+        data[:, i_ch + 2] = ((plate_mass_kg_each * a_hv if include_heave else 0.0) + rng.normal(0.0, 0.5, n)) / (
+            gains[2] * float(forces.FZ_SIGN)
+        )
 
     # Build realistic 100 Hz relay stream with 20 Hz (50 ms) staircase SDK pose lagging phys by pose_lag_ms!
     r_n = n // 10
     rel = np.zeros((r_n, len(relay.FIELDS)), dtype=np.float64)
     last_sw = 0.0
     last_su = 0.0
+    last_hv = 0.0
     for rk in range(r_n):
         sg_i = rk * 10
         rel[rk, _RCOL["t"]] = t[sg_i]
@@ -121,12 +204,15 @@ def _make_unloaded_cal_npz(
         rel[rk, _RCOL["sp_surge"]] = sp_su[sg_i]
         rel[rk, _RCOL["cmd_sway"]] = sp_sw[sg_i]
         rel[rk, _RCOL["cmd_surge"]] = sp_su[sg_i]
+        rel[rk, _RCOL["cmd_heave"]] = cmd_hv[sg_i]
         if rk % 5 == 0:  # 20 Hz fresh poll!
             src_i = max(0, sg_i - pose_lag_ms)
             last_sw = phys_sw[src_i] + rng.normal(0.0, 0.05)
             last_su = phys_su[src_i] + rng.normal(0.0, 0.05)
+            last_hv = phys_hv[src_i] + rng.normal(0.0, 0.05)
         rel[rk, _RCOL["act_sway"]] = last_sw
         rel[rk, _RCOL["act_surge"]] = last_su
+        rel[rk, _RCOL["act_heave"]] = last_hv
         rel[rk, _RCOL["dev_state"]] = 0x10
         rel[rk, _RCOL["read_err"]] = 0.0
 
@@ -134,6 +220,7 @@ def _make_unloaded_cal_npz(
     pose_1k = np.zeros((n, 3), dtype=np.float32)
     pose_1k[:, 0] = np.interp(t, rel[:, _RCOL["sg_t"]], rel[:, _RCOL["act_sway"]])
     pose_1k[:, 1] = np.interp(t, rel[:, _RCOL["sg_t"]], rel[:, _RCOL["act_surge"]])
+    pose_1k[:, 2] = np.interp(t, rel[:, _RCOL["sg_t"]], rel[:, _RCOL["act_heave"]])
 
     np.savez_compressed(
         path,
@@ -146,7 +233,7 @@ def _make_unloaded_cal_npz(
         relay=rel.astype(np.float32),
         relay_fields=np.array(relay.FIELDS),
         relay_sg_seq=np.arange(0, n, 10, dtype=np.float64),
-        cmd_1khz_mm=np.column_stack([sp_sw, sp_su, np.zeros(n)]).astype(np.float32),
+        cmd_1khz_mm=np.column_stack([sp_sw, sp_su, cmd_hv]).astype(np.float32),
         pose_1khz_mm=pose_1k,
         rpy_1khz_rad=np.zeros((n, 3), dtype=np.float32),
         dev_state_1khz=np.full(n, 0x10, dtype=np.int32),
@@ -449,6 +536,143 @@ class TestAccelCalibration(unittest.TestCase):
             np.testing.assert_allclose(standalone["F_total_comp"], comp_drift["F_total_comp"], atol=1e-9)
             np.testing.assert_allclose(standalone["accel_ms2"], comp_drift["accel_ms2"], atol=1e-9)
             np.testing.assert_allclose(standalone["accel_baseline_v"], comp_drift["accel_baseline_v"], atol=1e-9)
+
+    def test_3d_tilted_heave_calibration_and_fz_compensation(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            pre_npz = td_p / "pre_3d.npz"
+            post_ok_npz = td_p / "post_3d_ok.npz"
+            post_tilted_npz = td_p / "post_3d_tilted.npz"
+
+            # Arbitrary 3D tilted housing: yaw=25 deg, pitch=12 deg, roll=-8 deg
+            _make_unloaded_cal_npz(
+                pre_npz,
+                include_heave=True,
+                mount_yaw_deg=25.0,
+                mount_pitch_deg=12.0,
+                mount_roll_deg=-8.0,
+                pose_lag_ms=20,
+                plate_mass_kg_each=9.0,
+                seed=101,
+            )
+            _make_unloaded_cal_npz(
+                post_ok_npz,
+                include_heave=True,
+                mount_yaw_deg=25.2,
+                mount_pitch_deg=12.1,
+                mount_roll_deg=-8.2,
+                pose_lag_ms=20,
+                plate_mass_kg_each=9.0,
+                seed=102,
+            )
+            _make_unloaded_cal_npz(
+                post_tilted_npz,
+                include_heave=True,
+                mount_yaw_deg=25.0,
+                mount_pitch_deg=18.5,  # +6.5 deg pitch shift!
+                mount_roll_deg=-8.0,
+                pose_lag_ms=20,
+                plate_mass_kg_each=9.0,
+                seed=103,
+            )
+
+            pre = accel_cal.calibrate_from_npz(pre_npz)
+            self.assertEqual(pre["schema_version"], 2)
+            self.assertEqual(pre["axes_excited"], ["heave", "surge", "sway"])
+            self.assertEqual(pre["S_rows"], ["sway_ms2", "surge_ms2", "heave_ms2"])
+            self.assertEqual(np.asarray(pre["S_ms2_per_v"]).shape, (3, 3))
+            self.assertAlmostEqual(pre["pose_lag_ms"], 20, delta=2)
+            for ax in ("sway", "surge", "heave"):
+                self.assertGreater(pre["pose_fit_r2"][ax], 0.99)
+                self.assertAlmostEqual(pre["apparent_plate_mass_kg"][ax], 18.0, delta=2.0)
+            # Cancels >85% of Fx, Fy, AND Fz plate inertia across all 12 3D moves!
+            self.assertGreater(pre["plate_cancellation"]["Fx_N"]["reduction_pct"], 85.0)
+            self.assertGreater(pre["plate_cancellation"]["Fy_N"]["reduction_pct"], 85.0)
+            self.assertGreater(pre["plate_cancellation"]["Fz_N"]["reduction_pct"], 85.0)
+            # Rigid tilted mount still passes orthogonality and mount health!
+            self.assertEqual(pre["mount_health"]["status"], "OK")
+            self.assertLess(pre["mount_health"]["metrics"]["orthogonality_err_deg"], 2.0)
+
+            # Pre vs Post 3D comparison catches pitch shift even when yaw is unchanged!
+            post_ok = accel_cal.calibrate_from_npz(post_ok_npz)
+            cmp_ok = accel_cal.compare_calibrations(pre, post_ok)
+            self.assertEqual(cmp_ok["status"], "PASS")
+            self.assertIsNotNone(cmp_ok["cross_val_fz_rms_N"])
+            self.assertLess(cmp_ok["cross_val_fz_rms_N"], 3.0)
+
+            post_tilted = accel_cal.calibrate_from_npz(post_tilted_npz)
+            cmp_bad = accel_cal.compare_calibrations(pre, post_tilted)
+            self.assertEqual(cmp_bad["status"], "FAIL")
+            self.assertGreater(cmp_bad["max_angle_shift_deg"], 5.0)
+
+            # Compensation returns 3D accel_ms2 and cancels Fz during heave moves
+            with np.load(post_ok_npz, allow_pickle=False) as z:
+                comp = accel_cal.apply_plate_inertial_compensation(
+                    z["data"], {str(f): i for i, f in enumerate(z["fields"])}, pre, t=z["t"]
+                )
+            self.assertEqual(comp["accel_ms2"].shape[1], 3)
+            fz_raw_rms = float(np.sqrt(np.mean(comp["F_total_raw"][:4800, 2] ** 2)))
+            fz_comp_rms = float(np.sqrt(np.mean(comp["F_total_comp"][:4800, 2] ** 2)))
+            self.assertLess(fz_comp_rms, fz_raw_rms * 0.2)
+
+            # 3D diagnostic plot & summary render cleanly
+            out_png = td_p / "cal_3d.png"
+            accel_cal.plot_calibration(pre, out_png, post=post_ok, comparison=cmp_ok)
+            self.assertTrue(out_png.is_file() and out_png.stat().st_size > 5000)
+            summary = accel_cal.format_calibration_summary(pre, cmp_ok)
+            self.assertIn("Plate Fz cancel", summary)
+            self.assertIn("Mount health", summary)
+
+    def test_loose_mount_wiggle_detector_flags_rattle_ring_and_slip(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            loose_npz = td_p / "loose_mount.npz"
+            _make_unloaded_cal_npz(
+                loose_npz,
+                include_heave=True,
+                mount_yaw_deg=15.0,
+                mount_pitch_deg=5.0,
+                pose_lag_ms=20,
+                wiggle_rattle_g=0.25,
+                wiggle_ring_g=0.14,
+                wiggle_slip_deg=3.5,
+                seed=77,
+            )
+            cal = accel_cal.calibrate_from_npz(loose_npz)
+            mh = cal["mount_health"]
+            self.assertEqual(mh["status"], "FAIL")
+            self.assertGreater(mh["metrics"]["hf_rattle_ratio"], 1.0)
+            self.assertGreater(mh["metrics"]["post_stop_ring_ratio"], 3.5)
+            self.assertGreater(mh["metrics"]["mid_sweep_slip_deg"], 2.5)
+            self.assertTrue(len(mh["issues"]) >= 2)
+            self.assertTrue(any("MOUNT FAIL" in w for w in cal["warnings"]))
+
+    def test_cal_heave_sweep_profile_and_shm_bus_handshake(self):
+        # Verify smoothstep vertical calibration profile bounds and rest tails
+        self.assertAlmostEqual(relay_worker.cal_heave_sweep_mm(-0.1), 0.0)
+        self.assertAlmostEqual(relay_worker.cal_heave_sweep_mm(0.0), 0.0)
+        self.assertAlmostEqual(relay_worker.cal_heave_sweep_mm(0.30), 0.0)  # pre-rest tail
+        self.assertAlmostEqual(relay_worker.cal_heave_sweep_mm(relay_worker.CAL_HEAVE_DURATION_S), 0.0)
+        ts = np.linspace(0.0, relay_worker.CAL_HEAVE_DURATION_S, 4101)
+        vals = np.array([relay_worker.cal_heave_sweep_mm(float(x)) for x in ts])
+        self.assertAlmostEqual(float(np.max(vals)), relay_worker.CAL_HEAVE_AMPLITUDE_MM, places=2)
+        self.assertAlmostEqual(float(np.min(vals)), -relay_worker.CAL_HEAVE_AMPLITUDE_MM, places=2)
+        # Final >=0.50 s is stationary at 0 mm for post-stop settling
+        self.assertTrue(np.allclose(vals[ts >= relay_worker.CAL_HEAVE_DURATION_S - 0.50], 0.0, atol=1e-6))
+
+        # Verify ShmBus wake_mode distinguishes normal wake (0) vs heave cal sweep (1)
+        bus = shm_bus.ShmBus.create()
+        try:
+            view = shm_bus.ShmPoseView(bus)
+            view.request_wake()
+            self.assertEqual(bus.wake_mode, 0)
+            self.assertEqual(bus.wake_req, 1)
+            view.request_heave_cal()
+            self.assertEqual(bus.wake_mode, 1)
+            self.assertEqual(bus.wake_req, 2)
+        finally:
+            bus.close()
+            bus.unlink()
 
 
 if __name__ == "__main__":

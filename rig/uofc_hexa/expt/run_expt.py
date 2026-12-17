@@ -327,6 +327,7 @@ class Session:
         self.wake_motion = bool(wake_motion)
         self.pause_between_blocks = bool(pause_between_blocks)
         self._wake_token: int | None = None
+        self._wake_is_cal_heave: bool = False
         self._kneel_token: int | None = None
         self._lift_token: int | None = None
         self.cop_baseline_stale = False
@@ -890,21 +891,38 @@ class Session:
                 print(accel_cal.format_calibration_summary(cal, comp))
                 print(f"Saved live accel calibration: {out_json}")
 
+                mh = cal.get("mount_health") or {}
+                mh_status = str(mh.get("status") or "OK")
+                mh_issues = list(mh.get("issues") or [])
+                mh_suffix = f" | MOUNT {mh_status}: {mh_issues[0]}" if mh_issues else ""
+
                 if comp is not None:
                     badge_status = str(comp["status"])
                     label = f"Cal: {badge_status} (Δθ {comp['max_angle_shift_deg']:.1f}°)"
+                    if mh_status == "FAIL" and badge_status != "FAIL":
+                        badge_status = "FAIL"
+                        label = "Cal: FAIL (loose mount)"
+                    elif mh_status == "WARN" and badge_status == "PASS":
+                        badge_status = "WARN"
+                        label = f"Cal: WARN (mount wiggle, Δθ {comp['max_angle_shift_deg']:.1f}°)"
                     detail = (
                         f"Accel cal {badge_status} vs pre: Δθ={comp['max_angle_shift_deg']:.2f}°, "
-                        f"Δgain={comp['max_gain_drift_pct']:.1f}%, Δt={cal['pose_lag_ms']} ms — {out_json.name}"
+                        f"Δgain={comp['max_gain_drift_pct']:.1f}%, Δt={cal['pose_lag_ms']} ms{mh_suffix} — {out_json.name}"
                     )
                 else:
                     r2_vals = [v for v in (cal.get("pose_fit_r2") or {}).values() if v is not None]
                     r2_str = f", R²={min(r2_vals):.3f}" if r2_vals else ""
                     badge_status = "OK" if cal.get("unloaded", True) else "WARN"
                     label = f"Cal: {badge_status} (Δt {cal['pose_lag_ms']}ms)"
+                    if mh_status == "FAIL":
+                        badge_status = "FAIL"
+                        label = "Cal: FAIL (loose mount)"
+                    elif mh_status == "WARN" and badge_status == "OK":
+                        badge_status = "WARN"
+                        label = "Cal: WARN (mount wiggle)"
                     detail = (
                         f"Accel cal {badge_status}: Δt_pose={cal['pose_lag_ms']} ms, "
-                        f"RMS={cal['pose_fit_rms_mm']:.2f} mm{r2_str} — {out_json.name}"
+                        f"RMS={cal['pose_fit_rms_mm']:.2f} mm{r2_str}{mh_suffix} — {out_json.name}"
                     )
 
                 with self._cal_lock:
@@ -1118,6 +1136,8 @@ class Session:
         # 2. Stop during wake motion cancels wake (keeps any paused resume point intact)
         if self._wake_token is not None:
             self._wake_token = None
+            self._wake_is_cal_heave = False
+            self._cal_auto_start_pending = False
             self.status = "Wake motion cancelled"
             print("Wake motion cancelled before Start")
             return
@@ -1456,14 +1476,27 @@ class Session:
             and (self.cop_est is None or not self.cop_est.active)
         ):
             self._cal_auto_start_pending = False
+            if self.relay is not None and hasattr(self.relay, "request_heave_cal"):
+                # Run unloaded 4-move vertical heave sweep first so accel_cal fits full 3x3 S!
+                if math.isfinite(float(s.t)):
+                    self._cal_sweep_start_sg_t = float(s.t)
+                self._cal_sweep_done_handled = False
+                self._wake_is_cal_heave = True
+                self._wake_token = int(self.relay.request_heave_cal())
+                self.status = "Cal Accel: vertical heave sweep (±45 mm, ~4 s)..."
+                print("Cal Accel: running unloaded vertical heave sweep before horizontal sweep")
+                return
             self.start()
 
-        # Complete pending wake motion -> assert Start automatically as soon as heave finishes
+        # Complete pending wake motion (or Cal Accel heave sweep) -> assert Start automatically
         if self._wake_token is not None:
             if self.relay is not None and (self.relay.fault or self.relay.blind or self.platform_locked):
                 self._wake_token = None
+                self._wake_is_cal_heave = False
             elif self.relay is None or int(self.relay.wake_ack) == self._wake_token:
+                was_cal_heave = self._wake_is_cal_heave
                 self._wake_token = None
+                self._wake_is_cal_heave = False
                 resuming = self.paused_between_blocks or self.paused_mid_run
                 if self.cop_baseline_stale:
                     print("Note: CoP baseline was marked stale after Kneel->Ready (Speedgoat cop_center_auto re-centres on Start/Resume)")
@@ -1477,9 +1510,17 @@ class Session:
                 self._stopped_mid_trial = False
                 self._begin_segment()
                 self.cmd.start_flag, self.started, self.done_at = True, True, None
-                print("Wake motion complete — Resume sent" if resuming else "Wake motion complete — Start sent")
+                print(
+                    "Cal Accel heave sweep complete — starting horizontal sweep"
+                    if was_cal_heave
+                    else ("Wake motion complete — Resume sent" if resuming else "Wake motion complete — Start sent")
+                )
             else:
-                self.status = "Wake motion: gentle heave (±5 mm, ~2 s)..."
+                self.status = (
+                    "Cal Accel: vertical heave sweep (±45 mm, ~4 s)..."
+                    if self._wake_is_cal_heave
+                    else "Wake motion: gentle heave (±5 mm, ~2 s)..."
+                )
                 return
 
         # Deferred mid-block Pause: if pause was requested during MOVETGT/WAIT_COP, drop Start once S_RETURN begins

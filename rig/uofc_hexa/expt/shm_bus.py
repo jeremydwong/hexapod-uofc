@@ -41,9 +41,10 @@ CMD_STOP_OFF = 17
 RELAY_STOP_OFF = 18
 RX_STOP_OFF = 19
 N_TRIALS_OFF = 20  # int32 (<i)
-WAKE_REQ_OFF = 24  # uint32 (<I): incremented by UI/Session to trigger unpause wake heave
-WAKE_ACK_OFF = 28  # uint32 (<I): set to wake_req by relay_worker once wake heave finishes
-WAKE_ACTIVE_OFF = 32  # uint8 (B): 1 while relay_worker is executing wake heave, 0 otherwise
+WAKE_REQ_OFF = 24  # uint32 (<I): incremented by UI/Session to trigger unpause wake heave or cal heave sweep
+WAKE_ACK_OFF = 28  # uint32 (<I): set to wake_req by relay_worker once wake/cal heave finishes
+WAKE_ACTIVE_OFF = 32  # uint8 (B): 1 while relay_worker is executing wake/cal heave, 0 otherwise
+WAKE_MODE_OFF = 33  # uint8 (B): 0 = gentle wake heave (+5 mm, 2 s), 1 = unloaded 4-move cal heave sweep (±45 mm)
 KNEEL_REQ_OFF = 36  # uint32 (<I): incremented by UI/Session to smoothly lower & park (kneel)
 KNEEL_ACK_OFF = 40  # uint32 (<I): set to kneel_req by relay_worker once knelt/parked or cancelled
 LIFT_REQ_OFF = 44  # uint32 (<I): incremented by UI/Session to smoothly lift back to home (ready position)
@@ -309,7 +310,25 @@ class ShmBus:
     def wake_req(self, value: int) -> None:
         struct.pack_into("<I", self._shm.buf, WAKE_REQ_OFF, int(value) & 0xFFFFFFFF)
 
+    @property
+    def wake_mode(self) -> int:
+        return int(self._shm.buf[WAKE_MODE_OFF])
+
+    @wake_mode.setter
+    def wake_mode(self, value: int) -> None:
+        self._shm.buf[WAKE_MODE_OFF] = int(value) & 0xFF
+
     def request_wake(self) -> int:
+        self.wake_mode = 0
+        nxt = (self.wake_req + 1) & 0xFFFFFFFF
+        if nxt == 0:
+            nxt = 1
+        self.wake_req = nxt
+        return nxt
+
+    def request_heave_cal(self) -> int:
+        """Trigger the unloaded 4-move vertical heave calibration sweep (±45 mm) on relay_worker."""
+        self.wake_mode = 1
         nxt = (self.wake_req + 1) & 0xFFFFFFFF
         if nxt == 0:
             nxt = 1
@@ -774,6 +793,9 @@ class ShmPoseView:
 
     def request_wake(self) -> int:
         return self._bus.request_wake()
+
+    def request_heave_cal(self) -> int:
+        return self._bus.request_heave_cal()
 
     @property
     def wake_ack(self) -> int:
