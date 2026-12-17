@@ -8,7 +8,7 @@ Run:
     uv run hexapod-expt-review path/to/session.npz
     uv run hexapod-expt-review                         # opens latest .npz in <Documents>/hexapod-data-shortterm/expt
     uv run hexapod-expt-review session.npz --mode avg  # open straight in Type-Average view
-    uv run hexapod-expt-review session.npz --save-avg-png avg.png --export-avg avg.npz
+    uv run hexapod-expt-review session.npz --save-svg avg.svg --export-avg avg.npz
 
 Keyboard shortcuts in the interactive window:
     Left / Right (or j / k) : previous / next trial (in Trial mode) or type (in Average mode)
@@ -18,7 +18,7 @@ Keyboard shortcuts in the interactive window:
     e                       : exclude / re-include current trial from group averages
     o                       : toggle background overlay of peer trials of the same type
     b                       : toggle CoP baseline-relative (pre-onset subtracted) vs absolute mm
-    s                       : save current figure as PNG alongside the .npz
+    s                       : save current figure as SVG alongside the .npz
     q                       : quit
 """
 from __future__ import annotations
@@ -33,7 +33,7 @@ from typing import Any
 
 import numpy as np
 
-from uofc_hexa.expt import forces, protocol
+from uofc_hexa.expt import forces, protocol, svg_utils
 
 AXIS_NAMES = {1: "surge", 2: "sway"}
 SOFT_START_LAG_MM = 15.0  # flag trial if actual pose lags command by > 15 mm during MOVETGT
@@ -524,7 +524,7 @@ class TrialReviewer:
             ("Exclude", lambda _e: self.toggle_exclude()),
             ("Peers", lambda _e: self.toggle_peers()),
             ("CoP Rel", lambda _e: self.toggle_cop_rel()),
-            ("Save PNG", lambda _e: self.save_current_png()),
+            ("Save SVG", lambda _e: self.save_current_svg()),
             ("Export Avg", lambda _e: self.save_averages_bundle()),
         ]
         n = len(specs)
@@ -557,7 +557,7 @@ class TrialReviewer:
         elif key == "b":
             self.toggle_cop_rel()
         elif key == "s":
-            self.save_current_png()
+            self.save_current_svg()
         elif key == "q":
             self.plt.close(self.fig)
 
@@ -604,7 +604,7 @@ class TrialReviewer:
         self.cop_relative = not self.cop_relative
         self.redraw()
 
-    def save_current_png(self, out_path: str | Path | None = None) -> Path:
+    def save_current_svg(self, out_path: str | Path | None = None) -> Path:
         if out_path is None:
             stem = self.session.path.stem
             tag = (
@@ -612,12 +612,12 @@ class TrialReviewer:
                 if (self.mode == "trial" and self.session.trials)
                 else ("avg_all" if self.avg_all_types else f"avg_g{self.group_idx + 1}")
             )
-            out = self.session.path.parent / f"{stem}_{tag}.png"
+            out = self.session.path.parent / f"{stem}_{tag}.svg"
         else:
             out = Path(out_path)
-        self.fig.savefig(out, dpi=150)
-        print(f"Saved figure: {out}")
-        return out
+        saved_path, _warn = svg_utils.save_svg(self.fig, out)
+        print(f"Saved figure: {saved_path}")
+        return saved_path
 
     def save_averages_bundle(self, out_path: str | Path | None = None) -> Path:
         out = Path(out_path) if out_path is not None else self.session.path.with_name(f"{self.session.path.stem}_averages.npz")
@@ -886,7 +886,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Automatically exclude trials whose pose lagged > 15 mm behind command",
     )
-    parser.add_argument("--save-png", type=Path, help="Render headlessly to PNG and exit (no GUI window)")
+    parser.add_argument("--save-svg", type=Path, help="Render headlessly to SVG and exit (no GUI window)")
     parser.add_argument("--export-avg", type=Path, help="Export per-type mean ± SD waveforms to .npz")
     return parser
 
@@ -920,7 +920,7 @@ def main(argv: list[str] | None = None) -> None:
         out_avg = export_averages_npz(session, args.group_by, args.export_avg)
         print(f"Exported per-type averages to: {out_avg}")
 
-    if args.save_png is not None:
+    if args.save_svg is not None:
         import matplotlib
         matplotlib.use("Agg")
         app = TrialReviewer(
@@ -930,7 +930,7 @@ def main(argv: list[str] | None = None) -> None:
             avg_all_types=args.all_types,
             interactive=False,
         )
-        app.save_current_png(args.save_png)
+        app.save_current_svg(args.save_svg)
         app.plt.close(app.fig)
         return
 

@@ -270,7 +270,7 @@ class TestRealtimeStack(unittest.TestCase):
             td_path = Path(td)
             proto_path = td_path / "pilot_short.json"
             out_dir = td_path / "runs"
-            png_path = td_path / "last_frame.png"
+            svg_path = td_path / "last_frame.svg"
 
             spec = {
                 "name": "pilot_short",
@@ -323,7 +323,7 @@ class TestRealtimeStack(unittest.TestCase):
                         "--lift-rate", "150",
                         "--auto-start",
                         "--exit-when-done",
-                        "--headless", str(png_path),
+                        "--headless", str(svg_path),
                         "--out", str(out_dir),
                         "--export-csv",
                         "--timeout", "45",
@@ -341,7 +341,7 @@ class TestRealtimeStack(unittest.TestCase):
                     emu.kill()
 
             self.assertEqual(res.returncode, 0, f"run_expt failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-            self.assertTrue(png_path.exists() and png_path.stat().st_size > 1000)
+            self.assertTrue(svg_path.exists() and svg_path.stat().st_size > 1000)
 
             npz_files = list(out_dir.rglob("pilot_short_*.npz"))
             csv_files = list(out_dir.rglob("pilot_short_*.csv"))

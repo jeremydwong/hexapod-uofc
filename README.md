@@ -124,7 +124,7 @@ Both `hexapod-expt-run` and `hexapod-live` now default to a **unified single-win
   - **Subject metadata:** enter **Subject name**, **Height (cm)**, and **Leg length (cm)** live in the UI — saved automatically into `meta_json["subject"]` of the exported `.npz`.
   - **Wake motion & Pause blocks:** check **Wake motion** (default on) to run a deterministic gentle 2 s heave (`±5 mm`, `unpause_motion()`) before Start/Resume so all 6 actuators wake up without wasting Trial 1 to an idle soft-start; check **Pause blocks** to auto-pause cleanly at block boundaries (the **Start** button switches to **Resume** and runs the wake heave before starting the next block).
   - **Optional Live Scope (`Scope` button):** toggle a lightweight 4-trace live oscilloscope (zero overhead when closed) to plot Speedgoat DAC outputs (`sg:ao1` Delsys trigger gate, `sg:ao2` onset pulse), raw aux/accelerometer inputs (`sg:ai13`–`sg:ai16`), force-plate AI/FSM variables, or custom Python intermediate variables pushed via `ScopeRegistry.push(name, t, value)` (`rig/uofc_hexa/expt/scope.py`). Note: `sg:ao1`/`sg:ao2`/`sg:ai13..ai16` require rebuilding `expt_rt` on the Speedgoat (v3 packet, 360 B); legacy v2 Speedgoat packets (312 B) remain seamlessly supported.
-- **Read-only monitor:** `uv run hexapod-live` (or `uv run hexapod-live --pose`) opens the same unified dashboard in read-only mode (`--snapshot out.png` remains headless).
+- **Read-only monitor:** `uv run hexapod-live` (or `uv run hexapod-live --pose`) opens the same unified dashboard in read-only mode (`--snapshot out.svg` remains headless).
 - **Options & fallback:** pass `--ui matplotlib` (or `--matplotlib`) to use the legacy Matplotlib window + optional separate `--scene` 3D view; pass `--dashboard-port <port>`, `--no-browser`, or `--window-mode pywebview` (when `pywebview` is installed) to customize the web dashboard window.
 
 Verifies the isolated 3-process realtime stack (1 kHz IO/logger process + relay process + unified dashboard process) with zero hardware risk:
@@ -277,13 +277,13 @@ uv run hexapod-expt-review
 # Open a specific session, or jump straight to Type-Average view (auto-excluding soft-start lags):
 uv run hexapod-expt-review path/to/session.npz --mode avg --auto-exclude-soft-start
 
-# Headless export of mean ± SD PNG + averages .npz:
-uv run hexapod-expt-review path/to/session.npz --mode avg --save-png avg.png --export-avg avg.npz
+# Headless export of mean ± SD SVG + averages .npz:
+uv run hexapod-expt-review path/to/session.npz --mode avg --save-svg avg.svg --export-avg avg.npz
 ```
 
-- **Shortcuts:** `←`/`→` flip trials (or types in Avg mode), `A`/`Tab` toggle **Trial ↔ Type Avg**, `V` overlay **All Types**, `G` cycle grouping (**Condition+Type → Perturbation Type → Kinematics**), `E` **Exclude/Include** current trial from averages, `O` toggle peer-trial traces, `B` toggle baseline-relative vs absolute CoP, `S` save PNG.
+- **Shortcuts:** `←`/`→` flip trials (or types in Avg mode), `A`/`Tab` toggle **Trial ↔ Type Avg**, `V` overlay **All Types**, `G` cycle grouping (**Condition+Type → Perturbation Type → Kinematics**), `E` **Exclude/Include** current trial from averages, `O` toggle peer-trial traces, `B` toggle baseline-relative vs absolute CoP, `S` save SVG.
 
-### Demo HTML report & PNG figures (`hexapod-expt-report`)
+### Demo HTML report & SVG figures (`hexapod-expt-report`)
 
 Generate standalone figures (overview, trial-aligned tracking/forces/CoP, packet/command/read drop diagnostics, and AI 13–15 accelerometer inertial compensation) plus a single self-contained HTML report you can open in any browser:
 
@@ -300,14 +300,14 @@ uv run hexapod-expt-report path/to/session.npz --out-dir path/to/report --open
 Run the optional ~30 s unloaded 3D sweep (**plates empty**, `< 100 N` safety interlock) anytime before or after an experiment to calibrate `ai13–ai15` → platform acceleration (`[sway, surge, heave]` m/s², 3×3 matrix compensating arbitrary housing tilt/roll/pitch/yaw), measure exact SDK pose lag (`Δt_pose`), fit pure unloaded plate inertia (`K_plate` across `Fx, Fy, Fz, Mx, My, Mz`), check for a loose/wiggling mount, and verify the sensor did not shift between pre and post runs:
 
 - **One-click in the live dashboard:** enter the Subject name (optional) and click **`Cal Accel`** in the session bar (automatically runs a ~4 s 4-move vertical heave sweep `±45 mm` on the host relay followed seamlessly by Speedgoat's horizontal `experiments/accel_cal_sweep.json` — no Speedgoat rebuild needed).
-  - **Immediate results on `DONE`:** automatically saves timestamped `accel_cal_<YYYYMMDD_HHMMSS>.json` + `.png` straight into the subject's folder (`<Documents>/hexapod-data-shortterm/expt/YYYY-MM-DD_<subject>/`), updates the live **`Cal:`** badge, and restores your previous experiment protocol automatically.
-  - **Automatic loose-mount / wiggle check (`mount_health`):** every calibration checks >20 Hz rattle, post-stop ringing, mid-sweep resting tilt slip, fitted axis orthogonality (`~90°`), cross-axis sensitivity spread, and per-move fit RMS, surfacing `OK` / `WARN` / `FAIL` in the JSON, diagnostic PNG, terminal summary, and live **`Cal:`** badge.
+  - **Immediate results on `DONE`:** automatically saves timestamped `accel_cal_<YYYYMMDD_HHMMSS>.json` + `.svg` straight into the subject's folder (`<Documents>/hexapod-data-shortterm/expt/YYYY-MM-DD_<subject>/`), updates the live **`Cal:`** badge, and restores your previous experiment protocol automatically.
+  - **Automatic loose-mount / wiggle check (`mount_health`):** every calibration checks >20 Hz rattle, post-stop ringing, mid-sweep resting tilt slip, fitted axis orthogonality (`~90°`), cross-axis sensitivity spread, and per-move fit RMS, surfacing `OK` / `WARN` / `FAIL` in the JSON, diagnostic SVG, terminal summary, and live **`Cal:`** badge.
   - **Automatic pre- vs. post-mount check:** clicking **`Cal Accel`** a second time at the end of the session automatically compares against the earlier calibration in that subject folder and displays **`PASS` / `WARN` / `FAIL`** (3D `Δθ°`, gain drift `%`, cross-validated `Fx/Fy/Fz` residual `N`).
   - **Live true-accel & inertia-subtracted Scope channels:** once calibrated (or auto-loaded from an existing file in the subject folder), open the **`Scope`** drawer to plot `cal_a_surge_ms2`, `cal_a_sway_ms2`, `cal_fy_comp_N`, and `cal_fx_comp_N` live.
 - **Offline calibration CLI (for any saved `.npz`):**
 
 ```bash
-# 1. Pre-experiment calibration (saves accel_cal.json + accel_cal_report.png alongside the .npz):
+# 1. Pre-experiment calibration (saves accel_cal.json + accel_cal_report.svg alongside the .npz):
 uv run hexapod-accel-cal path/to/accel_cal_sweep_pre.npz
 
 # 2. Pre vs. post mount-stability check (3D angle shift, gain drift, cross-validated force cancellation):

@@ -120,18 +120,18 @@ class TestTrialReviewer(unittest.TestCase):
             self.assertEqual(avg.trial_nums_excluded, [1])
             self.assertGreater(float(np.nanmax(avg.mean["pose_active"])), 58.0)
 
-            # Headless rendering in Trial, Single-Type Avg, and All-Types Overlay modes
+            # Headless rendering in Trial, Single-Type Avg, and All-Types Overlay modes (vector SVG)
             app = review.TrialReviewer(sess, mode="trial", group_by="type", interactive=False)
-            p_tr = app.save_current_png(Path(td) / "trial.png")
-            self.assertTrue(p_tr.is_file() and p_tr.stat().st_size > 1000)
+            p_tr = app.save_current_svg(Path(td) / "trial.svg")
+            self.assertTrue(p_tr.is_file() and p_tr.suffix == ".svg" and p_tr.stat().st_size > 1000)
 
             app.toggle_mode()  # -> single-type avg
-            p_avg = app.save_current_png(Path(td) / "avg.png")
-            self.assertTrue(p_avg.is_file() and p_avg.stat().st_size > 1000)
+            p_avg = app.save_current_svg(Path(td) / "avg.svg")
+            self.assertTrue(p_avg.is_file() and p_avg.suffix == ".svg" and p_avg.stat().st_size > 1000)
 
             app.toggle_all_types()  # -> all types overlay
-            p_all = app.save_current_png(Path(td) / "all.png")
-            self.assertTrue(p_all.is_file() and p_all.stat().st_size > 1000)
+            p_all = app.save_current_svg(Path(td) / "all.svg")
+            self.assertTrue(p_all.is_file() and p_all.suffix == ".svg" and p_all.stat().st_size > 1000)
             app.plt.close(app.fig)
 
             # Export per-type averages .npz
@@ -192,12 +192,38 @@ class TestTrialReviewer(unittest.TestCase):
             self.assertTrue(rep["html_path"].is_file() and rep["html_path"].stat().st_size > 20000)
             self.assertEqual(len(rep["figures"]), 4)
             for fp in rep["figures"]:
+                self.assertEqual(fp.suffix, ".svg")
                 self.assertTrue(fp.is_file() and fp.stat().st_size > 2000)
             html_txt = rep["html_path"].read_text(encoding="utf-8")
-            self.assertIn("data:image/png;base64,", html_txt)
+            self.assertIn("data:image/svg+xml;base64,", html_txt)
+            self.assertNotIn("data:image/png;base64,", html_txt)
             self.assertIn("ai15", html_txt)
             self.assertTrue(rep["analysis"]["inertial"]["available"])
             self.assertEqual(rep["analysis"]["inertial"]["surge_channel"], "ai15")
+
+    def test_svg_utils_forces_svg_and_warns_when_too_many_points(self):
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from uofc_hexa.expt import svg_utils
+
+        with tempfile.TemporaryDirectory() as td:
+            fig, ax = plt.subplots()
+            ax.plot(np.arange(1200), np.sin(np.linspace(0, 10, 1200)))
+            buf = io.StringIO()
+            saved, warn = svg_utils.save_svg(
+                fig,
+                Path(td) / "accidental.png",
+                max_points_warn=500,
+                warn_stream=buf,
+            )
+            plt.close(fig)
+            self.assertEqual(saved.suffix, ".svg")
+            self.assertTrue(saved.is_file())
+            self.assertIsNotNone(warn)
+            self.assertIn("too many points", warn)
+            self.assertIn("PNG output disabled", buf.getvalue())
 
 
 if __name__ == "__main__":

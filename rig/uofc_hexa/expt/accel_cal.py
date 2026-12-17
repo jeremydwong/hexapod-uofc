@@ -35,7 +35,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from uofc_hexa.expt import forces, protocol, review
+from uofc_hexa.expt import forces, protocol, review, svg_utils
 from uofc_hexa.expt.fsm import S_MOVETGT, S_RETURN
 
 AUX_CHANNELS = ("ai13", "ai14", "ai15")
@@ -1342,13 +1342,13 @@ def compare_calibrations(
 
 def plot_calibration(
     pre: dict[str, Any],
-    out_png: str | Path,
+    out_svg: str | Path,
     *,
     post: dict[str, Any] | None = None,
     comparison: dict[str, Any] | None = None,
 ) -> Path:
-    """Save a crisp 2x2 diagnostic figure of lag alignment, displacement fit, and force cancellation."""
-    out = Path(out_png)
+    """Save a crisp 2x2 vector SVG diagnostic figure of lag alignment, displacement fit, and force cancellation."""
+    out = svg_utils.ensure_svg_path(out_svg)
     out.parent.mkdir(parents=True, exist_ok=True)
     diag = pre["_diag"]
     S = np.asarray(pre["S_ms2_per_v"], dtype=np.float64)
@@ -1490,9 +1490,9 @@ def plot_calibration(
     )
 
     fig.subplots_adjust(left=0.06, right=0.98, top=0.90, bottom=0.08, wspace=0.22, hspace=0.30)
-    fig.savefig(out, dpi=150)
+    saved_path, _warn = svg_utils.save_svg(fig, out_svg)
     plt.close(fig)
-    return out
+    return saved_path
 
 
 def format_calibration_summary(cal: dict[str, Any], comparison: dict[str, Any] | None = None) -> str:
@@ -1562,12 +1562,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output accel_cal.json path (default: accel_cal.json alongside pre_npz)",
     )
     parser.add_argument(
-        "--png",
+        "--svg",
         type=Path,
         default=None,
-        help="Output diagnostic PNG path (default: accel_cal_report.png alongside --out)",
+        help="Output diagnostic SVG path (default: accel_cal_report.svg alongside --out)",
     )
-    parser.add_argument("--no-plot", action="store_true", help="Skip saving diagnostic PNG")
+    parser.add_argument("--no-plot", action="store_true", help="Skip saving diagnostic SVG")
     return parser
 
 
@@ -1595,9 +1595,9 @@ def main(argv: list[str] | None = None) -> int:
     print(format_calibration_summary(pre, comp))
     print(f"Saved calibration JSON: {out_json}")
     if not args.no_plot:
-        out_png = args.png if args.png is not None else out_json.with_name("accel_cal_report.png")
-        plot_calibration(pre, out_png, post=post, comparison=comp)
-        print(f"Saved diagnostic PNG  : {out_png}")
+        out_svg = args.svg if args.svg is not None else out_json.with_name("accel_cal_report.svg")
+        saved_svg = plot_calibration(pre, out_svg, post=post, comparison=comp)
+        print(f"Saved diagnostic SVG  : {saved_svg}")
     return 0
 
 

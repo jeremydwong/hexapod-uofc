@@ -20,7 +20,7 @@ a command) against the setpoint, with the plate forces.
 Run: uv run hexapod-live                      (unified read-only web dashboard; Windows may ask for firewall)
      uv run hexapod-live --pose               (+ live platform pose in 3D; $FORCESEATDI_LIBRARY set)
      uv run hexapod-live --ui matplotlib      (legacy Matplotlib window)
-     uv run hexapod-live --snapshot out.png --seconds 20    (no window: save one frame)
+     uv run hexapod-live --snapshot out.svg --seconds 20    (no window: save one SVG frame)
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ import time
 import numpy as np
 
 from uofc_hexa import vendor
-from uofc_hexa.expt import dashboard, forces, packet
+from uofc_hexa.expt import dashboard, forces, packet, svg_utils
 from uofc_hexa.hexapod import level_move as lm
 
 STATE_COLORS = {0: "#9e9e9e", 1: "#2e86c1", 2: "#e67e22", 3: "#8e44ad", 4: "#16a085", 5: "#2c3e50", 9: "#c0392b"}
@@ -665,9 +665,9 @@ def main(argv: list[str] | None = None):
             fig, ax, lines, circles, title = build_figure()
             time.sleep(args.seconds)
             update(rx, fig, ax, lines, circles, title, args.window, pose=pose)
-            fig.savefig(args.snapshot, dpi=90)
+            saved_svg, _ = svg_utils.save_svg(fig, args.snapshot)
             plt.close(fig)
-            print(f"Saved {args.snapshot}: {rx.received} packets, {rx.lost} lost, {rx.bad} bad")
+            print(f"Saved {saved_svg}: {rx.received} packets, {rx.lost} lost, {rx.bad} bad")
             return
 
         if args.ui == "web":

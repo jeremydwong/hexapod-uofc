@@ -32,7 +32,7 @@ The device must already be referenced, unpaused, unparked, and within the
 --bound / 0.5 degree limits of neutral. The script moves it to (0,0,0)
 itself but does not run the controller's reference (homing) run. It requests a pause on completion or an error.
 
-A successful run saves trajectory.csv and trajectory.png with timestamps,
+A successful run saves trajectory.csv and trajectory.svg with timestamps,
 reference/command positions, SDK-reported position and rotation, and actuator
 positions. Pass --no-plot to skip the window. It also writes command.csv and actual.csv
 in the vendor's semicolon pose format (see PrecisePos_CSV_CPP_Win/motion), so

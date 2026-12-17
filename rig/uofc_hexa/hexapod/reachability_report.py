@@ -47,9 +47,9 @@ def min_time(distance_mm, v_max, a_max_g):
     return trapezoid, smooth
 
 
-def png(fig):
+def svg_b64(fig):
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=100)
+    fig.savefig(buf, format="svg")
     return base64.b64encode(buf.getvalue()).decode()
 
 
@@ -83,7 +83,7 @@ def dynamics_plots(csv_path):
     ax[1].set_title("Streamed smooth 300 mm moves (dotted = command)", fontsize=10)
     ax[1].legend(fontsize=8); ax[1].grid(alpha=.3)
     fig.tight_layout()
-    steps_png = png(fig)
+    steps_svg = svg_b64(fig)
     plt.close(fig)
 
     name = "smooth 1s back"
@@ -101,9 +101,9 @@ def dynamics_plots(csv_path):
     ax.set_title("A sender stall during a 1 s move: the command freezes, then jumps; the platform races to catch up",
                  fontsize=10)
     fig.tight_layout()
-    stall_png = png(fig)
+    stall_svg = svg_b64(fig)
     plt.close(fig)
-    return steps_png, stall_png
+    return steps_svg, stall_svg
 
 
 def slim(data, label, key):
@@ -483,7 +483,7 @@ def main():
     # ---- dynamics section ----
     if dyn:
         csv_path = folder / "dynamics.csv"
-        steps_png, stall_png = dynamics_plots(csv_path if csv_path.exists() else folder / "dynamics.csv.gz")
+        steps_svg, stall_svg = dynamics_plots(csv_path if csv_path.exists() else folder / "dynamics.csv.gz")
         rows = "".join(
             f"<tr><td>{t['test']}</td><td>{t['settle_1mm_s']:.3f}</td><td>{t['rise_10_90_s']:.3f}</td>"
             f"<td>{t['peak_speed_mm_s']:.0f}</td><td>{t['peak_accel_g']:.2f}</td><td>{t['peak_tilt_deg']:.2f}</td>"
@@ -503,8 +503,8 @@ speed tried, including 0.5 s (above the robot's speed limit). It does not enforc
 each time the command jumped and the platform raced to catch up (below). On the robot this is a jolt. Real-time Linux
 removes it.</span></div>
 </div>
-<img class="plot" src="data:image/png;base64,{steps_png}" alt="Step responses and smooth moves on the imitator">
-<img class="plot" style="margin-top:10px" src="data:image/png;base64,{stall_png}" alt="A Windows stall during a 1 second move">
+<img class="plot" src="data:image/svg+xml;base64,{steps_svg}" alt="Step responses and smooth moves on the imitator">
+<img class="plot" style="margin-top:10px" src="data:image/svg+xml;base64,{stall_svg}" alt="A Windows stall during a 1 second move">
 <h3>Per-test results (imitator)</h3>
 <div class="scroll"><table><tr><th>test</th><th>settle to 1 mm (s)</th><th>rise 10–90% (s)</th><th>peak speed (mm/s)</th>
 <th>peak accel (g)</th><th>peak tilt (°)</th><th>longest sender gap (ms)</th></tr>{rows}</table></div>

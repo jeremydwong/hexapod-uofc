@@ -271,7 +271,8 @@ def plot(rows, axis, path):
     ax[2].set_ylabel("logical (0-65535)"); ax[2].set_xlabel("s"); ax[2].legend(loc="best", ncol=3)
     ax[2].set_title("Actuator positions")
     fig.tight_layout()
-    fig.savefig(path)
+    from uofc_hexa.expt import svg_utils
+    svg_utils.save_svg(fig, path)
     plt.show()
 
 
@@ -364,7 +365,7 @@ def main():
         print(f"Vendor-format pose file ({VENDOR_INTERVAL_MS} ms grid): {vendor_path}")
     summarize(rows, schedule, args.axis)
     if not args.no_plot:
-        plot(rows, args.axis, args.output / "trajectory.png")
+        plot(rows, args.axis, args.output / "trajectory.svg")
 
 
 if __name__ == "__main__":

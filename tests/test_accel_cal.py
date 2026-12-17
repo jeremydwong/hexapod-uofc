@@ -323,13 +323,13 @@ class TestAccelCalibration(unittest.TestCase):
             self.assertEqual(cmp_bad["status"], "FAIL")
             self.assertAlmostEqual(cmp_bad["max_angle_shift_deg"], 6.5, delta=0.8)
 
-            # Save JSON, apply compensation helper, and test CLI + PNG
+            # Save JSON, apply compensation helper, and test CLI + SVG
             out_json = td_p / "accel_cal.json"
-            out_png = td_p / "accel_cal_report.png"
-            rc = accel_cal.main([str(pre_npz), "--post", str(post_ok_npz), "--out", str(out_json), "--png", str(out_png)])
+            out_svg = td_p / "accel_cal_report.svg"
+            rc = accel_cal.main([str(pre_npz), "--post", str(post_ok_npz), "--out", str(out_json), "--svg", str(out_svg)])
             self.assertEqual(rc, 0)
             self.assertTrue(out_json.is_file() and out_json.stat().st_size > 200)
-            self.assertTrue(out_png.is_file() and out_png.stat().st_size > 5000)
+            self.assertTrue(out_svg.is_file() and out_svg.stat().st_size > 5000)
 
             loaded_cal = accel_cal.load_calibration_json(out_json)
             with np.load(post_ok_npz, allow_pickle=False) as z:
@@ -459,7 +459,7 @@ class TestAccelCalibration(unittest.TestCase):
             subj_dir = out_root / "2026-12-16_S07"
             cal_jsons = accel_cal.find_calibration_jsons(subj_dir)
             self.assertEqual(len(cal_jsons), 1)
-            self.assertTrue(cal_jsons[0].with_suffix(".png").is_file())
+            self.assertTrue(cal_jsons[0].with_suffix(".svg").is_file())
             self.assertIsNotNone(session.active_accel_cal)
             self.assertEqual(session.accel_cal_status["status"], "OK")
             self.assertAlmostEqual(session.accel_cal_status["pose_lag_ms"], 52, delta=2)
@@ -616,9 +616,9 @@ class TestAccelCalibration(unittest.TestCase):
             self.assertLess(fz_comp_rms, fz_raw_rms * 0.2)
 
             # 3D diagnostic plot & summary render cleanly
-            out_png = td_p / "cal_3d.png"
-            accel_cal.plot_calibration(pre, out_png, post=post_ok, comparison=cmp_ok)
-            self.assertTrue(out_png.is_file() and out_png.stat().st_size > 5000)
+            out_svg = td_p / "cal_3d.svg"
+            accel_cal.plot_calibration(pre, out_svg, post=post_ok, comparison=cmp_ok)
+            self.assertTrue(out_svg.is_file() and out_svg.stat().st_size > 5000)
             summary = accel_cal.format_calibration_summary(pre, cmp_ok)
             self.assertIn("Plate Fz cancel", summary)
             self.assertIn("Mount health", summary)

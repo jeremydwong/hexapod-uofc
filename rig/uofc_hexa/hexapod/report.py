@@ -80,9 +80,9 @@ def spans(phase):
     return out
 
 
-def png(fig):
+def svg_b64(fig):
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=110)
+    fig.savefig(buf, format="svg")
     return base64.b64encode(buf.getvalue()).decode()
 
 
@@ -105,8 +105,9 @@ def plots(d, out, test):
         for _, i0, _ in sp:
             a.axvline(t[i0], color="grey", lw=.6)
     fig.tight_layout()
-    fig.savefig(out / "report_xyz.png", dpi=110)
-    whole = png(fig)
+    from uofc_hexa.expt import svg_utils
+    svg_utils.save_svg(fig, out / "report_xyz.svg")
+    whole = svg_b64(fig)
 
     fig2, ax2 = plt.subplots(2, 1, sharex=True, figsize=(11, 6))
     for k, axis in enumerate(["surge", "sway"]):
@@ -122,7 +123,7 @@ def plots(d, out, test):
     ax2[0].legend(loc="lower right"); ax2[1].set_xlabel("time (s)")
     ax2[0].set_title("Test sequence (surge + front, sway + right)", pad=14)
     fig2.tight_layout()
-    return whole, png(fig2)
+    return whole, svg_b64(fig2)
 
 
 def animation(d):
@@ -186,7 +187,7 @@ def main():
     d = load(args.output / "trajectory.csv")
     t, ph = d["time_s"], d["phase"]
     test = ~np.isin(ph, ["lift", "lower", "park"])
-    whole_png, test_png = plots(d, args.output, test)
+    whole_svg, test_svg = plots(d, args.output, test)
     dt = np.diff(t) * 1000
     xyz = lambda kind: np.c_[d[f"{kind}_sway_mm"], d[f"{kind}_surge_mm"], d[f"{kind}_heave_mm"]]
     actual, reference = xyz("actual"), xyz("reference")
@@ -228,8 +229,8 @@ there is no external measurement. Sway + is right, surge + is front.</p>
 <h2>Summary</h2><table>{''.join(f'<tr><td>{k}</td><td><b>{v}</b></td></tr>' for k, v in stats)}</table>
 <h2>Phases</h2><div class="scroll"><table><tr><th>phase</th><th>time</th><th>target sway / surge / heave (mm)</th>
 <th>actual at end (mm)</th><th>end error (mm)</th><th>max tracking error (mm)</th></tr>{''.join(phase_rows)}</table></div>
-<h2>Test sequence</h2><img src="data:image/png;base64,{test_png}" alt="surge and sway: reference, command and actual">
-<h2>X / Y / Z over the whole run</h2><img src="data:image/png;base64,{whole_png}" alt="sway, surge, heave, rotations vs time">
+<h2>Test sequence</h2><img src="data:image/svg+xml;base64,{test_svg}" alt="surge and sway: reference, command and actual">
+<h2>X / Y / Z over the whole run</h2><img src="data:image/svg+xml;base64,{whole_svg}" alt="sway, surge, heave, rotations vs time">
 <h2>Animation</h2>
 <p class="muted">Open the <i>Animations</i> folder in the meshcat panel (top right) and press play. Gold plate + red nose =
 SDK-reported pose (red points forward/surge); green rim = command (it only separates from the plate when tracking lags). Real timing ({t[-1]:.0f} s).

@@ -4,8 +4,8 @@ Loads any `.npz` session saved by `hexapod-expt-run` (compact v3, legacy v2, wit
 hexapod relay and AI 13-15 accelerometer channels), computes packet/command/read drop audits,
 per-trial kinematics & soft-start checks, and (when AI 13-15 are live) surge inertial
 compensation, then writes:
-  - High-DPI PNG figures (`01_session_overview.png`, `02_trial_tracking.png`,
-    `03_drops_and_timing.png`, and `04_inertial_compensation.png` when AI 13-15 are active)
+  - Vector SVG figures (`01_session_overview.svg`, `02_trial_tracking.svg`,
+    `03_drops_and_timing.svg`, and `04_inertial_compensation.svg` when AI 13-15 are active)
   - A self-contained HTML report (`<session_stem>_report.html`) with embedded base64 figures
     and interactive tables that opens directly in any browser.
 
@@ -30,7 +30,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from uofc_hexa.expt import protocol, review
+from uofc_hexa.expt import protocol, review, svg_utils
 
 # Bertec Custom 2030 force-plate gains (matching rig/speedgoat/expt_cal.m):
 # [Fx, Fy, Fz (N/V), Mx, My, Mz (N*m/V)]
@@ -53,7 +53,7 @@ def _debounced_events(ev: np.ndarray, mask: int, min_gap_samples: int = 100) -> 
     return np.asarray(out, dtype=int)
 
 
-def _b64_png(path: Path) -> str:
+def _b64_svg(path: Path) -> str:
     return base64.b64encode(path.read_bytes()).decode("ascii")
 
 
@@ -488,7 +488,7 @@ def analyze_session(npz_path: str | Path) -> dict[str, Any]:
     }
 
 
-def _plot_overview(res: dict[str, Any], out_png: Path) -> Path:
+def _plot_overview(res: dict[str, Any], out_svg: Path) -> Path:
     tr = res["t_rel"]
     col = res["col"]
     data = res["data"]
@@ -547,12 +547,12 @@ def _plot_overview(res: dict[str, Any], out_png: Path) -> Path:
     ax.grid(True, alpha=0.3)
 
     plt.tight_layout(rect=[0, 0, 1, 0.96])
-    fig.savefig(out_png, dpi=150)
+    saved, _ = svg_utils.save_svg(fig, out_svg)
     plt.close(fig)
-    return out_png
+    return saved
 
 
-def _plot_trial_tracking(res: dict[str, Any], out_png: Path) -> Path:
+def _plot_trial_tracking(res: dict[str, Any], out_svg: Path) -> Path:
     t_ep = res["t_ep_ms"]
     ep = res["epochs"]
     valid = res["valid_onsets"]
@@ -563,9 +563,9 @@ def _plot_trial_tracking(res: dict[str, Any], out_png: Path) -> Path:
         for ax in axes.ravel():
             ax.text(0.5, 0.5, "No complete trials in recording window", ha="center", va="center", transform=ax.transAxes)
         plt.tight_layout(rect=[0, 0, 1, 0.95])
-        fig.savefig(out_png, dpi=150)
+        saved, _ = svg_utils.save_svg(fig, out_svg)
         plt.close(fig)
-        return out_png
+        return saved
 
     # Determine dominant perturbation axis
     n_surge = sum(1 for ti in valid if ti["axis"] == "surge")
@@ -644,12 +644,12 @@ def _plot_trial_tracking(res: dict[str, Any], out_png: Path) -> Path:
     ax.grid(True, alpha=0.3)
 
     plt.tight_layout(rect=[0, 0, 1, 0.95])
-    fig.savefig(out_png, dpi=150)
+    saved, _ = svg_utils.save_svg(fig, out_svg)
     plt.close(fig)
-    return out_png
+    return saved
 
 
-def _plot_drops_and_timing(res: dict[str, Any], out_png: Path) -> Path:
+def _plot_drops_and_timing(res: dict[str, Any], out_svg: Path) -> Path:
     d = res["drops"]
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 7.6))
     fig.suptitle(f"Packet, Command & Pose-Read Timing Diagnostics — {res['stem']}", fontsize=13, fontweight="bold")
@@ -708,12 +708,12 @@ def _plot_drops_and_timing(res: dict[str, Any], out_png: Path) -> Path:
     ax.grid(True, alpha=0.3)
 
     plt.tight_layout(rect=[0, 0, 1, 0.95])
-    fig.savefig(out_png, dpi=150)
+    saved, _ = svg_utils.save_svg(fig, out_svg)
     plt.close(fig)
-    return out_png
+    return saved
 
 
-def _plot_inertial(res: dict[str, Any], out_png: Path) -> Path | None:
+def _plot_inertial(res: dict[str, Any], out_svg: Path) -> Path | None:
     inert = res["inertial"]
     if not inert.get("available"):
         return None
@@ -818,9 +818,9 @@ def _plot_inertial(res: dict[str, Any], out_png: Path) -> Path | None:
                             transform=axes[r, 1].transAxes)
 
     plt.tight_layout(rect=[0, 0, 1, 0.95])
-    fig.savefig(out_png, dpi=150)
+    saved, _ = svg_utils.save_svg(fig, out_svg)
     plt.close(fig)
-    return out_png
+    return saved
 
 
 def _fmt_num(val: float, fmt: str = ".1f", suffix: str = "") -> str:
@@ -833,10 +833,10 @@ def generate_html_report(
     *,
     cal_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run full analysis, save PNG figures, and write a self-contained HTML report.
+    """Run full analysis, save SVG figures, and write a self-contained HTML report.
 
     If `cal_path` is provided (or `accel_cal.json` sits next to `npz_path`), overlays the exact
-    unloaded calibrated `K_plate` inertial subtraction on `04_inertial_compensation.png`.
+    unloaded calibrated `K_plate` inertial subtraction on `04_inertial_compensation.svg`.
     Returns dict with keys: `html_path`, `out_dir`, `figures` (list[Path]), `analysis`.
     """
     res = analyze_session(npz_path)
@@ -863,19 +863,19 @@ def generate_html_report(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     figs: list[tuple[str, str, Path]] = []
-    p1 = _plot_overview(res, target_dir / "01_session_overview.png")
+    p1 = _plot_overview(res, target_dir / "01_session_overview.svg")
     figs.append(("1. Session Overview — Trajectory, Forces, CoP & Relay Loop",
                  "Full trimmed active session showing commanded vs. actual platform motion, AP/ML shear and vertical forces, CoP, and 100 Hz relay loop timing.", p1))
 
-    p2 = _plot_trial_tracking(res, target_dir / "02_trial_tracking.png")
+    p2 = _plot_trial_tracking(res, target_dir / "02_trial_tracking.svg")
     figs.append(("2. Trial-Aligned Tracking, Tilt, Forces & CoP",
                  "All perturbations aligned to Speedgoat onset (events bit 1), highlighting Trial 1 vs. later trials, transient platform tilt, and mean ± SD shear & CoP.", p2))
 
-    p3 = _plot_drops_and_timing(res, target_dir / "03_drops_and_timing.png")
+    p3 = _plot_drops_and_timing(res, target_dir / "03_drops_and_timing.svg")
     figs.append(("3. Packet, Command & Pose-Read Timing Diagnostics",
                  "Inter-packet timing distributions across all three links: 1 kHz Speedgoat RX, 100 Hz Host→Speedgoat commands, 100 Hz Hexapod relay, and 20 Hz SDK pose readbacks.", p3))
 
-    p4 = _plot_inertial(res, target_dir / "04_inertial_compensation.png")
+    p4 = _plot_inertial(res, target_dir / "04_inertial_compensation.svg")
     if p4 is not None:
         figs.append(("4. AI 13–15 Accelerometer & Surge Inertial Compensation",
                      "Auxiliary analog accelerometer diagnostics, kinematic lag & sensitivity fit against commanded surge acceleration, TTL sync verification, and compensated AP shear.", p4))
@@ -966,15 +966,15 @@ def generate_html_report(
         </section>
         """
 
-    # Figure gallery HTML (embedded base64 so HTML is 100% standalone!)
+    # Figure gallery HTML (embedded base64 vector SVG so HTML is 100% standalone!)
     figs_html = []
     for title, caption, fpath in figs:
-        b64 = _b64_png(fpath)
+        b64 = _b64_svg(fpath)
         figs_html.append(
             f'<section class="card">'
             f'<h2>{html.escape(title)}</h2>'
             f'<p class="note">{html.escape(caption)} (Saved as <code>{html.escape(fpath.name)}</code>)</p>'
-            f'<img class="fig" src="data:image/png;base64,{b64}" alt="{html.escape(title)}">'
+            f'<img class="fig" src="data:image/svg+xml;base64,{b64}" alt="{html.escape(title)}">'
             f'</section>'
         )
 

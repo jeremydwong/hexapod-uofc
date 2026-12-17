@@ -53,6 +53,7 @@ from uofc_hexa.expt import (
     packet,
     protocol,
     recorder,
+    svg_utils,
     relay_worker,
     scope,
 )
@@ -876,7 +877,7 @@ class Session:
                 while out_json.exists():
                     out_json = target_dir / f"accel_cal_{cal_stamp}_{suffix_n}.json"
                     suffix_n += 1
-                out_png = out_json.with_suffix(".png")
+                out_svg = out_json.with_suffix(".svg")
 
                 clean_cal = accel_cal.strip_cal_diagnostics(cal)
                 if comp is not None and pre_path is not None:
@@ -884,7 +885,7 @@ class Session:
                     clean_cal["pre_vs_post"] = comp
                 accel_cal.save_calibration_json(clean_cal, out_json)
                 try:
-                    accel_cal.plot_calibration(cal, out_png, comparison=comp)
+                    accel_cal.plot_calibration(cal, out_svg, comparison=comp)
                 except Exception as plot_exc:
                     print(f"Cal Accel plot warning: {plot_exc}", file=sys.stderr)
 
@@ -2155,9 +2156,9 @@ def main(argv: list[str] | None = None):
                     time.sleep(0.05)
                 update(rx, fig, ax, lines, circles, title, args.window, status=session.status,
                        pose=relay_view, cop_center=cop_est.center_mm)
-                fig.savefig(args.headless, dpi=90)
+                saved_svg, _ = svg_utils.save_svg(fig, args.headless)
                 plt.close(fig)
-                print(f"Saved {args.headless}")
+                print(f"Saved {saved_svg}")
             elif args.ui == "web":
                 import importlib.util
 
