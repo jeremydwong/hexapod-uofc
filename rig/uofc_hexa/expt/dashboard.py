@@ -1096,6 +1096,9 @@ class DashboardServer:
         audio_cues: bool | None = None,
         grade_feedback: bool | None = None,
         last_grade=...,
+        compensate_forces: bool | None = None,
+        active_accel_cal=...,
+        aux_baseline_v=...,
     ) -> None:
         """Optionally push UI status fields thread-safely (alternative to passing `status_fn`)."""
         with self._state_lock:
@@ -1169,6 +1172,12 @@ class DashboardServer:
                 self._pushed_state["grade_feedback"] = bool(grade_feedback)
             if last_grade is not ...:
                 self._pushed_state["last_grade"] = dict(last_grade) if isinstance(last_grade, dict) else None
+            if compensate_forces is not None:
+                self._pushed_state["compensate_forces"] = bool(compensate_forces)
+            if active_accel_cal is not ...:
+                self._pushed_state["active_accel_cal"] = active_accel_cal if isinstance(active_accel_cal, dict) else None
+            if aux_baseline_v is not ...:
+                self._pushed_state["aux_baseline_v"] = list(aux_baseline_v) if aux_baseline_v is not None else None
 
     def set_scope_channels(self, channels: list[str] | tuple[str, ...]) -> list[str]:
         cleaned: list[str] = []

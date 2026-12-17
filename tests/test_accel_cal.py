@@ -502,6 +502,8 @@ class TestAccelCalibration(unittest.TestCase):
             self.assertLess(abs(p_cmp["history"]["fy_r"][-1]), abs(p_raw["history"]["fy_r"][-1]) * 0.25)
             cmds_seen: list[str] = []
             srv = dashboard.DashboardServer(rx, on_command=cmds_seen.append, open_window=False, bind=False)
+            srv.set_state(**ui)
+            self.assertTrue(srv.build_current_payload()["summary"]["compensate_forces_active"])
             self.assertTrue(srv.handle_command("cal_accel"))
             self.assertEqual(cmds_seen, ["cal_accel"])
 
