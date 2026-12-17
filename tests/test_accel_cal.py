@@ -68,7 +68,7 @@ def _make_unloaded_cal_npz(
     """Synthesize a realistic 1 kHz unloaded calibration sweep (2D or 3D with heave) + optional loose-mount artifacts."""
     rng = np.random.default_rng(seed)
     dt = 0.001
-    heave_offset = 5000 if include_heave else 0
+    heave_offset = 7000 if include_heave else 0
     n = 14000 + heave_offset
     t = np.arange(n, dtype=np.float64) * dt
     seq = np.arange(n, dtype=np.float64)
@@ -659,6 +659,37 @@ class TestAccelCalibration(unittest.TestCase):
         self.assertAlmostEqual(float(np.min(vals)), -relay_worker.CAL_HEAVE_AMPLITUDE_MM, places=2)
         # Final >=0.50 s is stationary at 0 mm for post-stop settling
         self.assertTrue(np.allclose(vals[ts >= relay_worker.CAL_HEAVE_DURATION_S - 0.50], 0.0, atol=1e-6))
+
+        # Verify JSON-driven heave & calibration settings loader from experiments/accel_cal_sweep.json
+        hv_cfg = relay_worker.load_cal_heave_config()
+        self.assertTrue(hv_cfg["enabled"])
+        self.assertAlmostEqual(hv_cfg["amplitude_mm"], 45.0)
+        self.assertAlmostEqual(hv_cfg["hold_s"], 1.0)
+        self.assertEqual(hv_cfg["move_durations_s"], [0.45, 0.30])
+        cal_cfg = accel_cal.load_calibration_settings()
+        self.assertEqual(cal_cfg["max_lag_ms"], 200)
+        self.assertAlmostEqual(cal_cfg["compare_thresholds"]["max_angle_deg"], 1.5)
+        self.assertAlmostEqual(cal_cfg["mount_health_thresholds"]["slip_fail_deg"], 2.5)
+
+        # Verify custom JSON override works without touching code
+        with tempfile.TemporaryDirectory() as td:
+            custom_json = Path(td) / "custom_cal.json"
+            custom_json.write_text(json.dumps({
+                "heave_sweep": {"enabled": False, "amplitude_mm": 30.0, "hold_s": 1.25, "move_durations_s": [0.5]},
+                "calibration_settings": {
+                    "max_lag_ms": 120,
+                    "compare_thresholds": {"max_angle_deg": 3.0},
+                    "mount_health_thresholds": {"slip_fail_deg": 4.0},
+                },
+            }), encoding="utf-8")
+            hv2 = relay_worker.load_cal_heave_config(custom_json)
+            self.assertFalse(hv2["enabled"])
+            self.assertAlmostEqual(hv2["amplitude_mm"], 30.0)
+            self.assertAlmostEqual(hv2["hold_s"], 1.25)
+            cs2 = accel_cal.load_calibration_settings(custom_json)
+            self.assertEqual(cs2["max_lag_ms"], 120)
+            self.assertAlmostEqual(cs2["compare_thresholds"]["max_angle_deg"], 3.0)
+            self.assertAlmostEqual(cs2["mount_health_thresholds"]["slip_fail_deg"], 4.0)
 
         # Verify ShmBus wake_mode distinguishes normal wake (0) vs heave cal sweep (1)
         bus = shm_bus.ShmBus.create()

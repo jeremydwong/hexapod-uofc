@@ -50,40 +50,110 @@ _MAX_SLEW_MM_S = relay.MAX_SLEW_MM_S
 WAKE_HEAVE_MM = 5.0       # gentle vertical heave (+5 mm up and back to 0) to wake all 6 actuators
 WAKE_DURATION_S = 2.0     # total duration (1 s up + 1 s back, deterministic smoothstep, ~9.4 mm/s peak)
 CAL_HEAVE_AMPLITUDE_MM = 45.0
-CAL_HEAVE_DURATION_S = 4.10
+CAL_HEAVE_PRE_REST_S = 0.50
+CAL_HEAVE_HOLD_S = 1.00
+CAL_HEAVE_POST_REST_S = 1.00
+CAL_HEAVE_MOVE_DURATIONS_S = (0.45, 0.30)
 
 
-def cal_heave_sweep_mm(elapsed_s: float, amplitude_mm: float = CAL_HEAVE_AMPLITUDE_MM) -> float:
-    """4-move unloaded vertical heave calibration trajectory (mm) for full 3x3 accelerometer calibration.
+def cal_heave_total_duration_s(
+    *,
+    pre_rest_s: float = CAL_HEAVE_PRE_REST_S,
+    hold_s: float = CAL_HEAVE_HOLD_S,
+    post_rest_s: float = CAL_HEAVE_POST_REST_S,
+    move_durations_s: tuple[float, ...] | list[float] = CAL_HEAVE_MOVE_DURATIONS_S,
+) -> float:
+    """Total duration (s) of the JSON-configurable unloaded vertical heave calibration sweep."""
+    durs = [max(0.05, float(d)) for d in move_durations_s] or [0.45, 0.30]
+    # Each speed entry does 2 moves (out + return), with a `hold_s` rest after every move except the last (`post_rest_s`)
+    n_moves = 2 * len(durs)
+    return float(pre_rest_s) + 2.0 * sum(durs) + max(0, n_moves - 1) * float(hold_s) + float(post_rest_s)
 
-    Schedule (total 4.10 s, all smoothstep with >= 0.35 s pre-rest and >= 0.55 s post-rest):
-      [0.00..0.35]: hold 0 mm
-      [0.35..0.80]: 0 -> +A mm  (0.45 s, ~188 mm/s peak)
-      [0.80..1.35]: hold +A mm
-      [1.35..1.80]: +A -> 0 mm  (0.45 s, ~188 mm/s peak)
-      [1.80..2.35]: hold 0 mm
-      [2.35..2.65]: 0 -> -A mm  (0.30 s, ~281 mm/s peak)
-      [2.65..3.20]: hold -A mm
-      [3.20..3.50]: -A -> 0 mm  (0.30 s, ~281 mm/s peak)
-      [3.50..4.10]: hold 0 mm
+
+CAL_HEAVE_DURATION_S = cal_heave_total_duration_s()
+
+
+def load_cal_heave_config(json_path: str | Path | None = None) -> dict:
+    """Read `heave_sweep` parameters fresh from `experiments/accel_cal_sweep.json` (with safe defaults)."""
+    cfg = {
+        "enabled": True,
+        "amplitude_mm": CAL_HEAVE_AMPLITUDE_MM,
+        "pre_rest_s": CAL_HEAVE_PRE_REST_S,
+        "hold_s": CAL_HEAVE_HOLD_S,
+        "post_rest_s": CAL_HEAVE_POST_REST_S,
+        "move_durations_s": list(CAL_HEAVE_MOVE_DURATIONS_S),
+    }
+    try:
+        from uofc_hexa.expt import protocol as _proto_mod
+        p = Path(json_path) if json_path is not None else (_proto_mod.builtin_protocol_dir() / "accel_cal_sweep.json")
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            hv = raw.get("heave_sweep")
+            if isinstance(hv, dict):
+                if "enabled" in hv:
+                    cfg["enabled"] = bool(hv["enabled"])
+                if "amplitude_mm" in hv:
+                    cfg["amplitude_mm"] = max(5.0, min(100.0, float(hv["amplitude_mm"])))
+                if "pre_rest_s" in hv:
+                    cfg["pre_rest_s"] = max(0.1, float(hv["pre_rest_s"]))
+                if "hold_s" in hv:
+                    cfg["hold_s"] = max(0.2, float(hv["hold_s"]))
+                if "post_rest_s" in hv:
+                    cfg["post_rest_s"] = max(0.2, float(hv["post_rest_s"]))
+                if isinstance(hv.get("move_durations_s"), list) and hv["move_durations_s"]:
+                    cfg["move_durations_s"] = [max(0.10, float(d)) for d in hv["move_durations_s"]]
+    except Exception:
+        pass
+    cfg["total_duration_s"] = cal_heave_total_duration_s(
+        pre_rest_s=cfg["pre_rest_s"],
+        hold_s=cfg["hold_s"],
+        post_rest_s=cfg["post_rest_s"],
+        move_durations_s=cfg["move_durations_s"],
+    )
+    return cfg
+
+
+def cal_heave_sweep_mm(
+    elapsed_s: float,
+    amplitude_mm: float = CAL_HEAVE_AMPLITUDE_MM,
+    *,
+    pre_rest_s: float = CAL_HEAVE_PRE_REST_S,
+    hold_s: float = CAL_HEAVE_HOLD_S,
+    post_rest_s: float = CAL_HEAVE_POST_REST_S,
+    move_durations_s: tuple[float, ...] | list[float] = CAL_HEAVE_MOVE_DURATIONS_S,
+) -> float:
+    """Unloaded vertical heave calibration trajectory (mm) driven by `experiments/accel_cal_sweep.json`.
+
+    For each duration `d` in `move_durations_s`, alternates positive (`0 -> +A -> 0`) and negative
+    (`0 -> -A -> 0`) smoothstep moves separated by `hold_s` dead-still pauses, with `pre_rest_s`
+    at the start and `post_rest_s` at the end.
     """
     t = float(elapsed_s)
     A = float(amplitude_mm)
-    if t <= 0.35 or t >= 3.50:
+    durs = [max(0.05, float(d)) for d in move_durations_s] or [0.45, 0.30]
+    if t <= float(pre_rest_s):
         return 0.0
-    if t < 0.80:
-        return A * float(lm.smoothstep((t - 0.35) / 0.45))
-    if t < 1.35:
-        return A
-    if t < 1.80:
-        return A * (1.0 - float(lm.smoothstep((t - 1.35) / 0.45)))
-    if t < 2.35:
-        return 0.0
-    if t < 2.65:
-        return -A * float(lm.smoothstep((t - 2.35) / 0.30))
-    if t < 3.20:
-        return -A
-    return -A * (1.0 - float(lm.smoothstep((t - 3.20) / 0.30)))
+    cur = float(pre_rest_s)
+    for idx, d in enumerate(durs):
+        sgn = +1.0 if (idx % 2 == 0) else -1.0
+        # Move out: 0 -> sgn * A
+        if t < cur + d:
+            return sgn * A * float(lm.smoothstep((t - cur) / d))
+        cur += d
+        # Hold at target
+        if t < cur + float(hold_s):
+            return sgn * A
+        cur += float(hold_s)
+        # Move back: sgn * A -> 0
+        if t < cur + d:
+            return sgn * A * (1.0 - float(lm.smoothstep((t - cur) / d)))
+        cur += d
+        # Hold at 0 (or post_rest_s on final move)
+        rest_after = float(post_rest_s) if (idx == len(durs) - 1) else float(hold_s)
+        if t < cur + rest_after:
+            return 0.0
+        cur += rest_after
+    return 0.0
 
 
 def unpause_motion_heave_mm(
@@ -460,6 +530,8 @@ def run_relay_worker(
 
             wake_dur = 0.4 if mock_device else WAKE_DURATION_S
             wake_running = False
+            cal_heave_cfg = None
+            cal_heave_dur_full = CAL_HEAVE_DURATION_S
             wake_t0 = 0.0
             wake_cur_req = int(bus.wake_ack)
             bus.wake_active = False
@@ -654,21 +726,27 @@ def run_relay_worker(
                     if not np.all(np.isfinite(sp)) or np.max(np.abs(sp)) > bound:
                         raise RuntimeError(f"Speedgoat setpoint {np.round(sp, 2)} outside ±{bound:g} mm")
 
-                    # Handle optional gentle wake heave (`unpause_motion()`) or unloaded 4-move cal heave sweep
+                    # Handle optional gentle wake heave (`unpause_motion()`) or unloaded cal heave sweep
                     req_tok = bus.wake_req
                     if not wake_running and req_tok != wake_cur_req:
                         wake_running = True
                         wake_t0 = now
                         wake_cur_req = req_tok
                         wake_is_cal = (bus.wake_mode == 1)
-                        active_wake_dur = (
-                            (0.6 if mock_device else CAL_HEAVE_DURATION_S)
-                            if wake_is_cal
-                            else wake_dur
-                        )
+                        if wake_is_cal:
+                            cal_heave_cfg = load_cal_heave_config()
+                            cal_heave_dur_full = float(cal_heave_cfg["total_duration_s"])
+                            active_wake_dur = 0.6 if mock_device else cal_heave_dur_full
+                        else:
+                            cal_heave_cfg = None
+                            cal_heave_dur_full = CAL_HEAVE_DURATION_S
+                            active_wake_dur = wake_dur
                         bus.wake_active = True
                         if wake_is_cal:
-                            print(f"relay: running unloaded heave calibration sweep (±{CAL_HEAVE_AMPLITUDE_MM:g} mm, {active_wake_dur:g} s)")
+                            print(
+                                f"relay: running unloaded heave calibration sweep "
+                                f"(±{cal_heave_cfg['amplitude_mm']:g} mm, hold {cal_heave_cfg['hold_s']:g} s, {active_wake_dur:g} s)"
+                            )
                         else:
                             print(f"relay: running unpause_motion() wake heave (+{WAKE_HEAVE_MM:g} mm, {active_wake_dur:g} s)")
                     if wake_running:
@@ -679,9 +757,16 @@ def run_relay_worker(
                             bus.wake_ack = wake_cur_req
                             print("relay: unloaded heave calibration sweep complete" if wake_is_cal else "relay: unpause_motion() wake heave complete")
                         else:
-                            if wake_is_cal:
-                                t_scaled = el_w * (CAL_HEAVE_DURATION_S / max(active_wake_dur, 1e-6))
-                                heave_off = cal_heave_sweep_mm(t_scaled, CAL_HEAVE_AMPLITUDE_MM)
+                            if wake_is_cal and cal_heave_cfg is not None:
+                                t_scaled = el_w * (cal_heave_dur_full / max(active_wake_dur, 1e-6))
+                                heave_off = cal_heave_sweep_mm(
+                                    t_scaled,
+                                    cal_heave_cfg["amplitude_mm"],
+                                    pre_rest_s=cal_heave_cfg["pre_rest_s"],
+                                    hold_s=cal_heave_cfg["hold_s"],
+                                    post_rest_s=cal_heave_cfg["post_rest_s"],
+                                    move_durations_s=cal_heave_cfg["move_durations_s"],
+                                )
                             else:
                                 heave_off = unpause_motion_heave_mm(el_w, active_wake_dur, WAKE_HEAVE_MM)
                             sp = sp.copy()

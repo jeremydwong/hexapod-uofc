@@ -1,7 +1,41 @@
 {
   "name": "accel_cal_sweep",
   "calibration_sweep": true,
-  "description": "Unloaded 2-axis, 2-speed accelerometer & plate-inertia calibration sweep (~25 s). Run with force plates EMPTY before and after an experiment; auto-calibrates on completion and saves accel_cal_<timestamp>.json in the subject folder.",
+  "description": "Unloaded 3-axis (vertical heave + horizontal surge/sway) accelerometer & plate-inertia calibration sweep (~30 s). Edit heave_sweep, trials, or calibration_settings directly here — reloaded live every time you click Cal Accel.",
+  "heave_sweep": {
+    "enabled": true,
+    "amplitude_mm": 45.0,
+    "pre_rest_s": 0.5,
+    "hold_s": 1.0,
+    "post_rest_s": 1.0,
+    "move_durations_s": [0.45, 0.30]
+  },
+  "calibration_settings": {
+    "max_lag_ms": 200,
+    "compare_thresholds": {
+      "max_angle_deg": 1.5,
+      "max_gain_drift_pct": 5.0,
+      "max_cross_rms_n": 4.0
+    },
+    "mount_health_thresholds": {
+      "hf_rattle_warn_ratio": 0.8,
+      "hf_rattle_warn_mg": 35.0,
+      "hf_rattle_fail_ratio": 1.35,
+      "hf_rattle_fail_mg": 60.0,
+      "post_ring_warn_ratio": 3.5,
+      "post_ring_warn_mg": 30.0,
+      "post_ring_fail_ratio": 6.5,
+      "post_ring_fail_mg": 55.0,
+      "slip_warn_deg": 1.2,
+      "slip_fail_deg": 2.5,
+      "ortho_warn_deg": 4.0,
+      "ortho_fail_deg": 8.0,
+      "gain_spread_warn_pct": 10.0,
+      "gain_spread_fail_pct": 18.0,
+      "p90_rms_warn_mm": 4.5,
+      "p90_rms_fail_mm": 7.5
+    }
+  },
   "defaults": {
     "random_s": 0.6,
     "peak_speed_mm_s": 180.0,

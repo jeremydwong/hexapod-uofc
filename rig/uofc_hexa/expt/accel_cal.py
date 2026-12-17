@@ -376,6 +376,62 @@ def find_calibration_jsons(folder: str | Path) -> list[Path]:
     return found
 
 
+DEFAULT_CALIBRATION_SETTINGS: dict[str, Any] = {
+    "max_lag_ms": 200,
+    "compare_thresholds": {
+        "max_angle_deg": 1.5,
+        "max_gain_drift_pct": 5.0,
+        "max_cross_rms_n": 4.0,
+    },
+    "mount_health_thresholds": {
+        "hf_rattle_warn_ratio": 0.80,
+        "hf_rattle_warn_mg": 35.0,
+        "hf_rattle_fail_ratio": 1.35,
+        "hf_rattle_fail_mg": 60.0,
+        "post_ring_warn_ratio": 3.5,
+        "post_ring_warn_mg": 30.0,
+        "post_ring_fail_ratio": 6.5,
+        "post_ring_fail_mg": 55.0,
+        "slip_warn_deg": 1.2,
+        "slip_fail_deg": 2.5,
+        "ortho_warn_deg": 4.0,
+        "ortho_fail_deg": 8.0,
+        "gain_spread_warn_pct": 10.0,
+        "gain_spread_fail_pct": 18.0,
+        "p90_rms_warn_mm": 4.5,
+        "p90_rms_fail_mm": 7.5,
+    },
+}
+
+
+def load_calibration_settings(json_path: str | Path | None = None) -> dict[str, Any]:
+    """Load `calibration_settings` fresh from `experiments/accel_cal_sweep.json` (with safe defaults)."""
+    out = {
+        "max_lag_ms": int(DEFAULT_CALIBRATION_SETTINGS["max_lag_ms"]),
+        "compare_thresholds": dict(DEFAULT_CALIBRATION_SETTINGS["compare_thresholds"]),
+        "mount_health_thresholds": dict(DEFAULT_CALIBRATION_SETTINGS["mount_health_thresholds"]),
+    }
+    try:
+        p = Path(json_path) if json_path is not None else (protocol.builtin_protocol_dir() / "accel_cal_sweep.json")
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            cs = raw.get("calibration_settings")
+            if isinstance(cs, dict):
+                if "max_lag_ms" in cs:
+                    out["max_lag_ms"] = max(20, int(cs["max_lag_ms"]))
+                if isinstance(cs.get("compare_thresholds"), dict):
+                    for k in out["compare_thresholds"]:
+                        if k in cs["compare_thresholds"]:
+                            out["compare_thresholds"][k] = float(cs["compare_thresholds"][k])
+                if isinstance(cs.get("mount_health_thresholds"), dict):
+                    for k in out["mount_health_thresholds"]:
+                        if k in cs["mount_health_thresholds"]:
+                            out["mount_health_thresholds"][k] = float(cs["mount_health_thresholds"][k])
+    except Exception:
+        pass
+    return out
+
+
 def assess_mount_quality(
     move_data: list[dict[str, Any]],
     S_ms2_per_v: np.ndarray,
@@ -385,6 +441,7 @@ def assess_mount_quality(
     pose_lag_ms: int,
     active_cols: np.ndarray,
     sens_mv_per_g: dict[str, float | None],
+    thresholds: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Detect whether the accelerometer housing/mount is wiggling, rattling, flexing, or slipping.
 
@@ -505,49 +562,53 @@ def assess_mount_quality(
     else:
         gain_spread_pct = 0.0
 
+    thr = dict(load_calibration_settings()["mount_health_thresholds"])
+    if isinstance(thresholds, dict):
+        thr.update({k: float(v) for k, v in thresholds.items()})
+
     issues: list[str] = []
     fail = False
     warn = False
 
-    if hf_rattle > 1.35 and hf_rattle_mg > 60.0:
+    if hf_rattle > thr["hf_rattle_fail_ratio"] and hf_rattle_mg > thr["hf_rattle_fail_mg"]:
         fail = True
         issues.append(f"Severe >20 Hz rattle during moves (ratio={hf_rattle:.2f}, {hf_rattle_mg:.0f} mg; mount likely loose)")
-    elif hf_rattle > 0.80 and hf_rattle_mg > 35.0:
+    elif hf_rattle > thr["hf_rattle_warn_ratio"] and hf_rattle_mg > thr["hf_rattle_warn_mg"]:
         warn = True
         issues.append(f"Elevated >20 Hz vibration during moves (ratio={hf_rattle:.2f}, {hf_rattle_mg:.0f} mg; check housing stiffness)")
 
-    if post_ring > 6.5 and med_post_ring_mg > 55.0:
+    if post_ring > thr["post_ring_fail_ratio"] and med_post_ring_mg > thr["post_ring_fail_mg"]:
         fail = True
         issues.append(f"Post-stop ringing {post_ring:.1f}x quiet floor ({med_post_ring_mg:.0f} mg; board wiggling after stop)")
-    elif post_ring > 3.5 and med_post_ring_mg > 30.0:
+    elif post_ring > thr["post_ring_warn_ratio"] and med_post_ring_mg > thr["post_ring_warn_mg"]:
         warn = True
         issues.append(f"Mild post-stop ringing {post_ring:.1f}x quiet floor ({med_post_ring_mg:.0f} mg)")
 
-    if slip_deg > 2.5:
+    if slip_deg > thr["slip_fail_deg"]:
         fail = True
         issues.append(f"Resting tilt shifted {slip_deg:.2f} deg mid-sweep (board slipped in housing)")
-    elif slip_deg > 1.2:
+    elif slip_deg > thr["slip_warn_deg"]:
         warn = True
         issues.append(f"Resting tilt drifted {slip_deg:.2f} deg mid-sweep (possible housing play)")
 
-    if ortho_err_deg > 8.0:
+    if ortho_err_deg > thr["ortho_fail_deg"]:
         fail = True
         issues.append(f"Fitted axes non-orthogonal by {ortho_err_deg:.1f} deg ({axis_angles_deg}; mount flexing/slipping)")
-    elif ortho_err_deg > 4.0:
+    elif ortho_err_deg > thr["ortho_warn_deg"]:
         warn = True
         issues.append(f"Axis orthogonality off by {ortho_err_deg:.1f} deg ({axis_angles_deg})")
 
-    if gain_spread_pct > 18.0:
+    if gain_spread_pct > thr["gain_spread_fail_pct"]:
         fail = True
         issues.append(f"Cross-axis sensitivity spread {gain_spread_pct:.1f}% ({sens_mv_per_g} mV/g; compliant axis?)")
-    elif gain_spread_pct > 10.0:
+    elif gain_spread_pct > thr["gain_spread_warn_pct"]:
         warn = True
         issues.append(f"Cross-axis sensitivity spread {gain_spread_pct:.1f}% ({sens_mv_per_g} mV/g)")
 
-    if p90_move_rms > 7.5:
+    if p90_move_rms > thr["p90_rms_fail_mm"]:
         fail = True
         issues.append(f"Per-move fit RMS (p90) {p90_move_rms:.2f} mm (possible clunk/slip during moves)")
-    elif p90_move_rms > 4.5:
+    elif p90_move_rms > thr["p90_rms_warn_mm"]:
         warn = True
         issues.append(f"Elevated per-move fit RMS (p90) {p90_move_rms:.2f} mm")
 
@@ -1256,11 +1317,15 @@ def compare_calibrations(
     pre: dict[str, Any],
     post: dict[str, Any],
     *,
-    max_angle_deg: float = 1.5,
-    max_gain_drift_pct: float = 5.0,
-    max_cross_rms_n: float = 4.0,
+    max_angle_deg: float | None = None,
+    max_gain_drift_pct: float | None = None,
+    max_cross_rms_n: float | None = None,
 ) -> dict[str, Any]:
     """Compare pre- vs. post-experiment unloaded calibrations to verify the accelerometer didn't move."""
+    cthr = load_calibration_settings()["compare_thresholds"]
+    max_angle_deg = float(cthr["max_angle_deg"] if max_angle_deg is None else max_angle_deg)
+    max_gain_drift_pct = float(cthr["max_gain_drift_pct"] if max_gain_drift_pct is None else max_gain_drift_pct)
+    max_cross_rms_n = float(cthr["max_cross_rms_n"] if max_cross_rms_n is None else max_cross_rms_n)
     S_pre = np.asarray(pre["S_ms2_per_v"], dtype=np.float64)
     S_post = np.asarray(post["S_ms2_per_v"], dtype=np.float64)
 

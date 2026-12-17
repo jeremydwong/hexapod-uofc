@@ -1518,14 +1518,17 @@ class Session:
             and (self.cop_est is None or not self.cop_est.active)
         ):
             self._cal_auto_start_pending = False
-            if self.relay is not None and hasattr(self.relay, "request_heave_cal"):
-                # Run unloaded 4-move vertical heave sweep first so accel_cal fits full 3x3 S!
+            hv_spec = (self.protocol_spec or {}).get("heave_sweep") if isinstance(self.protocol_spec, dict) else None
+            heave_enabled = True if not isinstance(hv_spec, dict) else bool(hv_spec.get("enabled", True))
+            if heave_enabled and self.relay is not None and hasattr(self.relay, "request_heave_cal"):
+                # Run unloaded vertical heave sweep first (configured by experiments/accel_cal_sweep.json) so accel_cal fits full 3x3 S!
                 if math.isfinite(float(s.t)):
                     self._cal_sweep_start_sg_t = float(s.t)
                 self._cal_sweep_done_handled = False
                 self._wake_is_cal_heave = True
                 self._wake_token = int(self.relay.request_heave_cal())
-                self.status = "Cal Accel: vertical heave sweep (±45 mm, ~4 s)..."
+                hv_amp = float(hv_spec.get("amplitude_mm", 45.0)) if isinstance(hv_spec, dict) else 45.0
+                self.status = f"Cal Accel: vertical heave sweep (±{hv_amp:g} mm)..."
                 print("Cal Accel: running unloaded vertical heave sweep before horizontal sweep")
                 return
             self.start(skip_delay=True)
