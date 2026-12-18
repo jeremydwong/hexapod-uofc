@@ -559,6 +559,92 @@ class TestRunExptGuiStateRestoreAndPersist(unittest.TestCase):
             self.assertTrue(saved_opts["grade_feedback"])
             self.assertFalse(saved_opts["compensate_forces"])
 
+    def test_cop_person_guard_stops_on_step_off_and_allows_unloaded_test(self):
+        import types
+        from uofc_hexa.expt import command as cmd_mod
+        from uofc_hexa.expt.fsm import S_IDLE, S_PRE_COP
+
+        trials = protocol.validate_spec({
+            "name": "guard_demo",
+            "defaults": dict(protocol.DEFAULT_DEFAULTS),
+            "trials": [{"axis": "surge", "distance_mm": 50, "random_s": 0.5}],
+        })[1]
+        exp_sum = cmd_mod.table_sum(trials, [0.0, 0.0, 0.0])
+
+        class _Pkt:
+            def __init__(self, state, fz):
+                self.state = state
+                self.t = 10.0
+                self.t_state = 0.5
+                self.trial = 1
+                self.n_trials = len(trials)
+                self.n_loaded = len(trials)
+                self.n_rejected = 0
+                self.table_sum = exp_sum
+                self.fz_total = fz
+                self.ai3 = 0.0
+                self.ai9 = 0.0
+                self.ai13 = self.ai14 = self.ai15 = 0.0
+                self.sp_sway = self.sp_surge = self.sp_heave = 0.0
+
+        rx = types.SimpleNamespace(last=_Pkt(S_IDLE, 0.0), snapshot=lambda n: None)
+        cmd_codes = []
+        cmd = types.SimpleNamespace(
+            start=0,
+            set_start=lambda c: (cmd_codes.append(c), setattr(cmd, "start", c)),
+            set_trials=lambda t, home=None: None,
+            set_cop_center=lambda x, y: None,
+        )
+        cop_est = types.SimpleNamespace(active=False, result=None, center_mm=None, poll=lambda _rx: "")
+
+        session = run_expt.Session(
+            rx, cmd, trials, auto_start=False, exit_when_done=False,
+            cop_est=cop_est, wake_motion=False, start_delay_s=0.0, no_audio=True,
+        )
+
+        # 1. Measure CoP with a person standing (~740 N) -> arms person guard
+        cop_est.result = {"measured_utc": "2026-12-18T14:00:00Z", "fz_mean_N": 740.0, "cop_mean_mm": [0.0, 0.0]}
+        session.poll()
+        self.assertTrue(session._person_expected)
+        self.assertAlmostEqual(session._person_fz_min_N, 740.0 * 0.35, places=1)
+
+        # 2. Attempting to Start while plates are empty is blocked
+        rx.last = _Pkt(S_IDLE, 5.0)
+        session.start()
+        self.assertFalse(session.started)
+        self.assertIn("Start blocked", session.status)
+
+        # 3. Step onto plates -> Start succeeds
+        rx.last = _Pkt(S_IDLE, 740.0)
+        session.start()
+        self.assertTrue(session.started)
+        self.assertEqual(cmd.start_code, 1)
+
+        # 4. Mid-run step-off (Fz drops to 10 N for >= 0.25 s) -> automatically stops!
+        rx.last = _Pkt(S_PRE_COP, 10.0)
+        session.poll()
+        self.assertEqual(cmd.start_code, 1)  # debounced (< 0.25 s)
+        session._step_off_since -= 0.30
+        session.poll()
+        self.assertEqual(cmd.start_code, 0)
+        self.assertTrue(session._stopped_mid_trial)
+        self.assertIn("stepped off plates", session.status)
+
+        # 5. Re-measuring CoP unloaded (2 N) switches to unloaded test mode -> empty-plate Start allowed
+        cop_est.result = {"measured_utc": "2026-12-18T14:01:00Z", "fz_mean_N": 2.0, "cop_mean_mm": None}
+        rx.last = _Pkt(S_IDLE, 2.0)
+        session.poll()
+        self.assertFalse(session._person_expected)
+        session.start()
+        self.assertEqual(cmd.start_code, 1)
+
+        # 6. chart_ylims persists in gui_state
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "gui_state.json"
+            gui_state.save_gui_state({"chart_ylims": {"fz": [-10.0, 900.0]}}, sf)
+            loaded = gui_state.load_gui_state(sf)
+            self.assertEqual(loaded["chart_ylims"]["fz"], [-10.0, 900.0])
+
 
 if __name__ == "__main__":
     unittest.main()

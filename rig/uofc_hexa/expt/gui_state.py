@@ -85,6 +85,7 @@ DEFAULT_GUI_STATE: dict[str, Any] = {
         "ymin": -0.5,
         "ymax": 0.5,
     },
+    "chart_ylims": {},
 }
 
 _IO_LOCK = threading.Lock()

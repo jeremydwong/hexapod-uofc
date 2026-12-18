@@ -379,6 +379,9 @@ class Session:
         self._kneel_token: int | None = None
         self._lift_token: int | None = None
         self.cop_baseline_stale = False
+        self._person_expected: bool = False
+        self._person_fz_min_N: float = 100.0
+        self._step_off_since: float | None = None
         self._prev_platform_mode: str = "ready" if relay is None else str(
             getattr(relay, "platform_mode", "ready" if getattr(relay, "ready", False) else "init")
         )
@@ -1268,6 +1271,23 @@ class Session:
             return
         if self.unpause_check():
             return
+        is_cal_proto = accel_cal.is_calibration_protocol(self.protocol_name, self.protocol_spec)
+        if not is_cal_proto:
+            fz_now = self._current_fz_total(s)
+            if self._person_expected:
+                if fz_now < self._person_fz_min_N:
+                    self.status = (
+                        f"Start blocked: CoP measured a person (Fz {fz_now:.0f} N < {self._person_fz_min_N:.0f} N) — "
+                        "step onto plates or re-measure CoP unloaded"
+                    )
+                    print(self.status)
+                    return
+            elif self.cop_est is None or self.cop_est.result is None:
+                if fz_now >= 150.0:
+                    self._person_expected = True
+                    self._person_fz_min_N = max(100.0, 0.35 * fz_now)
+                    print(f"Person-present guard auto-armed (Fz {fz_now:.0f} N -> step-off stop < {self._person_fz_min_N:.0f} N)")
+        self._step_off_since = None
         resuming = self.paused_between_blocks or self.paused_mid_run
         if self.cop_baseline_stale:
             print("Note: CoP baseline was marked stale after Kneel->Ready (Speedgoat cop_center_auto re-centres on Start/Resume)")
@@ -1626,6 +1646,15 @@ class Session:
                 and self.cop_est.result.get("measured_utc") != self._last_saved_cop_ts):
             self._last_saved_cop_ts = self.cop_est.result.get("measured_utc")
             self.cop_baseline_stale = False
+            fz_meas = float(self.cop_est.result.get("fz_mean_N") or 0.0)
+            if math.isfinite(fz_meas) and fz_meas >= 150.0:
+                self._person_expected = True
+                self._person_fz_min_N = max(100.0, 0.35 * fz_meas)
+                print(f"Person-present guard ON (CoP Fz {fz_meas:.0f} N -> step-off stop < {self._person_fz_min_N:.0f} N)")
+            else:
+                self._person_expected = False
+                self._person_fz_min_N = 100.0
+                print(f"Unloaded test mode (CoP Fz {fz_meas:.0f} N < 150 N — empty-plate runs allowed)")
             if self.cop_out_path is not None:
                 try:
                     self.cop_out_path.write_text(json.dumps(self.cop_est.result, indent=2) + "\n", encoding="utf-8")
@@ -1686,6 +1715,26 @@ class Session:
 
         # Track calibration sweep start timestamp & trigger automatic calibration on S_DONE
         is_cal_proto = accel_cal.is_calibration_protocol(self.protocol_name, self.protocol_spec)
+
+        # Participant step-off safety guard: when a person is expected (from Measure CoP or loaded Start),
+        # never allow the trial loop to continue silently if they step off the force plates.
+        if self.started and self._person_expected and not is_cal_proto and not self._stopped_mid_trial and st in _ACTIVE_TTL_STATES:
+            fz_now = self._current_fz_total(s)
+            if fz_now < self._person_fz_min_N:
+                now_m = time.monotonic()
+                if self._step_off_since is None:
+                    self._step_off_since = now_m
+                elif (now_m - self._step_off_since) >= 0.25:
+                    self._step_off_since = None
+                    msg = f"Stopped: participant stepped off plates (Fz {fz_now:.0f} N < {self._person_fz_min_N:.0f} N)"
+                    print(msg)
+                    self.stop()
+                    self.status = msg
+                    return
+            else:
+                self._step_off_since = None
+        else:
+            self._step_off_since = None
         if is_cal_proto and self.started:
             if st in _ACTIVE_TTL_STATES and self._cal_sweep_start_sg_t is None and math.isfinite(float(s.t)):
                 self._cal_sweep_start_sg_t = float(s.t)

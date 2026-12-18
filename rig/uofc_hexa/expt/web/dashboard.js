@@ -587,20 +587,39 @@
       this.surface = new HiDPICanvas(canvasEl, () => { chartsDirty = true; });
       this.mode = opts.mode || "autoscale";
       this.defaultYLim = opts.defaultYLim ? opts.defaultYLim.slice() : [-1, 1];
+      this.customYLim = null;
       this.yMin = this.defaultYLim[0];
       this.yMax = this.defaultYLim[1];
       this.yInitialized = this.mode !== "autoscale";
       this.showXAxis = Boolean(opts.showXAxis);
       this.series = opts.series || [];
+      this.padL = this.mode === "state" ? 64 : 48;
     }
 
     setDefaultYLim(lim) {
       if (!lim || lim.length !== 2) return;
       this.defaultYLim = [lim[0], lim[1]];
-      if (this.mode === "force_ylim") {
+      if (this.mode === "force_ylim" && !this.customYLim) {
         this.yMin = lim[0];
         this.yMax = lim[1];
       }
+    }
+
+    setCustomYLim(lo, hi) {
+      if (!isFiniteNum(lo) || !isFiniteNum(hi) || hi <= lo) return;
+      this.customYLim = [lo, hi];
+      this.yMin = lo;
+      this.yMax = hi;
+      this.yInitialized = true;
+      chartsDirty = true;
+    }
+
+    clearCustomYLim() {
+      this.customYLim = null;
+      this.yMin = this.defaultYLim[0];
+      this.yMax = this.defaultYLim[1];
+      this.yInitialized = this.mode !== "autoscale";
+      chartsDirty = true;
     }
 
     _updateYRange(history) {
@@ -608,6 +627,11 @@
         const n = (geom.state_order && geom.state_order.length) || DEFAULT_GEOMETRY.state_order.length;
         this.yMin = -0.5;
         this.yMax = n - 0.5;
+        return;
+      }
+      if (this.customYLim) {
+        this.yMin = this.customYLim[0];
+        this.yMax = this.customYLim[1];
         return;
       }
       if (!history) return;
@@ -745,7 +769,7 @@
           ctx.lineTo(padL + plotW, py);
           ctx.stroke();
 
-          ctx.fillStyle = isZero ? "#94a3b8" : "#64748b";
+          ctx.fillStyle = this.customYLim ? "#7dd3fc" : (isZero ? "#94a3b8" : "#64748b");
           ctx.fillText(fmtTick(gy, yStep), padL - 5, py);
         }
       }
@@ -1247,6 +1271,165 @@
       ],
     }),
   };
+
+  // ==================== Double-Click Y-Axis Live Limit Editor ====================
+
+  const CHART_LABELS = {
+    fz: "Vertical Force Fz (N)",
+    fxy: "Shear Forces Fx / Fy (N)",
+    mom: "Moments Mx / My / Mz (N·m)",
+    sp: "Platform Setpoint (mm)",
+    copt: "CoP X / Y (mm)",
+    sd: "CoP SD (mm)",
+    stable: "Stable Hold (s)",
+  };
+
+  function buildChartYlimsGuiState() {
+    const out = {};
+    for (const [k, ch] of Object.entries(charts)) {
+      if (ch && ch.customYLim) out[k] = [ch.customYLim[0], ch.customYLim[1]];
+    }
+    return out;
+  }
+
+  let _ylimPop = null;
+  let _ylimOnApply = null;
+  let _ylimOnAuto = null;
+
+  function closeYlimPopover() {
+    if (_ylimPop) _ylimPop.classList.add("hidden");
+    _ylimOnApply = null;
+    _ylimOnAuto = null;
+  }
+
+  function ensureYlimPopover() {
+    if (_ylimPop) return _ylimPop;
+    const pop = document.createElement("div");
+    pop.className = "ylim-popover hidden";
+    pop.innerHTML =
+      "<div class='ylim-pop-title' id='ylim-pop-title'>Y-Axis Range</div>" +
+      "<div class='ylim-pop-row'>" +
+        "<label>Min <input id='ylim-pop-min' class='ylim-pop-inp' type='number' step='any'></label>" +
+        "<label>Max <input id='ylim-pop-max' class='ylim-pop-inp' type='number' step='any'></label>" +
+      "</div>" +
+      "<div class='ylim-pop-btns'>" +
+        "<button type='button' class='ylim-pop-btn' id='ylim-pop-auto'>Auto</button>" +
+        "<button type='button' class='ylim-pop-btn primary' id='ylim-pop-apply'>Apply</button>" +
+      "</div>";
+    document.body.appendChild(pop);
+
+    const inpMin = pop.querySelector("#ylim-pop-min");
+    const inpMax = pop.querySelector("#ylim-pop-max");
+    const doApply = () => {
+      const lo = Number(inpMin.value);
+      const hi = Number(inpMax.value);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo && _ylimOnApply) {
+        _ylimOnApply(lo, hi);
+        closeYlimPopover();
+      }
+    };
+    pop.querySelector("#ylim-pop-apply").addEventListener("click", doApply);
+    pop.querySelector("#ylim-pop-auto").addEventListener("click", () => {
+      if (_ylimOnAuto) _ylimOnAuto();
+      closeYlimPopover();
+    });
+    [inpMin, inpMax].forEach((inp) => {
+      inp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") { ev.preventDefault(); doApply(); }
+        else if (ev.key === "Escape") { ev.preventDefault(); closeYlimPopover(); }
+      });
+    });
+    document.addEventListener("mousedown", (ev) => {
+      if (_ylimPop && !_ylimPop.classList.contains("hidden") && !_ylimPop.contains(ev.target)) {
+        closeYlimPopover();
+      }
+    });
+    _ylimPop = pop;
+    return pop;
+  }
+
+  function openYlimPopover(clientX, clientY, title, curMin, curMax, onApply, onAuto) {
+    const pop = ensureYlimPopover();
+    pop.querySelector("#ylim-pop-title").textContent = title;
+    const inpMin = pop.querySelector("#ylim-pop-min");
+    const inpMax = pop.querySelector("#ylim-pop-max");
+    const fmt = (v) => (Number.isFinite(v) ? String(Math.round(v * 1000) / 1000) : "0");
+    inpMin.value = fmt(curMin);
+    inpMax.value = fmt(curMax);
+    _ylimOnApply = onApply;
+    _ylimOnAuto = onAuto;
+    pop.classList.remove("hidden");
+    const left = Math.max(8, Math.min(window.innerWidth - 220, clientX + 8));
+    const top = Math.max(8, Math.min(window.innerHeight - 105, clientY - 30));
+    pop.style.left = left + "px";
+    pop.style.top = top + "px";
+    inpMin.focus();
+    inpMin.select();
+  }
+
+  function bindChartYAxisEditing() {
+    for (const [key, ch] of Object.entries(charts)) {
+      if (!ch || ch.mode === "state" || !ch.surface || !ch.surface.canvas) continue;
+      const cv = ch.surface.canvas;
+      const gutterW = (ch.padL || 48) + 8;
+      cv.addEventListener("mousemove", (ev) => {
+        const overY = ev.offsetX <= gutterW;
+        cv.style.cursor = overY ? "ns-resize" : "";
+        cv.title = overY ? "Double-click Y-axis numbers to set min / max" : "";
+      });
+      cv.addEventListener("dblclick", (ev) => {
+        if (ev.offsetX > gutterW) return;
+        openYlimPopover(
+          ev.clientX,
+          ev.clientY,
+          CHART_LABELS[key] || ("Y-Axis: " + key),
+          ch.yMin,
+          ch.yMax,
+          (lo, hi) => {
+            ch.setCustomYLim(lo, hi);
+            queueGuiStateSave("chart_ylims", buildChartYlimsGuiState(), true);
+          },
+          () => {
+            ch.clearCustomYLim();
+            queueGuiStateSave("chart_ylims", buildChartYlimsGuiState(), true);
+          }
+        );
+      });
+    }
+    const cvScope = document.getElementById("cv-scope");
+    if (cvScope) {
+      cvScope.addEventListener("mousemove", (ev) => {
+        const overY = ev.offsetX <= 62;
+        cvScope.style.cursor = overY ? "ns-resize" : "";
+        cvScope.title = overY ? "Double-click Y-axis numbers to set Scope min / max" : "";
+      });
+      cvScope.addEventListener("dblclick", (ev) => {
+        if (ev.offsetX > 62) return;
+        openYlimPopover(
+          ev.clientX, ev.clientY, "Live Scope Y-Axis (V)", scopeYMin, scopeYMax,
+          (lo, hi) => setScopeFixedYRange(lo, hi, "custom", true),
+          () => { if (dom.scopeYlim) { dom.scopeYlim.value = "auto"; dom.scopeYlim.dispatchEvent(new Event("change")); } }
+        );
+      });
+    }
+    const cvAccel = document.getElementById("cv-accel-scope");
+    if (cvAccel) {
+      cvAccel.addEventListener("mousemove", (ev) => {
+        const overY = ev.offsetX <= 62;
+        cvAccel.style.cursor = overY ? "ns-resize" : "";
+        cvAccel.title = overY ? "Double-click Y-axis numbers to set Accel Scope min / max" : "";
+      });
+      cvAccel.addEventListener("dblclick", (ev) => {
+        if (ev.offsetX > 62) return;
+        openYlimPopover(
+          ev.clientX, ev.clientY, "Accel Scope Y-Axis (g)", accelScopeYMin, accelScopeYMax,
+          (lo, hi) => setAccelScopeFixedYRange(lo, hi, "custom", true),
+          () => { if (dom.accelYlim) { dom.accelYlim.value = "auto"; dom.accelYlim.dispatchEvent(new Event("change")); } }
+        );
+      });
+    }
+  }
+  bindChartYAxisEditing();
 
   // ==================== Persistent GUI State Helpers ====================
 
@@ -2225,6 +2408,19 @@
       if (typeof ac.open === "boolean") {
         restoredAccelOpen = ac.open;
         hasAccelOpen = true;
+      }
+    }
+
+    const cyl = gs.chart_ylims;
+    if (cyl && typeof cyl === "object") {
+      for (const [k, lim] of Object.entries(cyl)) {
+        if (charts[k] && Array.isArray(lim) && lim.length === 2) {
+          const lo = Number(lim[0]);
+          const hi = Number(lim[1]);
+          if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+            charts[k].setCustomYLim(lo, hi);
+          }
+        }
       }
     }
 
