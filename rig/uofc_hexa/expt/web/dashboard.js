@@ -32,6 +32,12 @@
   const SCOPE_COLORS = ["#38bdf8", "#f59e0b", "#22c55e", "#e879f9"];
   const SCOPE_DEFAULTS = ["sg:ao1", "sg:ao2", "", ""];
   const ACCEL_SCOPE_COLORS = ["#38bdf8", "#22c55e", "#f59e0b"];
+
+  // On the lab rig, when viewing from behind facing forward (+y up on screen),
+  // AI 1..6 (plate 0) is physically on the LEFT and AI 7..12 (plate 1) is on the RIGHT.
+  // Keep +y up = forward and mirror Left <-> Right consistently across CoP, 3D, and F/M plots.
+  const SWAP_LR_GUI = true;
+  const LR_X_SIGN = SWAP_LR_GUI ? -1 : 1;
   const ACCEL_DEFAULT_LABELS = ["Sway", "Surge", "Heave"];
 
   const FONT_MONO = "'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace";
@@ -318,6 +324,7 @@
       const cx0 = padL + plotW * 0.5;
       const cy0 = padT + plotH * 0.5;
       const px = (x) => cx0 + x * scale;
+      const pxData = (x) => px(LR_X_SIGN * x);
       const py = (y) => cy0 - y * scale;
 
       const boxX = px(-240);
@@ -395,7 +402,8 @@
       const plateCops = summary && summary.plate_cops_mm ? summary.plate_cops_mm : [null, null];
 
       for (let i = 0; i < centers.length; i++) {
-        const pcx = centers[i][0];
+        const dispIdx = SWAP_LR_GUI ? (1 - i) : i; // 0 = red right (+x), 1 = blue left (-x)
+        const pcx = LR_X_SIGN * centers[i][0];
         const pcy = centers[i][1];
         const loaded = plateCops[i] != null;
         const rx = px(pcx - half);
@@ -403,7 +411,7 @@
         const rw = side * scale;
         const rh = side * scale;
 
-        if (i === 0) {
+        if (dispIdx === 0) {
           ctx.fillStyle = loaded ? "rgba(231, 76, 60, 0.14)" : "rgba(231, 76, 60, 0.05)";
           ctx.strokeStyle = loaded ? "rgba(239, 68, 68, 0.72)" : "rgba(148, 163, 184, 0.42)";
         } else {
@@ -418,7 +426,7 @@
         ctx.font = "600 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "bottom";
-        ctx.fillText(names[i] || (i === 0 ? "right" : "left"), px(pcx), ry - 3);
+        ctx.fillText(names[dispIdx] || (dispIdx === 0 ? "right" : "left"), px(pcx), ry - 3);
       }
 
       if (summary && summary.has_data) {
@@ -435,7 +443,7 @@
             const x = tx[i];
             const y = ty[i];
             if (isFiniteNum(x) && isFiniteNum(y)) {
-              const sx = px(x);
+              const sx = pxData(x);
               const sy = py(y);
               if (!pen) {
                 ctx.moveTo(sx, sy);
@@ -459,7 +467,7 @@
           const rPx = radMm * scale;
           ctx.save();
           ctx.beginPath();
-          ctx.arc(px(rCenter[0]), py(rCenter[1]), rPx, 0, Math.PI * 2);
+          ctx.arc(pxData(rCenter[0]), py(rCenter[1]), rPx, 0, Math.PI * 2);
           ctx.fillStyle = "rgba(16, 185, 129, 0.06)";
           ctx.fill();
           ctx.setLineDash([5, 4]);
@@ -475,7 +483,7 @@
           const sdMm = isFiniteNum(summary.cop_sd) ? Math.max(summary.cop_sd, 0.1) : 0.1;
           const sdPx = sdMm * scale;
           ctx.beginPath();
-          ctx.arc(px(copNow[0]), py(copNow[1]), sdPx, 0, Math.PI * 2);
+          ctx.arc(pxData(copNow[0]), py(copNow[1]), sdPx, 0, Math.PI * 2);
           ctx.fillStyle = "rgba(168, 85, 247, 0.22)";
           ctx.fill();
           ctx.strokeStyle = "rgba(192, 132, 252, 0.65)";
@@ -485,7 +493,7 @@
 
         // Speedgoat centre '+'
         if (isFiniteNum(ctrMm[0]) && isFiniteNum(ctrMm[1])) {
-          const sx = px(ctrMm[0]);
+          const sx = pxData(ctrMm[0]);
           const sy = py(ctrMm[1]);
           ctx.strokeStyle = "#e2e8f0";
           ctx.lineWidth = 2;
@@ -499,16 +507,17 @@
 
         // Measured baseline CoP green star
         if (baseMm && isFiniteNum(baseMm[0]) && isFiniteNum(baseMm[1])) {
-          drawStar(ctx, px(baseMm[0]), py(baseMm[1]), 5, 7.5, 3.4, "#10b981", "#052e16");
+          drawStar(ctx, pxData(baseMm[0]), py(baseMm[1]), 5, 7.5, 3.4, "#10b981", "#052e16");
         }
 
         // Per-plate CoP 'x' markers
         for (let i = 0; i < plateCops.length; i++) {
           const pc = plateCops[i];
           if (pc && isFiniteNum(pc[0]) && isFiniteNum(pc[1])) {
-            const sx = px(pc[0]);
+            const dispIdx = SWAP_LR_GUI ? (1 - i) : i;
+            const sx = pxData(pc[0]);
             const sy = py(pc[1]);
-            ctx.strokeStyle = i === 0 ? "#fca5a5" : "#93c5fd";
+            ctx.strokeStyle = dispIdx === 0 ? "#fca5a5" : "#93c5fd";
             ctx.lineWidth = 1.8;
             ctx.beginPath();
             ctx.moveTo(sx - 4.5, sy - 4.5);
@@ -521,7 +530,7 @@
 
         // Combined CoP current red dot
         if (copNow && isFiniteNum(copNow[0]) && isFiniteNum(copNow[1])) {
-          const sx = px(copNow[0]);
+          const sx = pxData(copNow[0]);
           const sy = py(copNow[1]);
           ctx.beginPath();
           ctx.arc(sx, sy, 5.2, 0, Math.PI * 2);
@@ -1099,17 +1108,18 @@
 
       const lines = [];
       for (let i = 0; i < 2; i++) {
-        const p = f.plates ? f.plates[i] : null;
+        const srcIdx = SWAP_LR_GUI ? (1 - i) : i;
+        const p = f.plates ? f.plates[srcIdx] : null;
         const a = this.arrows[i];
         this.plates[i].material.color.setHex(G.colors[i][p && p.loaded ? 1 : 0]);
         const F = p && p.F;
         const n = F ? Math.hypot(F[0], F[1], F[2]) : 0;
         if (p && p.loaded && p.cop && n > 1e-3) {
           a.visible = true;
-          a.position.set(p.cop[0] / 1000, p.cop[1] / 1000, G.plate_t);
+          a.position.set((LR_X_SIGN * p.cop[0]) / 1000, p.cop[1] / 1000, G.plate_t);
           const L = Math.max(Math.min(n * G.arrow_m_per_n, G.arrow_max), 0.09);
           const sl = L - 0.08;
-          this._dir.set(F[0] / n, F[1] / n, F[2] / n);
+          this._dir.set((LR_X_SIGN * F[0]) / n, F[1] / n, F[2] / n);
           a.quaternion.setFromUnitVectors(this._zAxis, this._dir);
           // shaftGeo was rotated X by +pi/2 so its length axis (local Y before rotate) maps to Z;
           // scaling Z scales its length after BufferGeometry.rotateX(pi/2). Wait: scene3d.py sets
@@ -1122,10 +1132,10 @@
           a.visible = false;
         }
         const fTxt = F
-          ? "F " + F.map((v) => v.toFixed(0).padStart(5)).join("") + " N"
+          ? "F " + [LR_X_SIGN * F[0], F[1], F[2]].map((v) => v.toFixed(0).padStart(5)).join("") + " N"
           : "no force";
         const cTxt = p && p.cop
-          ? "  CoP " + p.cop.map((v) => v.toFixed(0).padStart(4)).join("") + " mm"
+          ? "  CoP " + [LR_X_SIGN * p.cop[0], p.cop[1]].map((v) => v.toFixed(0).padStart(4)).join("") + " mm"
           : "";
         lines.push((i === 0 ? "R " : "L ") + fTxt + cTxt);
       }
@@ -1155,14 +1165,17 @@
   const copPlot = new CoPPlot(document.getElementById("cv-cop"));
   const scene3d = new HexapodScene3D(dom.sceneWrap, dom.sceneHud, dom.sceneKey);
 
+  const _kR = (base) => base + (SWAP_LR_GUI ? "_l" : "_r");
+  const _kL = (base) => base + (SWAP_LR_GUI ? "_r" : "_l");
+
   const charts = {
     fz: new TimeSeriesChart(document.getElementById("cv-fz"), {
       mode: "force_ylim",
       defaultYLim: DEFAULT_GEOMETRY.force_ylim.fz,
       showXAxis: false,
       series: [
-        { key: "fz_r", color: "#3b9eff", width: 1.3 },
-        { key: "fz_l", color: "#3b9eff", dash: [5, 3], width: 1.3 },
+        { key: _kR("fz"), color: "#3b9eff", width: 1.3 },
+        { key: _kL("fz"), color: "#3b9eff", dash: [5, 3], width: 1.3 },
         { key: "fz_sum", color: "#f1f5f9", width: 1.8 },
       ],
     }),
@@ -1171,10 +1184,10 @@
       defaultYLim: DEFAULT_GEOMETRY.force_ylim.fxy,
       showXAxis: false,
       series: [
-        { key: "fx_r", color: "#f25c54", width: 1.25 },
-        { key: "fx_l", color: "#f25c54", dash: [5, 3], width: 1.25 },
-        { key: "fy_r", color: "#2ecc71", width: 1.25 },
-        { key: "fy_l", color: "#2ecc71", dash: [5, 3], width: 1.25 },
+        { key: _kR("fx"), color: "#f25c54", width: 1.25 },
+        { key: _kL("fx"), color: "#f25c54", dash: [5, 3], width: 1.25 },
+        { key: _kR("fy"), color: "#2ecc71", width: 1.25 },
+        { key: _kL("fy"), color: "#2ecc71", dash: [5, 3], width: 1.25 },
       ],
     }),
     mom: new TimeSeriesChart(document.getElementById("cv-mom"), {
@@ -1182,12 +1195,12 @@
       defaultYLim: DEFAULT_GEOMETRY.force_ylim.mom,
       showXAxis: true,
       series: [
-        { key: "mx_r", color: "#f59e0b", width: 1.2 },
-        { key: "mx_l", color: "#f59e0b", dash: [5, 3], width: 1.2 },
-        { key: "my_r", color: "#a855f7", width: 1.2 },
-        { key: "my_l", color: "#a855f7", dash: [5, 3], width: 1.2 },
-        { key: "mz_r", color: "#14b8a6", width: 1.2 },
-        { key: "mz_l", color: "#14b8a6", dash: [5, 3], width: 1.2 },
+        { key: _kR("mx"), color: "#f59e0b", width: 1.2 },
+        { key: _kL("mx"), color: "#f59e0b", dash: [5, 3], width: 1.2 },
+        { key: _kR("my"), color: "#a855f7", width: 1.2 },
+        { key: _kL("my"), color: "#a855f7", dash: [5, 3], width: 1.2 },
+        { key: _kR("mz"), color: "#14b8a6", width: 1.2 },
+        { key: _kL("mz"), color: "#14b8a6", dash: [5, 3], width: 1.2 },
       ],
     }),
     state: new TimeSeriesChart(document.getElementById("cv-state"), {
@@ -2448,7 +2461,7 @@
     setTextIfChanged(dom.valTrial, (summary.trial || 0) + "/" + (summary.n_trials || 0));
     setTextIfChanged(dom.valFz, isFiniteNum(summary.fz_total_N) ? summary.fz_total_N.toFixed(0) + " N" : "--- N");
     if (summary.cop_now_mm && isFiniteNum(summary.cop_now_mm[0]) && isFiniteNum(summary.cop_now_mm[1])) {
-      setTextIfChanged(dom.valCop, fmtSigned(summary.cop_now_mm[0], 0) + "," + fmtSigned(summary.cop_now_mm[1], 0) + " mm");
+      setTextIfChanged(dom.valCop, fmtSigned(LR_X_SIGN * summary.cop_now_mm[0], 0) + "," + fmtSigned(summary.cop_now_mm[1], 0) + " mm");
     } else {
       setTextIfChanged(dom.valCop, "--");
     }
@@ -2485,8 +2498,8 @@
     );
 
     if (history) {
-      const fzR = lastValid(history.fz_r);
-      const fzL = lastValid(history.fz_l);
+      const fzR = lastValid(history[_kR("fz")]);
+      const fzL = lastValid(history[_kL("fz")]);
       const fzSum = lastValid(history.fz_sum);
       if (isFiniteNum(fzSum)) {
         setTextIfChanged(
