@@ -3,11 +3,11 @@
 Single SharedMemory segment with cache-line-aligned regions and seqlock (even/odd uint64)
 snapshots so the 1 kHz IO worker and 100 Hz relay worker never block on OS locks:
 
-  [0..63]      Header + control block (UI -> workers: start_flag, stop flags, n_trials)
-  [64..511]    Latest state slot (IO -> relay & UI, seqlock-protected)
-  [512..1279]  Latest relay slot (relay -> UI & scene3d, seqlock-protected)
-  [1280..1343] Ring buffer write counter (uint64)
-  [1344..end]  State ring buffer: (ring_capacity, 39) float64
+  [0..127]     Header + control block (UI -> workers: start_code, stop flags, n_trials, home_xyz_mm)
+  [128..575]   Latest state slot (IO -> relay & UI, seqlock-protected)
+  [576..1343]  Latest relay slot (relay -> UI & scene3d, seqlock-protected)
+  [1344..1407] Ring buffer write counter (uint64)
+  [1408..end]  State ring buffer: (ring_capacity, 39) float64
 """
 from __future__ import annotations
 
@@ -51,6 +51,8 @@ LIFT_REQ_OFF = 44  # uint32 (<I): incremented by UI/Session to smoothly lift bac
 LIFT_ACK_OFF = 48  # uint32 (<I): set to lift_req by relay_worker once at home or cancelled
 CANCEL_TRANSITION_OFF = 52  # uint32 (<I): incremented by Stop to abort an active lower/lift transition safely
 PLATFORM_MODE_OFF = 56  # uint32 (<I): 0=INIT, 1=READY, 2=KNEELING, 3=KNELT, 4=LIFTING, 5=HELD
+HOME_XYZ_OFF = 64  # 3 doubles (<3d): home_sway, home_surge, home_heave (mm)
+HOME_XYZ_STRUCT = struct.Struct("<3d")
 
 PLATFORM_MODE_INIT = 0
 PLATFORM_MODE_READY = 1
@@ -69,22 +71,22 @@ PLATFORM_MODE_NAMES: dict[int, str] = {
 }
 PLATFORM_MODE_CODES: dict[str, int] = {v: k for k, v in PLATFORM_MODE_NAMES.items()}
 
-STATE_SEQ_OFF = 64
-STATE_RAW_OFF = 72
-STATE_RAW_END = STATE_RAW_OFF + PKT_SIZE  # 384
-STATE_META_OFF = STATE_RAW_END  # 384
+STATE_SEQ_OFF = 128
+STATE_RAW_OFF = 136
+STATE_RAW_END = STATE_RAW_OFF + PKT_SIZE  # 448
+STATE_META_OFF = STATE_RAW_END  # 448
 STATE_META_STRUCT = struct.Struct("<dQQQddQQB")  # host_mono_s, received, lost, bad, rate_hz, max_gap_ms, seq_gaps, cmd_sent, io_alive
-STATE_META_END = STATE_META_OFF + STATE_META_STRUCT.size  # 449 <= 512
+STATE_META_END = STATE_META_OFF + STATE_META_STRUCT.size  # 513 <= 576
 
-RELAY_SEQ_OFF = 512
-RELAY_PAYLOAD_OFF = 520
+RELAY_SEQ_OFF = 576
+RELAY_PAYLOAD_OFF = 584
 RELAY_STRUCT = struct.Struct("<3d3d3d3dqddiIIBBBx256s256s")
-RELAY_PAYLOAD_END = RELAY_PAYLOAD_OFF + RELAY_STRUCT.size  # 1168 <= 1280
+RELAY_PAYLOAD_END = RELAY_PAYLOAD_OFF + RELAY_STRUCT.size  # 1232 <= 1344
 
-RING_WRITTEN_OFF = 1280
-RING_DATA_OFF = 1344
+RING_WRITTEN_OFF = 1344
+RING_DATA_OFF = 1408
 
-assert PLATFORM_MODE_OFF + 4 <= STATE_SEQ_OFF
+assert HOME_XYZ_OFF + HOME_XYZ_STRUCT.size <= STATE_SEQ_OFF
 assert STATE_META_END <= RELAY_SEQ_OFF
 assert RELAY_PAYLOAD_END <= RING_WRITTEN_OFF
 assert RING_DATA_OFF % 64 == 0
@@ -263,12 +265,33 @@ class ShmBus:
     # --- Control block (UI -> workers) ---
 
     @property
+    def start_code(self) -> int:
+        v = int(self._shm.buf[START_FLAG_OFF])
+        return 2 if v == 2 else (1 if v else 0)
+
+    @start_code.setter
+    def start_code(self, value: int) -> None:
+        v = int(value)
+        self._shm.buf[START_FLAG_OFF] = 2 if v == 2 else (1 if v else 0)
+
+    @property
     def start_flag(self) -> bool:
-        return bool(self._shm.buf[START_FLAG_OFF])
+        return self.start_code != 0
 
     @start_flag.setter
     def start_flag(self, value: bool) -> None:
-        self._shm.buf[START_FLAG_OFF] = 1 if value else 0
+        self.start_code = 1 if value else 0
+
+    @property
+    def home_xyz_mm(self) -> tuple[float, float, float]:
+        return HOME_XYZ_STRUCT.unpack_from(self._shm.buf, HOME_XYZ_OFF)
+
+    @home_xyz_mm.setter
+    def home_xyz_mm(self, value) -> None:
+        h = tuple(float(v) for v in value)
+        if len(h) != 3:
+            raise ValueError(f"home_xyz_mm must have 3 elements [sway, surge, heave], got {value!r}")
+        HOME_XYZ_STRUCT.pack_into(self._shm.buf, HOME_XYZ_OFF, h[0], h[1], h[2])
 
     @property
     def cmd_stop(self) -> bool:
@@ -831,6 +854,14 @@ class ShmPoseView:
         return self._bus.platform_mode
 
     @property
+    def home_xyz_mm(self) -> tuple[float, float, float]:
+        return self._bus.home_xyz_mm
+
+    @home_xyz_mm.setter
+    def home_xyz_mm(self, value) -> None:
+        self._bus.home_xyz_mm = value
+
+    @property
     def alive(self) -> bool:
         snap = self.snapshot()
         return False if snap is None else snap["relay_alive"]
@@ -843,12 +874,28 @@ class ShmCommanderView:
         self._bus = bus
 
     @property
+    def start_code(self) -> int:
+        return self._bus.start_code
+
+    @start_code.setter
+    def start_code(self, value: int) -> None:
+        self._bus.start_code = int(value)
+
+    @property
     def start_flag(self) -> bool:
         return self._bus.start_flag
 
     @start_flag.setter
     def start_flag(self, value: bool) -> None:
         self._bus.start_flag = bool(value)
+
+    @property
+    def home_xyz_mm(self) -> tuple[float, float, float]:
+        return self._bus.home_xyz_mm
+
+    @home_xyz_mm.setter
+    def home_xyz_mm(self, value) -> None:
+        self._bus.home_xyz_mm = value
 
     @property
     def running(self) -> bool:

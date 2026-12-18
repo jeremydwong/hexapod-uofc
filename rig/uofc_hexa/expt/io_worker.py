@@ -81,20 +81,22 @@ def _commander_loop(
             row = 0
             reset_ticks = 3  # 30 ms of n_trials=0 forces host_rx.m to zero its table even if n is unchanged
 
-    def _send_one(start_flag: bool) -> None:
+    def _send_one(start_code: int) -> None:
         nonlocal seq, row, reset_ticks
-        if not start_flag:
+        sc = 2 if int(start_code) == 2 else (1 if int(start_code) else 0)
+        if sc == 0:
             _poll_trial_reload()
-        if start_flag:
-            data = command.pack(seq, True, n_trials)
+        home = bus.home_xyz_mm
+        if sc != 0:
+            data = command.pack(seq, sc, n_trials, home=home)
         elif reset_ticks > 0:
             reset_ticks -= 1
-            data = command.pack(seq, False, 0)
+            data = command.pack(seq, 0, 0, home=home)
         elif n_trials > 0:
-            data = command.pack(seq, False, n_trials, row + 1, cur_trials[row])
+            data = command.pack(seq, 0, n_trials, row + 1, cur_trials[row], home=home)
             row = (row + 1) % n_trials
         else:
-            data = command.pack(seq, False, 0)
+            data = command.pack(seq, 0, 0, home=home)
         try:
             sock.sendto(data, addr)
             seq += 1
@@ -115,14 +117,14 @@ def _commander_loop(
     try:
         # Active phase
         while not bus.cmd_stop and not abort_event.is_set():
-            _send_one(bus.start_flag)
+            _send_one(bus.start_code)
             _pace()
 
         # Safe shutdown phase: force start=0 and hold heartbeat until Speedgoat is idle/done/fault
         stop_t0 = time.perf_counter()
         settled_at: float | None = None
         while not abort_event.is_set():
-            _send_one(False)
+            _send_one(0)
             sg_st = shared["last_sg_state"]
             now = time.perf_counter()
             if sg_st is None:
@@ -154,9 +156,12 @@ def run_io_worker(
     rt_info_path: str | None = None,
     disable_gc: bool = True,
     trial_queue: Any = None,
+    home_xyz_mm: tuple[float, float, float] | list[float] | None = None,
 ) -> None:
     """Target function for the isolated IO process (safe under multiprocessing 'spawn')."""
     bus = ShmBus.attach(shm_name, ring_capacity=ring_capacity)
+    if home_xyz_mm is not None:
+        bus.home_xyz_mm = home_xyz_mm
     rx_sock: socket.socket | None = None
     writer: BinaryStreamWriter | None = None
     cmd_thread: threading.Thread | None = None
@@ -362,6 +367,7 @@ def start_io_worker(
     rt_info_path: str | Path | None = None,
     disable_gc: bool = True,
     trial_queue: Any = None,
+    home_xyz_mm: tuple[float, float, float] | list[float] | None = None,
 ) -> mp.Process:
     """Spawn the isolated IO worker process using the cross-platform 'spawn' context."""
     ctx = mp.get_context("spawn")
@@ -382,6 +388,7 @@ def start_io_worker(
             "rt_info_path": None if rt_info_path is None else str(rt_info_path),
             "disable_gc": bool(disable_gc),
             "trial_queue": trial_queue,
+            "home_xyz_mm": None if home_xyz_mm is None else tuple(float(v) for v in home_xyz_mm),
         },
     )
     proc.start()
@@ -395,7 +402,7 @@ def stop_io_worker(
     join_timeout_s: float = 5.0,
 ) -> None:
     """Graceful two-phase shutdown: stop commander safely until Speedgoat idles, then stop receiver."""
-    bus.start_flag = False
+    bus.start_code = 0
     bus.cmd_stop = True
 
     t0 = time.perf_counter()

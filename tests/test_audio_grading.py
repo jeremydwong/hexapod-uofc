@@ -612,6 +612,58 @@ class TestPostTrialGrading(unittest.TestCase):
         self.assertAlmostEqual(summ["sum_return_time_s"], r_small["t_settle_s"] + r_tall["t_settle_s"], delta=0.02)
         self.assertEqual(summ["mean_score"], float(r_small["score"]))
 
+    def test_stationkeep_wait_cop_exit_grading_without_return(self):
+        """Stationkeep trials exit WAIT_COP straight into Trial k+1 S_PRE_COP (no S_RETURN) and grade identically."""
+        from uofc_hexa.expt.fsm import S_PRE_COP
+
+        # Build a return_always segment, then replace S_RETURN samples with Trial 2 S_PRE_COP + huge CoP jump
+        seg_ret, arr_t, ret_t = _make_trial_seg(
+            onset_t=10.0, move_s=0.4, wait_s=1.4, return_s=0.5,
+            peak_ap_mm=22.0, return_artifact_mm=160.0,
+        )
+        seg_sk = seg_ret.copy()
+        after_mask = seg_sk[:, _COL["t"]] >= ret_t - 1e-9
+        seg_sk[after_mask, _COL["state"]] = float(S_PRE_COP)
+        seg_sk[after_mask, _COL["trial"]] = 2.0
+
+        # Auto-detected markers match return_always identically (both trial_num=None and trial_num=1!)
+        m_auto = grading.find_trial_markers(seg_sk, trial_num=None, onset_sg_t=10.0)
+        m_tr1 = grading.find_trial_markers(seg_sk, trial_num=1)
+        for m in (m_auto, m_tr1):
+            self.assertAlmostEqual(m["onset_sg_t"], 10.0, delta=0.002)
+            self.assertAlmostEqual(m["arrival_sg_t"], arr_t, delta=0.002)
+            self.assertAlmostEqual(m["return_sg_t"], ret_t, delta=0.002)
+            self.assertFalse(m["timed_out"])
+            self.assertFalse(m["cut_short"])
+
+        # Grades identically to return_always and excludes Trial 2's 160 mm artifact!
+        g_ret = grading.grade_trial_response(seg_ret, 10.0, trial_num=1, trial_spec={"axis": "surge", "distance_mm": 60.0})
+        g_sk = grading.grade_trial_response(seg_sk, 10.0, trial_num=1, trial_spec={"axis": "surge", "distance_mm": 60.0})
+        self.assertEqual(g_sk["grade"], g_ret["grade"])
+        self.assertEqual(g_sk["score"], g_ret["score"])
+        self.assertAlmostEqual(g_sk["peak_cop_excursion_mm"], 22.0, delta=1.0)
+        self.assertAlmostEqual(g_sk["t_settle_s"], g_ret["t_settle_s"], delta=0.005)
+
+        # Stationkeep timeout (stable_s < stable_need at WAIT_COP exit into Trial 2 S_PRE_COP) -> Fair
+        seg_to, _, ret_to = _make_trial_seg(
+            onset_t=10.0, move_s=0.4, wait_s=2.0, return_s=0.4,
+            peak_ap_mm=10.0, timed_out=True, stable_need=1.0,
+        )
+        after_to = seg_to[:, _COL["t"]] >= ret_to - 1e-9
+        seg_to[after_to, _COL["state"]] = float(S_PRE_COP)
+        seg_to[after_to, _COL["trial"]] = 2.0
+        g_to = grading.grade_trial_response(seg_to, 10.0, trial_num=1, trial_spec={"axis": "surge", "distance_mm": 50.0})
+        self.assertTrue(g_to["timed_out"])
+        self.assertEqual(g_to["grade"], "Fair")
+
+        # Verify TrialCueScheduler flushes droppable grade speech on S_HOMED entry before Beep 1
+        flushed = []
+        sched = audio.TrialCueScheduler(enabled=True, play_beep_fn=lambda f, d: None)
+        orig_flush = sched._audio_queue.flush_droppable
+        sched._audio_queue.flush_droppable = lambda: (flushed.append(True), orig_flush())[1]
+        sched.on_state(S_HOMED, trial_idx=2, t_state=0.01, sg_t=12.01, trial_spec={"beeps": 1, "random_s": 1.0})
+        self.assertEqual(len(flushed), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

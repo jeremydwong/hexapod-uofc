@@ -138,64 +138,103 @@ def find_trial_markers(
         "cut_short": False,
         "stable_need_s": None,
     }
-    arr = np.asarray(seg, dtype=float)
-    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= _STABLE_NEED_COL:
+    arr_full = np.asarray(seg, dtype=float)
+    if arr_full.ndim != 2 or arr_full.shape[0] == 0 or arr_full.shape[1] <= _STABLE_NEED_COL:
         return out
 
-    states = np.rint(arr[:, _STATE_COL]).astype(int)
-    if not bool(np.any(states != 0)):
+    states_full = np.rint(arr_full[:, _STATE_COL]).astype(int)
+    if not bool(np.any(states_full != 0)):
         return out
 
-    t_all = arr[:, _T_COL]
-    if trial_num is not None:
-        tr_mask = np.rint(arr[:, _TRIAL_COL]).astype(int) == int(trial_num)
-        if bool(np.any(tr_mask)):
-            arr = arr[tr_mask]
-            states = states[tr_mask]
-            t_all = t_all[tr_mask]
+    t_full = arr_full[:, _T_COL]
+    trials_full = np.rint(arr_full[:, _TRIAL_COL]).astype(int)
+    has_trials = bool(np.any(trials_full > 0))
+
+    tr_mask = None
+    if trial_num is not None and has_trials:
+        cand = trials_full == int(trial_num)
+        if bool(np.any(cand)):
+            tr_mask = cand
 
     if out["onset_sg_t"] is None:
-        idx_move = np.flatnonzero(states == S_MOVETGT)
+        move_mask = states_full == S_MOVETGT
+        if tr_mask is not None:
+            move_mask = move_mask & tr_mask
+        idx_move = np.flatnonzero(move_mask)
         if len(idx_move):
-            out["onset_sg_t"] = float(t_all[int(idx_move[0])])
+            out["onset_sg_t"] = float(t_full[int(idx_move[0])])
 
     onset = out["onset_sg_t"]
     if onset is None:
         return out
 
-    # HOMED samples immediately preceding onset
-    homed_pre = np.flatnonzero((states == S_HOMED) & (t_all < onset))
-    if len(homed_pre):
-        out["homed_start_sg_t"] = float(t_all[int(homed_pre[0])])
-
-    post_idx = np.flatnonzero(t_all >= onset - 1e-9)
-    if not len(post_idx):
+    # Locate onset in the unfiltered segment so stationkeep trials (where trial increments
+    # immediately on WAIT_COP exit with no S_RETURN) still see the exact exit timestamp.
+    onset_cand = t_full >= (onset - 1e-9)
+    if tr_mask is not None:
+        onset_cand_tr = onset_cand & tr_mask
+        if bool(np.any(onset_cand_tr)):
+            onset_cand = onset_cand_tr
+    onset_indices = np.flatnonzero(onset_cand)
+    if not len(onset_indices):
         return out
-    p_states = states[post_idx]
-    p_t = t_all[post_idx]
+    active_start = np.flatnonzero(onset_cand & ((states_full == S_MOVETGT) | (states_full == S_WAIT_COP)))
+    onset_idx = int(active_start[0]) if len(active_start) else int(onset_indices[0])
 
-    arr_i = np.flatnonzero(p_states == S_WAIT_COP)
+    onset_trial: int | None = None
+    if trial_num is not None and tr_mask is not None:
+        onset_trial = int(trial_num)
+    elif has_trials and int(trials_full[onset_idx]) > 0:
+        onset_trial = int(trials_full[onset_idx])
+
+    # HOMED samples immediately preceding onset (for this trial when trial numbers are populated)
+    homed_mask = (states_full == S_HOMED) & (t_full < onset)
+    if onset_trial is not None:
+        homed_tr = homed_mask & (trials_full == onset_trial)
+        if bool(np.any(homed_tr)):
+            homed_mask = homed_tr
+    homed_pre = np.flatnonzero(homed_mask)
+    if len(homed_pre):
+        out["homed_start_sg_t"] = float(t_full[int(homed_pre[0])])
+
+    pf_states = states_full[onset_idx:]
+    pf_t = t_full[onset_idx:]
+    pf_trials = trials_full[onset_idx:]
+
+    in_active = (pf_states == S_MOVETGT) | (pf_states == S_WAIT_COP)
+    if onset_trial is not None:
+        in_active = in_active & (pf_trials == onset_trial)
+
+    exit_i = np.flatnonzero(~in_active)
+    end_pos = int(exit_i[0]) if len(exit_i) else len(pf_states)
+
+    active_states = pf_states[:end_pos]
+    arr_i = np.flatnonzero(active_states == S_WAIT_COP)
     if len(arr_i):
-        out["arrival_sg_t"] = float(p_t[int(arr_i[0])])
+        out["arrival_sg_t"] = float(pf_t[int(arr_i[0])])
 
-    ret_i = np.flatnonzero(p_states == S_RETURN)
-    if len(ret_i):
-        ret_pos = int(ret_i[0])
-        out["return_sg_t"] = float(p_t[ret_pos])
-        # Inspect last WAIT_COP sample before RETURN to detect timeout (stable_s < stable_need)
-        pre_ret_wait = arr_i[arr_i < ret_pos]
-        if len(pre_ret_wait):
-            last_wait_row = int(post_idx[int(pre_ret_wait[-1])])
-            stable_s = float(arr[last_wait_row, _STABLE_S_COL])
-            stable_need = float(arr[last_wait_row, _STABLE_NEED_COL])
-            if math.isfinite(stable_need) and stable_need > 0.0:
-                out["stable_need_s"] = stable_need
-                if math.isfinite(stable_s) and stable_s < (stable_need - 1e-3):
-                    out["timed_out"] = True
+    if len(exit_i):
+        exit_pos = int(exit_i[0])
+        exit_state = int(pf_states[exit_pos])
+        exit_trial = int(pf_trials[exit_pos])
+        same_trial_abort = (
+            exit_state in (S_FAULT, S_IDLE)
+            and (onset_trial is None or exit_trial == onset_trial or exit_state == S_FAULT)
+        )
+        if same_trial_abort:
+            out["cut_short"] = True
+        else:
+            out["return_sg_t"] = float(pf_t[exit_pos])
+            # Inspect last WAIT_COP sample before exit to detect timeout (stable_s < stable_need)
+            if len(arr_i):
+                last_wait_row = onset_idx + int(arr_i[-1])
+                stable_s = float(arr_full[last_wait_row, _STABLE_S_COL])
+                stable_need = float(arr_full[last_wait_row, _STABLE_NEED_COL])
+                if math.isfinite(stable_need) and stable_need > 0.0:
+                    out["stable_need_s"] = stable_need
+                    if math.isfinite(stable_s) and stable_s < (stable_need - 1e-3):
+                        out["timed_out"] = True
 
-    # Detect abrupt abort / Stop / FAULT before RETURN
-    end_pos = int(ret_i[0]) if len(ret_i) else len(p_states)
-    active_states = p_states[:end_pos]
     if bool(np.any((active_states == S_FAULT) | (active_states == S_IDLE))):
         out["cut_short"] = True
 
@@ -525,8 +564,10 @@ def grade_trial_response(
 
     post_mask = (dt >= 0.0) & (t_win <= (post_end_t + 1e-9))
     if has_states:
-        # Never let S_RETURN motion contaminate the response window
+        # Never let S_RETURN or next-trial post-exit samples contaminate the response window
         post_mask = post_mask & (states_win != S_RETURN)
+        if ret_t is not None and ret_t > onset:
+            post_mask = post_mask & (t_win < (ret_t - 1e-9))
 
     # Settling SD window: last 0.5 s of post window (e.g. [1.0, 1.5] s for 1.5 s fallback)
     post_dur = max(0.0, post_end_t - onset)

@@ -24,6 +24,7 @@
     protocols: [],
     subject: { name: "", height_cm: null, leg_length_cm: null },
     scope_catalog: [],
+    home_xyz_mm: [0.0, 0.0, 0.0],
     window_s: 20.0,
   };
 
@@ -1030,9 +1031,22 @@
         this._updateLegs();
       }
 
+      const home = (Array.isArray(f.home) && f.home.length >= 3)
+        ? f.home
+        : ((lastSummary && Array.isArray(lastSummary.home_xyz_mm) && lastSummary.home_xyz_mm.length >= 3)
+          ? lastSummary.home_xyz_mm
+          : ((Array.isArray(geom.home_xyz_mm) && geom.home_xyz_mm.length >= 3) ? geom.home_xyz_mm : [0, 0, 0]));
+      const h0 = isFiniteNum(home[0]) ? home[0] : 0;
+      const h1 = isFiniteNum(home[1]) ? home[1] : 0;
+      const h2 = isFiniteNum(home[2]) ? home[2] : 0;
+
       if (f.sp && f.sp.length >= 3) {
         this.ghost.visible = true;
-        this.ghost.position.set(f.sp[0] / 1000, f.sp[1] / 1000, G.top_z0 + f.sp[2] / 1000 + 0.003);
+        this.ghost.position.set(
+          (f.sp[0] + h0) / 1000,
+          (f.sp[1] + h1) / 1000,
+          G.top_z0 + (f.sp[2] + h2) / 1000 + 0.003
+        );
       } else {
         this.ghost.visible = false;
       }
@@ -1692,13 +1706,17 @@
       geom.protocol_path = summary.protocol_path;
       populateProtocolSelect(geom.protocols, geom.protocol_path);
     }
+    if (Array.isArray(summary.home_xyz_mm) && summary.home_xyz_mm.length === 3) {
+      geom.home_xyz_mm = summary.home_xyz_mm;
+    }
     const pm = String(summary.platform_mode || "ready");
     const pmLocked = pm === "kneeling" || pm === "knelt" || pm === "lifting" || pm === "held";
+    const pmLoadLocked = pm === "kneeling" || pm === "lifting" || pm === "held";
     const pmTransitioning = pm === "kneeling" || pm === "lifting";
 
     if (geom.controls_enabled) {
       const canLoad = Boolean(
-        summary.can_load_protocol && !summary.running && !summary.cop_measuring && !pmLocked && !protocolBrowsePending
+        summary.can_load_protocol && !summary.running && !summary.cop_measuring && !pmLoadLocked && !protocolBrowsePending
       );
       if (dom.selectProtocol) dom.selectProtocol.disabled = !canLoad;
       if (dom.btnBrowseProto) dom.btnBrowseProto.disabled = !canLoad;

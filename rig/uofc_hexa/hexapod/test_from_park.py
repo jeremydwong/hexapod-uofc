@@ -137,15 +137,20 @@ def check_axis_limits(waypoints):
     return bad
 
 
-def precheck_path(device, waypoints):
+def precheck_path(device, waypoints, origin=None):
     """Send every point of the test path, PAUSED, before anything moves. Returns rejected poses.
 
     FullMatch makes the SDK reject unreachable poses, so a rejection here means the run would
-    fail mid-motion. Ends with a paused setpoint at home; the lift then streams from the parked
-    pose, so nothing jumps when motion starts.
+    fail mid-motion. Starts from `origin` (default home `(0, 0, 0)`) and ends with a paused
+    setpoint at `origin`; the lift then streams from the parked pose, so nothing jumps when
+    motion starts.
     """
-    rejected, last = [], np.zeros(3)
+    origin_xyz = np.zeros(3, dtype=float) if origin is None else np.asarray(origin, dtype=float).copy()
+    if origin_xyz.shape != (3,):
+        raise ValueError(f"origin must be a 3-element [sway, surge, heave] mm vector, got {origin!r}")
+    rejected, last = [], origin_xyz.copy()
     for name, target in waypoints:
+        target = np.asarray(target, dtype=float)
         steps = max(1, int(np.ceil(np.max(np.abs(target - last)) / PRECHECK_STEP_MM)))
         for u in np.linspace(0, 1, steps + 1):
             pose = last + (target - last) * u
@@ -154,7 +159,7 @@ def precheck_path(device, waypoints):
             except RuntimeError:
                 rejected.append((name, np.round(pose, 1)))
         last = target
-    device.send(np.zeros(3), pause=True)
+    device.send(origin_xyz, pause=True)
     return rejected
 
 
