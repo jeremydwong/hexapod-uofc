@@ -5,9 +5,13 @@ hexapod relay and AI 13-15 accelerometer channels), computes packet/command/read
 per-trial kinematics & soft-start checks, and (when AI 13-15 are live) surge inertial
 compensation, then writes:
   - Vector SVG figures (`01_session_overview.svg`, `02_trial_tracking.svg`,
-    `03_drops_and_timing.svg`, and `04_inertial_compensation.svg` when AI 13-15 are active)
+    `03_drops_and_timing.svg`, and `04_inertial_compensation.svg` when AI 13-15 are active,
+    `05_surge_pos_and_forces.svg` (position / Fy / Fx / absolute per-plate Fz on one shared X-axis),
+    and `06_calibration_and_deadweight.svg` when an unloaded `accel_cal*.json` is available)
   - A self-contained HTML report (`<session_stem>_report.html`) with embedded base64 figures
-    and interactive tables that opens directly in any browser.
+    and interactive tables that opens directly in any browser, ending with a Calibration &
+    Deadweight Validation Appendix (cal matrices, empty-plate tare, static vs. dynamic load mass,
+    friction cone bounds, filter properties, and data-driven next steps).
 
 Usage:
     uv run hexapod-expt-report path/to/session.npz
@@ -35,6 +39,11 @@ from uofc_hexa.expt import protocol, review, svg_utils
 # Bertec Custom 2030 force-plate gains (matching rig/speedgoat/expt_cal.m):
 # [Fx, Fy, Fz (N/V), Mx, My, Mz (N*m/V)]
 BERTEC_GAINS = np.array([500.0, 500.0, 1000.0, 150.0, 100.0, 75.0], dtype=np.float64)
+try:  # Same Fz sign convention as accel_cal.apply_plate_inertial_compensation
+    from uofc_hexa.expt.forces import FZ_SIGN as _FZ_SIGN
+except Exception:  # pragma: no cover - forces.py always ships with the package
+    _FZ_SIGN = 1.0
+G_MS2 = 9.80665
 
 
 def _smooth(x: np.ndarray, win: int = 21) -> np.ndarray:
@@ -836,7 +845,7 @@ def _plot_surge_pos_and_forces(res: dict[str, Any], out_svg: Path) -> Path | Non
     n = len(t_arr)
     pre_n, post_n = 200, 1100  # -200 .. +1100 ms at 1 kHz
     t_ep_ms = np.arange(-pre_n, post_n, dtype=np.float64)
-    step = 2  # 500 Hz display decimation keeps SVG crisp and lightweight
+    step = 3  # ~333 Hz display decimation (>> 20 Hz LP bandwidth) keeps the 4-row SVG crisp and lightweight
     t_plot = t_ep_ms[::step]
 
     sp_su = data[:, col["sp_surge"]].astype(np.float64)
@@ -857,6 +866,14 @@ def _plot_surge_pos_and_forces(res: dict[str, Any], out_svg: Path) -> Path | Non
         f_raw_lp = accel_cal._zero_phase_lowpass(f_raw, fs_hz=1000.0, cutoff_hz=20.0)
         f_comp_lp = accel_cal._zero_phase_lowpass(f_comp, fs_hz=1000.0, cutoff_hz=20.0)
         comp_label = f"Calibrated K_plate (20 Hz LP, amp lag {force_lag_ms:+d} ms)"
+        # Absolute per-plate vertical load (Total / Right / Left), raw vs. compensated, 20 Hz LP
+        fz_abs = {
+            "Total": (f_raw_lp[:, 2], f_comp_lp[:, 2]),
+            "Right": tuple(accel_cal._zero_phase_lowpass(cal_comp[k][:, 2], fs_hz=1000.0, cutoff_hz=20.0)
+                           for k in ("F_right_raw", "F_right_comp")),
+            "Left": tuple(accel_cal._zero_phase_lowpass(cal_comp[k][:, 2], fs_hz=1000.0, cutoff_hz=20.0)
+                          for k in ("F_left_raw", "F_left_comp")),
+        }
     else:
         inert = res.get("inertial") or {}
         comp = inert.get("comp") or {}
@@ -871,6 +888,14 @@ def _plot_surge_pos_and_forces(res: dict[str, Any], out_svg: Path) -> Path | Non
         f_raw_lp = np.column_stack([_smooth(f_raw[:, j], 15) for j in range(3)])
         f_comp_lp = np.column_stack([_smooth(f_comp[:, j], 15) for j in range(3)])
         comp_label = f"Empirical {ch_dom} early-fit"
+        # Empirical fallback only compensates Fy, so vertical "compensated" == raw (smoothed)
+        fz_r_sm = _smooth(res["F_r"][:, 2] * _FZ_SIGN, 15)
+        fz_l_sm = _smooth(res["F_l"][:, 2] * _FZ_SIGN, 15)
+        fz_abs = {
+            "Total": (f_raw_lp[:, 2], f_comp_lp[:, 2]),
+            "Right": (fz_r_sm, fz_r_sm),
+            "Left": (fz_l_sm, fz_l_sm),
+        }
 
     # Classify surge trials into unloaded (Fz < 100 N) vs loaded participant (Fz >= 100 N)
     valid_surges: list[tuple[dict[str, Any], float]] = []
@@ -897,17 +922,34 @@ def _plot_surge_pos_and_forces(res: dict[str, Any], out_svg: Path) -> Path | Non
         col_specs.append((f"{tag} Sign-Aligned Surge Average (N={len(grp)})", grp, True))
 
     n_cols = len(col_specs)
-    fig, axes = plt.subplots(3, n_cols, figsize=(7.2 * n_cols, 9.6), sharex=True, squeeze=False)
+    fig, axes = plt.subplots(4, n_cols, figsize=(7.2 * n_cols, 12.6), sharex=True, squeeze=False)
     fig.suptitle(
-        f"Time-Aligned Surges: Platform Position + Raw vs. Compensated Forces — {res['stem']}\n({comp_label})",
+        f"Time-Aligned Surges: Platform Position + Raw vs. Compensated Forces (Fy, Fx, Fz) — {res['stem']}\n({comp_label})",
         fontsize=12.2, fontweight="bold",
     )
 
     palette = ("#2563eb", "#ea580c", "#10b981", "#7c3aed")
+    fz_colors = {"Total": "#0f172a", "Right": "#dc2626", "Left": "#2563eb"}
     for c_i, (col_title, grp, is_avg) in enumerate(col_specs):
         ax_pos = axes[0, c_i]
         ax_fy = axes[1, c_i]
         ax_fxz = axes[2, c_i]
+        ax_fz = axes[3, c_i]
+
+        # Row 4: absolute vertical load Fz (Total / Right / Left), raw dashed vs. compensated solid.
+        # Individual columns show the first trial (exact load); average columns show the group mean.
+        fz_trials = grp if is_avg else grp[:1]
+        fz_tag = f"mean of N={len(fz_trials)}" if is_avg else f"T{fz_trials[0]['trial']}"
+        for plate, (fz_raw_arr, fz_cmp_arr) in fz_abs.items():
+            seg_raw = np.mean([fz_raw_arr[int(ti["onset_idx"]) - pre_n : int(ti["onset_idx"]) + post_n] for ti in fz_trials], axis=0)
+            seg_cmp = np.mean([fz_cmp_arr[int(ti["onset_idx"]) - pre_n : int(ti["onset_idx"]) + post_n] for ti in fz_trials], axis=0)
+            clr = fz_colors[plate]
+            ax_fz.plot(t_plot, seg_raw[::step], lw=0.9, ls="--", color=clr, alpha=0.5)
+            ax_fz.plot(t_plot, seg_cmp[::step], lw=1.6, color=clr,
+                       label=f"{plate} {float(np.median(seg_cmp)):.1f} N (p-p {float(np.ptp(seg_cmp)):.1f} N)")
+        ax_fz.plot([], [], lw=0.9, ls="--", color="#64748b", label="raw (dashed)")
+        ax_fz.set_title(f"Vertical Force Fz — Absolute Load per Plate ({fz_tag}; raw dashed vs. compensated solid)",
+                        fontsize=9.6, fontweight="bold")
 
         if not is_avg:
             rms_raw_list: list[float] = []
@@ -946,7 +988,7 @@ def _plot_surge_pos_and_forces(res: dict[str, Any], out_svg: Path) -> Path | Non
                     ax_fy.plot(t_plot, fy_i[::step], lw=1.0, ls=":", color="#0f766e", alpha=0.85,
                                label="Subtracted K·acc (T" + str(ti["trial"]) + ")")
 
-                # Row 3: Fx (ML shear) raw vs comp on first 2 surges + Fz delta on first surge
+                # Row 3: Fx (ML shear) raw vs comp on first 2 surges (vertical Fz has its own Row 4)
                 if k < 2:
                     fx_r = f_raw_lp[sl, 0] - float(np.median(f_raw_lp[oi - pre_n : oi, 0]))
                     fx_c = f_comp_lp[sl, 0] - float(np.median(f_comp_lp[oi - pre_n : oi, 0]))
@@ -954,18 +996,13 @@ def _plot_surge_pos_and_forces(res: dict[str, Any], out_svg: Path) -> Path | Non
                                 label="Raw Fx (dashed)" if k == 0 else None)
                     ax_fxz.plot(t_plot, fx_c[::step], lw=1.4, color=clr,
                                 label=f"Comp Fx T{ti['trial']}")
-                if k == 0:
-                    fz_r = f_raw_lp[sl, 2] - float(np.median(f_raw_lp[oi - pre_n : oi, 2]))
-                    fz_c = f_comp_lp[sl, 2] - float(np.median(f_comp_lp[oi - pre_n : oi, 2]))
-                    ax_fxz.plot(t_plot, fz_r[::step], lw=0.9, ls="--", color="#64748b", alpha=0.5, label="Raw ΔFz")
-                    ax_fxz.plot(t_plot, fz_c[::step], lw=1.2, color="#0f172a", alpha=0.85, label="Comp ΔFz")
 
             ax_pos.set_title(col_title + " — Position (dashed=cmd, solid=actual)", fontsize=9.8, fontweight="bold")
             ax_fy.set_title(
                 f"AP Shear Fy: Raw → Compensated (mean RMS {np.mean(rms_raw_list):.1f} → {np.mean(rms_cmp_list):.1f} N)",
                 fontsize=9.6, fontweight="bold",
             )
-            ax_fxz.set_title("ML Shear Fx & Vertical ΔFz: Raw (dashed) vs. Compensated (solid)", fontsize=9.6, fontweight="bold")
+            ax_fxz.set_title("ML Shear Fx: Raw (dashed) vs. Compensated (solid)", fontsize=9.6, fontweight="bold")
         else:
             # Sign-aligned average (flip negative surges so all surges point +)
             sp_mat, act_mat, fyr_mat, fyc_mat, fyi_mat, fxr_mat, fxc_mat = [], [], [], [], [], [], []
@@ -1006,18 +1043,591 @@ def _plot_surge_pos_and_forces(res: dict[str, Any], out_svg: Path) -> Path | Non
         for ax in (ax_pos, ax_fy, ax_fxz):
             ax.axvline(0.0, color="#0f172a", ls=":", lw=1.0, alpha=0.7)
             ax.axhline(0.0, color="#94a3b8", lw=0.7)
+        for ax in (ax_pos, ax_fy, ax_fxz, ax_fz):
             ax.set_xlim(-pre_n, post_n)
             ax.grid(True, alpha=0.3)
             ax.legend(loc="best", fontsize=7.6, ncol=2)
+        ax_fz.axvline(0.0, color="#0f172a", ls=":", lw=1.0, alpha=0.7)
         ax_pos.set_ylabel("Surge Position (mm)")
         ax_fy.set_ylabel("AP Force Fy (N)")
-        ax_fxz.set_ylabel("Fx / ΔFz (N)")
-        ax_fxz.set_xlabel("Time from Speedgoat perturbation onset (ms)")
+        ax_fxz.set_ylabel("ML Force Fx (N)")
+        ax_fz.set_ylabel("Vertical Force Fz (N)")
+        ax_fz.set_xlabel("Time from Speedgoat perturbation onset (ms)")
 
-    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
     saved, _ = svg_utils.save_svg(fig, out_svg)
     plt.close(fig)
     return saved
+
+
+# ── Calibration & Deadweight Validation (Appendix + Figure 6) ──────────────────────────────────
+_PLATES = ("right", "left", "total")
+_PLATE_LABEL = {"right": "Right", "left": "Left", "total": "Total"}
+_PLATE_COLOR = {"right": "#dc2626", "left": "#2563eb", "total": "#0f172a"}
+_EMPTY_PLATE_KG = 2.0          # plates carrying less than this static mass are treated as empty
+_UNLOADED_FZ_N = 100.0         # same unloaded/loaded split as Figure 5
+_TARE_WARN_N = 5.0             # empty-plate Fz offset that triggers a retare_expt suggestion
+_LOW_ACCEL_G = 0.15            # below this peak horizontal accel the friction cone is barely probed
+_NO_SLIP_R2 = 0.85
+_NO_SLIP_RATIO = (0.85, 1.15)
+
+
+def _lp20(x: np.ndarray) -> np.ndarray:
+    from uofc_hexa.expt import accel_cal
+    return accel_cal._zero_phase_lowpass(x, fs_hz=1000.0, cutoff_hz=20.0)
+
+
+def _lp_window_samples(fs_hz: float = 1000.0, cutoff_hz: float = 20.0) -> int:
+    """Boxcar length used by `accel_cal._zero_phase_lowpass` (kept in sync with its formula)."""
+    return max(3, int(round(0.319 * float(fs_hz) / float(cutoff_hz))) | 1)
+
+
+def _through_origin_fit(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
+    """Return `(slope, R², residual RMS)` for `y = slope * x` (no intercept)."""
+    xx = float(np.dot(x, x))
+    if len(x) < 10 or xx <= 1e-12:
+        return float("nan"), float("nan"), float("nan")
+    m = float(np.dot(x, y) / xx)
+    r = y - m * x
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    r2 = 1.0 - float(np.dot(r, r)) / ss_tot if ss_tot > 1e-12 else float("nan")
+    return m, r2, float(np.sqrt(np.mean(r ** 2)))
+
+
+def compute_cal_deadweight_validation(
+    res: dict[str, Any],
+    *,
+    pre_n: int = 200,
+    post_n: int = 1100,
+) -> dict[str, Any]:
+    """Empty-plate tare, static vs. dynamic (inertial) load mass, friction cone and filter audit.
+
+    Uses `res["cal_obj"]` / `res["cal_comp"]` (set by `generate_html_report` when an unloaded
+    `accel_cal*.json` is found). Without a calibration only the tare / static-mass part is computed.
+
+    - Trials are split into unloaded (median total raw Fz < 100 N) and loaded moves.
+    - Empty-plate tare per plate = median raw Fz over the -500..0 ms quiet windows of unloaded
+      moves (fallback: quiet samples with |Fz_total| < 50 N; otherwise flagged absent).
+    - Static mass `m_static = (Fz_loaded - Fz_tare) / g` from the loaded moves' pre-onset windows.
+    - Dynamic inertial mass `m_dyn`: through-origin OLS of the 20 Hz LP compensated shear along each
+      move's axis vs. the lag-shifted calibrated acceleration `a_al = _shift_rows(acc_lp, force_lag_ms)`,
+      per-trial pre-onset baseline-zeroed over -200..+1100 ms.
+    - Friction: `mu_req(t) = hypot(Fx_comp_0, Fy_comp_0) / max(Fz_comp - tare, 1 N)`.
+    """
+    from uofc_hexa.expt import accel_cal
+
+    t_rel = res["t_rel"]
+    n = len(t_rel)
+    data, col = res["data"], res["col"]
+    cal_obj = res.get("cal_obj") or {}
+    cal_comp = res.get("cal_comp")
+    has_cal = cal_comp is not None and bool(cal_obj)
+    force_lag_ms = int(cal_obj.get("force_lag_ms", 0) or 0) if has_cal else 0
+
+    if has_cal:
+        f_raw = {p: np.asarray(cal_comp[f"F_{p}_raw"], dtype=np.float64)[:, :3] for p in _PLATES}
+        f_cmp = {p: np.asarray(cal_comp[f"F_{p}_comp"], dtype=np.float64)[:, :3] for p in _PLATES}
+    else:
+        fr = res["F_r"][:, :3].copy()
+        fl = res["F_l"][:, :3].copy()
+        fr[:, 2] *= _FZ_SIGN
+        fl[:, 2] *= _FZ_SIGN
+        f_raw = {"right": fr, "left": fl, "total": fr + fl}
+        f_cmp = f_raw
+    f_raw_lp = {p: _lp20(f_raw[p]) for p in _PLATES}
+    f_cmp_lp = {p: _lp20(f_cmp[p]) for p in _PLATES} if has_cal else f_raw_lp
+
+    # ── Trial split (unloaded vs. loaded) ──
+    trials = [ti for ti in (res.get("trials") or [])
+              if int(ti["onset_idx"]) >= pre_n and int(ti["onset_idx"]) + post_n <= n]
+    fz_tr = {ti["trial"]: float(np.median(f_raw["total"][int(ti["onset_idx"]) - pre_n: int(ti["onset_idx"]) + post_n, 2]))
+             for ti in trials}
+    unloaded = [ti for ti in trials if fz_tr[ti["trial"]] < _UNLOADED_FZ_N]
+    loaded = [ti for ti in trials if fz_tr[ti["trial"]] >= _UNLOADED_FZ_N]
+
+    def _pre_idx(grp: list[dict[str, Any]], q: int = 500) -> np.ndarray:
+        return np.concatenate([np.arange(max(0, int(ti["onset_idx"]) - q), int(ti["onset_idx"])) for ti in grp])
+
+    # ── 1. Empty-plate Fz tare ──
+    tare = {p: 0.0 for p in _PLATES}
+    tare_present = False
+    tare_source = "ABSENT — no unloaded (empty-plate) samples in this session; static mass uses raw Fz (includes any amplifier offset)"
+    if unloaded:
+        idx = _pre_idx(unloaded)
+        tare = {p: float(np.median(f_raw[p][idx, 2])) for p in _PLATES}
+        tare_present = True
+        tare_source = f"median of −500..0 ms quiet windows before {len(unloaded)} unloaded move(s) in this session"
+    elif "state" in col:
+        st = np.rint(data[:, col["state"]]).astype(int)
+        q = (~np.isin(st, (2, 4))) & (np.abs(f_raw["total"][:, 2]) < 50.0)
+        if int(np.sum(q)) >= 500:
+            tare = {p: float(np.median(f_raw[p][q, 2])) for p in _PLATES}
+            tare_present = True
+            tare_source = f"median of {int(np.sum(q)):,} quiet empty-plate samples (|Fz_total| < 50 N) in this session"
+
+    # ── 2. Static mass per plate ──
+    plates: dict[str, dict[str, Any]] = {}
+    for p in _PLATES:
+        plates[p] = {
+            "tare_n": tare[p], "fz_raw_static_n": float("nan"), "dfz_n": float("nan"),
+            "m_static_kg": float("nan"), "m_dyn_kg": float("nan"), "ratio": float("nan"),
+            "agreement_pct": float("nan"), "r2": float("nan"), "resid_rms_n": float("nan"),
+            "mu_req_peak": float("nan"), "theta_deg": float("nan"), "empty": True,
+            "verdict": "n/a", "bound_text": "—",
+        }
+    if loaded:
+        idx = _pre_idx(loaded)
+        for p in _PLATES:
+            fz_s = float(np.median(f_raw[p][idx, 2]))
+            dfz = fz_s - tare[p]
+            plates[p].update({
+                "fz_raw_static_n": fz_s, "dfz_n": dfz, "m_static_kg": dfz / G_MS2,
+                "empty": bool(abs(dfz / G_MS2) < _EMPTY_PLATE_KG),
+            })
+
+    # ── 3. Dynamic inertial mass + friction cone (needs calibrated accel) ──
+    plot: dict[str, Any] = {"scatter": {}, "cone": {}, "fits": {}}
+    a_peak_ms2 = float("nan")
+    signs = (float("nan"), float("nan"))
+    if has_cal and loaded:
+        acc = np.asarray(cal_comp["accel_ms2"], dtype=np.float64)
+        a_al = accel_cal._shift_rows(acc, force_lag_ms)
+        K = np.asarray(cal_obj["K_total"], dtype=np.float64)
+        S = np.asarray(cal_obj["S_ms2_per_v"], dtype=np.float64)
+        sx = float(np.sign(np.dot(K[0], S[0]))) or -1.0
+        sy = float(np.sign(np.dot(K[1], S[1]))) or 1.0
+        signs = (sx, sy)
+        xs: list[np.ndarray] = []
+        ys: dict[str, list[np.ndarray]] = {p: [] for p in _PLATES}
+        mu_t: dict[str, list[np.ndarray]] = {p: [] for p in _PLATES}
+        shear_t: dict[str, list[np.ndarray]] = {p: [] for p in _PLATES}
+        fzc_t: dict[str, list[np.ndarray]] = {p: [] for p in _PLATES}
+        a_h: list[np.ndarray] = []
+        for ti in loaded:
+            oi = int(ti["onset_idx"])
+            sl, b = slice(oi - pre_n, oi + post_n), slice(oi - pre_n, oi)
+            j, s = (1, sy) if ti["axis"] == "surge" else (0, sx)
+            a0 = a_al[sl, :2] - np.median(a_al[b, :2], axis=0)
+            xs.append(s * a0[:, j])
+            a_h.append(np.hypot(a0[:, 0], a0[:, 1]))
+            for p in _PLATES:
+                fc = f_cmp_lp[p]
+                f0 = fc[sl, :2] - np.median(fc[b, :2], axis=0)
+                ys[p].append(f0[:, j])
+                shear = np.hypot(f0[:, 0], f0[:, 1])
+                fz_corr = fc[sl, 2] - tare[p]
+                shear_t[p].append(shear)
+                fzc_t[p].append(fz_corr)
+                mu_t[p].append(shear / np.maximum(fz_corr, 1.0))
+        x_all = np.concatenate(xs)
+        a_peak_ms2 = float(np.max(np.concatenate(a_h)))
+        for p in _PLATES:
+            y_all = np.concatenate(ys[p])
+            m_dyn, r2, rms = _through_origin_fit(x_all, y_all)
+            pl = plates[p]
+            pl.update({"m_dyn_kg": m_dyn, "r2": r2, "resid_rms_n": rms})
+            plot["scatter"][p] = (x_all[::10], y_all[::10])
+            plot["fits"][p] = m_dyn
+            if np.isfinite(pl["m_static_kg"]) and not pl["empty"]:
+                ratio = m_dyn / pl["m_static_kg"]
+                mu_pk = float(np.max(np.concatenate(mu_t[p])))
+                no_slip = bool(np.isfinite(r2) and r2 >= _NO_SLIP_R2 and _NO_SLIP_RATIO[0] <= ratio <= _NO_SLIP_RATIO[1])
+                pl.update({
+                    "ratio": ratio, "agreement_pct": ratio * 100.0,
+                    "mu_req_peak": mu_pk, "theta_deg": float(np.degrees(np.arctan(mu_pk))),
+                    "verdict": "no_slip" if no_slip else "possible_slip",
+                    "bound_text": (
+                        f"No slip → lower bound μ_s ≥ {mu_pk:.3f} (upper bound untested above {mu_pk:.3f})"
+                        if no_slip else
+                        f"Possible slip or non-rigid body (e.g., human sway) → peak mobilized μ ≈ {mu_pk:.3f} "
+                        f"(upper ceiling on rigid coupling at this accel)"
+                    ),
+                })
+                plot["cone"][p] = (np.concatenate(fzc_t[p])[::10], np.concatenate(shear_t[p])[::10])
+            elif pl["empty"]:
+                pl["bound_text"] = "Empty plate — no load to test (inertial residual only)"
+
+    # Headline plate: the loaded plate when the other is empty (single deadweight), else Total
+    headline = "total"
+    non_empty = [p for p in ("right", "left") if not plates[p]["empty"]]
+    if len(non_empty) == 1:
+        headline = non_empty[0]
+
+    # ── 4. In-session unloaded post-subtraction residual (Panel A) ──
+    unl_resid: dict[str, tuple[float, float, float]] = {}
+    if has_cal and unloaded:
+        plot["unloaded"] = []
+        for j, nm in enumerate(("Fx", "Fy", "ΔFz")):
+            raws, cmps = [], []
+            for ti in unloaded:
+                oi = int(ti["onset_idx"])
+                sl, b = slice(oi - pre_n, oi + post_n), slice(oi - pre_n, oi)
+                raws.append(f_raw_lp["total"][sl, j] - np.median(f_raw_lp["total"][b, j]))
+                cmps.append(f_cmp_lp["total"][sl, j] - np.median(f_cmp_lp["total"][b, j]))
+            r_rms = float(np.sqrt(np.mean(np.concatenate(raws) ** 2)))
+            c_rms = float(np.sqrt(np.mean(np.concatenate(cmps) ** 2)))
+            unl_resid[nm] = (r_rms, c_rms, (1.0 - c_rms / max(r_rms, 1e-9)) * 100.0)
+            plot["unloaded"].append((nm, raws, cmps))
+
+    # Session-wide absolute Fz (Panel C), decimated to 20 Hz display rate (20 Hz LP signal)
+    dec = 50
+    plot["fz_t"] = t_rel[::dec]
+    plot["fz"] = {p: f_cmp_lp[p][::dec, 2] for p in _PLATES}
+    plot["onsets_s"] = [(float(ti["onset_s"]), ti in loaded) for ti in trials]
+
+    # ── 5. Filter properties actually applied (accel_cal.py) ──
+    win = _lp_window_samples()
+    lp_hz = float(cal_obj.get("k_fit_lp_hz", 20.0) or 20.0) if has_cal else 20.0
+    filters = [
+        ("Sampling", "1000 Hz IO324 (Speedgoat)", "Bertec Fx/Fy/Fz/Mx/My/Mz (AI 1–12) and ADXL354 accel (AI 13–15) on one hardware clock"),
+        ("Bertec amplifier delay", f"Δt_amp = {force_lag_ms:+d} ms",
+         "Integer-sample shift of the accelerometer (accel_cal._shift_rows) so K·a lines up with the delayed force channels"),
+        ("Low-pass (accel before K·a, forces for display/fits)",
+         f"Zero-phase two-pass boxcar (triangular FIR), −3 dB at {lp_hz:.0f} Hz",
+         f"{win} ms window × 2 passes = {2 * win - 1} ms symmetric kernel; 0 ms phase lag; all-positive kernel → zero ringing/overshoot; pure NumPy"),
+        ("Accelerometer DC drift", "Quiet-state piecewise-linear baseline",
+         "Quiet samples (state ∉ {MOVETGT, RETURN}) eroded by pad = ±0.20 s around moves, median anchors every ≤ 5 s, linear interpolation"),
+        ("Plate inertia model", "K_right / K_left 6×3 (N per V) from unloaded Cal Accel",
+         f"Least-squares on {lp_hz:.0f} Hz LP unloaded moves at the fitted Δt_amp; F_comp = F_raw − K·a_al"),
+        ("Mass / friction fits", f"−{pre_n}..+{post_n} ms per trial, pre-onset baseline-zeroed",
+         "Through-origin OLS of compensated shear vs. calibrated accel along each move's axis; μ_req from 20 Hz LP forces"),
+        ("Raw data", "Untouched", "Compensation is post-hoc and in-memory; the recorded .npz is never modified"),
+    ]
+
+    a_peak_g = a_peak_ms2 / G_MS2 if np.isfinite(a_peak_ms2) else float("nan")
+    out = {
+        "available": True,
+        "has_cal": has_cal,
+        "force_lag_ms": force_lag_ms,
+        "n_unloaded": len(unloaded),
+        "n_loaded": len(loaded),
+        "unloaded_trials": [ti["trial"] for ti in unloaded],
+        "loaded_trials": [ti["trial"] for ti in loaded],
+        "tare": tare,
+        "tare_present": tare_present,
+        "tare_source": tare_source,
+        "plates": plates,
+        "headline_plate": headline,
+        "accel_signs": signs,
+        "a_horiz_peak_ms2": a_peak_ms2,
+        "a_horiz_peak_g": a_peak_g,
+        "unloaded_resid": unl_resid,
+        "filters": filters,
+        "lp_window_ms": win,
+        "plot": plot,
+    }
+    out["suggestions"] = _deadweight_suggestions(out, cal_obj)
+    return out
+
+
+def _deadweight_suggestions(dw: dict[str, Any], cal_obj: dict[str, Any]) -> list[str]:
+    """Concrete, data-driven next steps for this run."""
+    sug: list[str] = []
+    if dw["tare_present"]:
+        for p in ("right", "left"):
+            tv = dw["tare"][p]
+            if abs(tv) > _TARE_WARN_N:
+                sug.append(
+                    f"Empty-plate Fz tare offset on the {_PLATE_LABEL[p]} plate is {tv:+.1f} N (> {_TARE_WARN_N:.0f} N): "
+                    f"with both plates empty, run retare_expt on the Speedgoat before the next session. "
+                    f"(This report already subtracts it for static mass.)"
+                )
+    else:
+        sug.append("No empty-plate samples were recorded: start each session with 5–10 s of empty plates (or the Cal Accel "
+                   "sweep) so the Fz tare can be removed before computing static load mass.")
+    mh = cal_obj.get("mount_health") or {}
+    if mh and str(mh.get("status", "OK")).upper() != "OK":
+        iss = "; ".join(str(s) for s in (mh.get("issues") or [])) or "see metrics"
+        sug.append(f"Accelerometer mount health {mh.get('status')}: {iss}. Rigidify the ADXL354 housing (tighten/replace "
+                   f"fasteners, glue or clamp the board so it cannot shift), then re-run Cal Accel.")
+    if not dw["has_cal"]:
+        sug.append("No unloaded accel_cal*.json found next to this session: run Cal Accel (accel_cal_sweep) with empty plates so "
+                   "plate inertia can be subtracted and the dynamic mass / friction cone can be checked.")
+    a_g = dw["a_horiz_peak_g"]
+    if np.isfinite(a_g) and a_g < _LOW_ACCEL_G:
+        sug.append(f"Peak horizontal acceleration was only {a_g:.3f} g (< {_LOW_ACCEL_G:.2f} g), so the friction cone was barely "
+                   f"probed: run a faster 0.25–0.40 g deadweight test to bound μ_s at perturbation-level demand.")
+    hp = dw["plates"][dw["headline_plate"]]
+    if hp["verdict"] == "possible_slip":
+        sug.append(f"{_PLATE_LABEL[dw['headline_plate']]} dynamic/static mass = {hp['ratio']:.2f} (R² = {hp['r2']:.3f}): "
+                   f"secure the deadweight (anti-slip mat / straps) and repeat, or re-run Cal Accel if the mount moved.")
+    elif hp["verdict"] == "no_slip":
+        sug.append(f"Calibration validated: {_PLATE_LABEL[dw['headline_plate']]} dynamic mass {hp['m_dyn_kg']:.2f} kg vs. static "
+                   f"{hp['m_static_kg']:.2f} kg ({hp['agreement_pct']:.1f}%, R² = {hp['r2']:.3f}), so K_plate subtraction is trustworthy.")
+    for nm, (r_rms, c_rms, _) in (dw.get("unloaded_resid") or {}).items():
+        if c_rms > 1.0:
+            sug.append(f"Unloaded {nm} residual after subtraction is {c_rms:.2f} N RMS (> 1 N): re-run Cal Accel to refresh K_plate.")
+    sug.append("Run Cal Accel before AND after every session (pre + post) and compare the two fits; analyse shear with the "
+               "20 Hz LP compensated forces (solid traces in Figure 5) and keep the raw .npz untouched for re-analysis.")
+    return sug
+
+
+def _plot_cal_deadweight(res: dict[str, Any], dw: dict[str, Any], out_svg: Path) -> Path:
+    """Figure 6: A unloaded residual | B F_comp vs. a mass fit | C absolute Fz | D friction cone."""
+    cal_obj = res.get("cal_obj") or {}
+    plot = dw["plot"]
+    fig, axes = plt.subplots(2, 2, figsize=(14.0, 10.2))
+    fig.suptitle(f"Calibration & Deadweight Validation — {res['stem']} (Δt_amp {dw['force_lag_ms']:+d} ms, 20 Hz LP)",
+                 fontsize=12.6, fontweight="bold")
+    comp_clr = {"Fx": "#2563eb", "Fy": "#dc2626", "ΔFz": "#0f172a"}
+
+    # Panel A — post-subtraction unloaded traces (or cal cancellation bars)
+    ax = axes[0, 0]
+    if plot.get("unloaded"):
+        step = 5
+        t_ms = np.arange(-200, 1100, dtype=np.float64)[::step]
+        for nm, raws, cmps in plot["unloaded"]:
+            for k, (r, c) in enumerate(zip(raws, cmps)):
+                ax.plot(t_ms, r[::step], lw=0.6, ls="--", color=comp_clr[nm], alpha=0.25)
+                rr, cr, pct = dw["unloaded_resid"][nm]
+                ax.plot(t_ms, c[::step], lw=1.1, color=comp_clr[nm], alpha=0.85,
+                        label=f"{nm}: {rr:.2f} → {cr:.2f} N RMS ({-pct:+.0f}%)" if k == 0 else None)
+        ax.plot([], [], lw=0.6, ls="--", color="#64748b", label="raw (dashed)")
+        ax.axvline(0.0, color="#0f172a", ls=":", lw=0.9)
+        ax.axhline(0.0, color="#94a3b8", lw=0.7)
+        ax.set_xlim(-200, 1100)
+        ax.set_xlabel("Time from onset (ms)")
+        ax.set_ylabel("Total force, baseline-zeroed (N)")
+        ax.set_title(f"A. Unloaded Moves After K·a Subtraction (N = {dw['n_unloaded']}, time-aligned)", fontsize=10, fontweight="bold")
+    else:
+        pc = cal_obj.get("plate_cancellation") or {}
+        names = [k for k in ("Fx_N", "Fy_N", "Fz_N") if k in pc]
+        xpos = np.arange(len(names))
+        ax.bar(xpos - 0.2, [pc[k]["raw_rms"] for k in names], width=0.4, color="#94a3b8", label="Raw RMS")
+        ax.bar(xpos + 0.2, [pc[k]["residual_rms"] for k in names], width=0.4, color="#10b981", label="Residual RMS")
+        for i, k in enumerate(names):
+            ax.text(xpos[i] + 0.2, pc[k]["residual_rms"], f"{-pc[k]['reduction_pct']:+.0f}%", ha="center", va="bottom", fontsize=8)
+        ax.set_xticks(xpos, [k.replace("_N", "") for k in names])
+        ax.set_ylabel("Unloaded cal force RMS (N)")
+        ax.set_title("A. Unloaded Cal Cancellation (no unloaded moves in this .npz)", fontsize=10, fontweight="bold")
+    ax.legend(loc="upper right", fontsize=7.8)
+    ax.grid(True, alpha=0.3)
+
+    # Panel B — F_comp vs. a regression
+    ax = axes[0, 1]
+    if plot["scatter"]:
+        x_max = 0.0
+        for p in _PLATES:
+            x, y = plot["scatter"][p]
+            pl = dw["plates"][p]
+            x_max = max(x_max, float(np.max(np.abs(x))))
+            ax.scatter(x, y, s=3, color=_PLATE_COLOR[p], alpha=0.35, linewidths=0)
+            xl = np.array([-1.0, 1.0]) * float(np.max(np.abs(x)))
+            st = f", static {pl['m_static_kg']:.2f} kg" if np.isfinite(pl["m_static_kg"]) else ""
+            ax.plot(xl, pl["m_dyn_kg"] * xl, lw=1.8, color=_PLATE_COLOR[p],
+                    label=f"{_PLATE_LABEL[p]}: m_dyn {pl['m_dyn_kg']:.2f} kg (R² {pl['r2']:.3f}){st}")
+        hp = dw["plates"][dw["headline_plate"]]
+        if np.isfinite(hp["m_static_kg"]):
+            xl = np.array([-x_max, x_max])
+            ax.plot(xl, hp["m_static_kg"] * xl, lw=1.0, ls="--", color="#64748b",
+                    label=f"Static-mass slope ({_PLATE_LABEL[dw['headline_plate']]})")
+        ax.axhline(0.0, color="#94a3b8", lw=0.7)
+        ax.axvline(0.0, color="#94a3b8", lw=0.7)
+        ax.set_xlabel(f"Calibrated accel along move axis, shifted {dw['force_lag_ms']:+d} ms (m/s²)")
+        ax.set_ylabel("Compensated shear along move axis (N)")
+        ax.legend(loc="upper left", fontsize=7.8)
+    else:
+        ax.text(0.5, 0.5, "No loaded moves with calibrated accel", ha="center", va="center", transform=ax.transAxes)
+    ax.set_title(f"B. Dynamic Inertial Mass: F_comp vs. a (N = {dw['n_loaded']} loaded moves)", fontsize=10, fontweight="bold")
+    ax.grid(True, alpha=0.3)
+
+    # Panel C — absolute Fz per plate over the session
+    ax = axes[1, 0]
+    for p in _PLATES:
+        pl = dw["plates"][p]
+        lbl = f"{_PLATE_LABEL[p]} (tare {pl['tare_n']:+.1f} N"
+        lbl += f", m_static {pl['m_static_kg']:.2f} kg)" if np.isfinite(pl["m_static_kg"]) else ")"
+        ax.plot(plot["fz_t"], plot["fz"][p], lw=1.1, color=_PLATE_COLOR[p], label=lbl)
+        if dw["tare_present"]:
+            ax.axhline(pl["tare_n"], color=_PLATE_COLOR[p], ls=":", lw=0.8, alpha=0.7)
+    for ts, is_loaded in plot["onsets_s"]:
+        ax.axvline(ts, color="#f59e0b" if is_loaded else "#94a3b8", ls=":", lw=0.6, alpha=0.6)
+    ax.set_xlabel("Session time (s)  [grey: unloaded moves, amber: loaded moves, dotted: tare]")
+    ax.set_ylabel("Absolute Fz (N)")
+    ax.set_title("C. Absolute Vertical Load Fz (Right / Left / Total, 20 Hz LP)", fontsize=10, fontweight="bold")
+    ax.legend(loc="center left", fontsize=7.8)
+    ax.grid(True, alpha=0.3)
+
+    # Panel D — friction cone
+    ax = axes[1, 1]
+    if plot["cone"]:
+        fz_max, sh_max, mu_pk = 1.0, 0.1, 0.0
+        for p, (fz, sh) in plot["cone"].items():
+            ax.scatter(fz, sh, s=3, color=_PLATE_COLOR[p], alpha=0.35, linewidths=0,
+                       label=f"{_PLATE_LABEL[p]}: μ_req,peak {dw['plates'][p]['mu_req_peak']:.3f}")
+            fz_max = max(fz_max, float(np.max(fz)))
+            sh_max = max(sh_max, float(np.max(sh)))
+            mu_pk = max(mu_pk, dw["plates"][p]["mu_req_peak"])
+        fz_line = np.array([0.0, fz_max * 1.08])
+        for mu in (0.02, 0.05, 0.1, 0.2, 0.4, 0.8):
+            ax.plot(fz_line, mu * fz_line, lw=0.7, ls="--", color="#94a3b8")
+            if mu * fz_max * 1.05 < sh_max * 1.6:
+                ax.text(fz_max * 1.05, mu * fz_max * 1.05, f"μ={mu:g}", fontsize=7, color="#64748b", va="bottom")
+        hp = dw["plates"][dw["headline_plate"]]
+        ax.plot(fz_line, mu_pk * fz_line, lw=1.6, color="#f59e0b",
+                label=f"Peak cone μ={mu_pk:.3f} (θ={np.degrees(np.arctan(mu_pk)):.1f}°), a_peak/g={dw['a_horiz_peak_g']:.3f}")
+        ax.set_xlim(0.0, fz_max * 1.15)
+        ax.set_ylim(0.0, sh_max * 1.6)
+        ax.set_title(f"D. Friction Cone: ‖F_xy,comp‖ vs. Fz_comp — {hp['verdict'].replace('_', ' ')}", fontsize=10, fontweight="bold")
+        ax.legend(loc="upper left", fontsize=7.8)
+    else:
+        ax.text(0.5, 0.5, "No loaded plate with calibrated accel", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title("D. Friction Cone", fontsize=10, fontweight="bold")
+    ax.set_xlabel("Tare-corrected compensated Fz (N)")
+    ax.set_ylabel("Compensated horizontal shear ‖F_xy‖ (N)")
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    saved, _ = svg_utils.save_svg(fig, out_svg)
+    plt.close(fig)
+    return saved
+
+
+def _matrix_html(mat: Any, rows: list[str], cols: list[str], fmt: str = "+.3f") -> str:
+    arr = np.asarray(mat, dtype=np.float64)
+    head = "".join(f"<th>{html.escape(c)}</th>" for c in cols)
+    body = "".join(
+        f"<tr><td><code>{html.escape(rows[i] if i < len(rows) else str(i))}</code></td>"
+        + "".join(f"<td>{v:{fmt}}</td>" for v in arr[i]) + "</tr>"
+        for i in range(arr.shape[0])
+    )
+    return f'<table class="mat"><thead><tr><th></th>{head}</tr></thead><tbody>{body}</tbody></table>'
+
+
+def _cal_appendix_html(res: dict[str, Any], dw: dict[str, Any], fig6: Path | None) -> str:
+    """HTML for the Calibration & Deadweight Validation Appendix (placed right before <footer>)."""
+    cal = res.get("cal_obj") or {}
+
+    def _b(ok: bool, good: str, bad: str) -> str:
+        return f'<span class="badge {"badge-ok" if ok else "badge-warn"}">{html.escape(good if ok else bad)}</span>'
+
+    parts: list[str] = ['<section class="card appendix" id="cal-deadweight-appendix">',
+                        "<h2>Appendix — Calibration &amp; Deadweight Validation</h2>"]
+
+    # A. Calibration result & matrices
+    if dw["has_cal"]:
+        mh = cal.get("mount_health") or {}
+        mh_status = str(mh.get("status", "—"))
+        mh_metrics = ", ".join(f"{k} = {v}" for k, v in (mh.get("metrics") or {}).items()) or "—"
+        mh_issues = "; ".join(str(s) for s in (mh.get("issues") or [])) or "none"
+        r2s = cal.get("pose_fit_r2") or {}
+        sens = cal.get("estimated_sens_mv_per_g") or {}
+        parts.append(f"""
+        <h3>Calibration Result (<code>{html.escape(Path(str(res.get('accel_cal_used', ''))).name)}</code>, created {html.escape(str(cal.get('created_utc', '—')))})</h3>
+        <table>
+          <tbody>
+            <tr><td>Bertec amplifier delay <code>Δt_amp = force_lag_ms</code></td><td><strong>{int(cal.get('force_lag_ms', 0) or 0):+d} ms</strong></td></tr>
+            <tr><td>Hexapod pose readback lag <code>pose_lag_ms</code></td><td>{int(cal.get('pose_lag_ms', 0) or 0):+d} ms (pose fit RMS {_safe_float(cal.get('pose_fit_rms_mm')):.2f} mm; R² {html.escape(', '.join(f'{k} {v}' for k, v in r2s.items()))})</td></tr>
+            <tr><td>Command → motion actuation lag <code>cmd_actuation_lag_ms</code></td><td>{int(cal.get('cmd_actuation_lag_ms', 0) or 0):+d} ms</td></tr>
+            <tr><td>Moves used / axes / unloaded</td><td>{cal.get('n_moves_used', '—')} / {cal.get('n_moves_total', '—')} moves, axes {html.escape(', '.join(cal.get('axes_excited') or []))}, unloaded = {cal.get('unloaded')} (cal Fz median {_safe_float(cal.get('fz_median_N')):.1f} N)</td></tr>
+            <tr><td>Accelerometer sensitivity</td><td>{html.escape(', '.join(f'{k} {v} mV/g' for k, v in sens.items()))}</td></tr>
+            <tr><td><code>mount_health</code></td><td>{_b(mh_status.upper() == 'OK', mh_status, mh_status)} &nbsp;{html.escape(mh_metrics)}<br>Issues: {html.escape(mh_issues)}</td></tr>
+          </tbody>
+        </table>""")
+        s_rows = list(cal.get("S_rows") or ["sway_ms2", "surge_ms2", "heave_ms2"])
+        k_rows = list(cal.get("K_rows") or ["Fx_N", "Fy_N", "Fz_N", "Mx_Nm", "My_Nm", "Mz_Nm"])
+        k_cols = list(cal.get("K_cols") or ["ai13", "ai14", "ai15"])
+        mats = [("Sensitivity S (m/s² per V)", _matrix_html(cal["S_ms2_per_v"], s_rows, list(cal.get("S_cols") or k_cols), "+.3f"))]
+        for key in ("K_right", "K_left", "K_total"):
+            if key in cal:
+                mats.append((f"{key} (N or N·m per V)", _matrix_html(cal[key], k_rows, k_cols, "+.2f")))
+        parts.append('<h3>Calibration Matrices</h3><div class="mat-grid">' + "".join(
+            f'<div><div class="note"><strong>{html.escape(t)}</strong></div>{m}</div>' for t, m in mats) + "</div>")
+        apm = cal.get("apparent_plate_mass_kg") or {}
+        pc = cal.get("plate_cancellation") or {}
+        pc_rows = "".join(
+            f"<tr><td><code>{html.escape(k)}</code></td><td>{v.get('raw_rms', float('nan')):.3f}</td>"
+            f"<td>{v.get('residual_rms', float('nan')):.3f}</td><td>{-v.get('reduction_pct', float('nan')):+.1f}%</td>"
+            f"<td>{v.get('right_res_rms', float('nan')):.3f} / {v.get('left_res_rms', float('nan')):.3f}</td></tr>"
+            for k, v in pc.items()
+        )
+        unl = dw.get("unloaded_resid") or {}
+        unl_rows = "".join(
+            f"<tr><td>In-session unloaded {html.escape(nm)} (Total, N = {dw['n_unloaded']} moves)</td><td>{r:.3f}</td><td>{c:.3f}</td><td>{-pct:+.1f}%</td><td>—</td></tr>"
+            for nm, (r, c, pct) in unl.items()
+        )
+        parts.append(f"""
+        <p class="note">Apparent unloaded plate-top mass (|K·S| / |S|²): {html.escape(', '.join(f'{k} {v} kg' for k, v in apm.items()) or '—')}.</p>
+        <h3>Unloaded Cancellation (Raw RMS → Residual RMS)</h3>
+        <table>
+          <thead><tr><th>Channel</th><th>Raw RMS</th><th>Residual RMS</th><th>Reduction</th><th>Right / Left residual</th></tr></thead>
+          <tbody>{pc_rows}{unl_rows}</tbody>
+        </table>""")
+    else:
+        parts.append('<div class="callout-warn"><strong>No unloaded accel_cal*.json found for this session</strong> — '
+                     "calibration matrices, dynamic mass and friction cone are unavailable; tare and static mass only.</div>")
+
+    # B. Deadweight / load mass identification
+    tare_note = html.escape(dw["tare_source"])
+    tare_cls = "note" if dw["tare_present"] else "callout-warn"
+    rows = []
+    for p in _PLATES:
+        pl = dw["plates"][p]
+        ok = pl["verdict"] == "no_slip"
+        verdict = _b(ok, "AGREE", "CHECK") if pl["verdict"] != "n/a" else ("empty" if pl["empty"] and np.isfinite(pl["m_static_kg"]) else "—")
+        rows.append(
+            f"<tr><td><strong>{_PLATE_LABEL[p]}</strong></td>"
+            f"<td>{_fmt_num(pl['tare_n'], '+.2f', ' N')}</td>"
+            f"<td>{_fmt_num(pl['fz_raw_static_n'], '.2f', ' N')}</td>"
+            f"<td>{_fmt_num(pl['dfz_n'], '+.2f', ' N')}</td>"
+            f"<td><strong>{_fmt_num(pl['m_static_kg'], '.2f', ' kg')}</strong></td>"
+            f"<td><strong>{_fmt_num(pl['m_dyn_kg'], '.2f', ' kg')}</strong></td>"
+            f"<td>{_fmt_num(pl['agreement_pct'], '.1f', '%')}</td>"
+            f"<td>{_fmt_num(pl['r2'], '.3f')}</td>"
+            f"<td>{_fmt_num(pl['resid_rms_n'], '.2f', ' N')}</td>"
+            f"<td>{verdict}</td></tr>"
+        )
+    parts.append(f"""
+    <h3>Deadweight / Load Mass Identification (unloaded moves: {dw['n_unloaded']}, loaded moves: {dw['n_loaded']})</h3>
+    <div class="{tare_cls}">Empty-plate Fz tare: {tare_note}.</div>
+    <table>
+      <thead><tr><th>Plate</th><th>Empty Fz tare</th><th>Raw Fz (loaded)</th><th>ΔFz = Fz − tare</th><th>Static mass ΔFz/g</th>
+      <th>Dynamic mass m_dyn</th><th>m_dyn / m_static</th><th>Fit R²</th><th>Residual RMS</th><th>Status</th></tr></thead>
+      <tbody>{''.join(rows)}</tbody>
+    </table>
+    <p class="note">m_dyn: through-origin fit of 20 Hz LP compensated shear vs. calibrated acceleration shifted by Δt_amp
+    (<code>a_al = accel_cal._shift_rows(acc_lp, {dw['force_lag_ms']})</code>) along each loaded move's axis, g = {G_MS2} m/s².</p>""")
+
+    # C. Friction cone bounds
+    f_rows = []
+    for p in _PLATES:
+        pl = dw["plates"][p]
+        if not np.isfinite(pl["mu_req_peak"]):
+            continue
+        f_rows.append(
+            f"<tr><td><strong>{_PLATE_LABEL[p]}</strong></td><td>{pl['mu_req_peak']:.3f}</td><td>{pl['theta_deg']:.2f}°</td>"
+            f"<td>{dw['a_horiz_peak_g']:.3f}</td><td>{html.escape(pl['bound_text'])}</td></tr>"
+        )
+    if f_rows:
+        parts.append(f"""
+        <h3>Friction Cone Bounds (min / max)</h3>
+        <table>
+          <thead><tr><th>Plate</th><th>μ_req,peak</th><th>Cone half-angle θ = atan(μ)</th><th>Rigid-body demand a_horiz,peak / g</th><th>Bound</th></tr></thead>
+          <tbody>{''.join(f_rows)}</tbody>
+        </table>
+        <p class="note">μ_req(t) = hypot(Fx_comp,0, Fy_comp,0) / max(Fz_comp − tare, 1 N). No-slip criterion: R² ≥ {_NO_SLIP_R2}
+        and {_NO_SLIP_RATIO[0]} ≤ m_dyn / m_static ≤ {_NO_SLIP_RATIO[1]}.</p>""")
+    else:
+        parts.append('<h3>Friction Cone Bounds (min / max)</h3><p class="note">Not available (needs a loaded plate and an unloaded accel calibration).</p>')
+
+    # D. Filter properties
+    parts.append("<h3>Filter Properties (as applied in <code>accel_cal.py</code>)</h3><table><thead><tr><th>Stage</th><th>Setting</th><th>Details</th></tr></thead><tbody>"
+                 + "".join(f"<tr><td>{html.escape(a)}</td><td><strong>{html.escape(b)}</strong></td><td>{html.escape(c)}</td></tr>" for a, b, c in dw["filters"])
+                 + "</tbody></table>")
+
+    # E. Suggestions
+    parts.append("<h3>Suggestions / Next Steps</h3><ol class=\"suggest\">"
+                 + "".join(f"<li>{html.escape(s)}</li>" for s in dw["suggestions"]) + "</ol>")
+
+    if fig6 is not None:
+        parts.append(
+            f'<h3>6. Calibration &amp; Deadweight Validation Figure</h3>'
+            f'<p class="note">A: unloaded post-subtraction residual; B: F_comp vs. a mass regression; C: absolute Fz per plate; '
+            f'D: friction cone. (Saved as <code>{html.escape(fig6.name)}</code>)</p>'
+            f'<img class="fig" src="data:image/svg+xml;base64,{_b64_svg(fig6)}" alt="Calibration and deadweight validation">'
+        )
+    parts.append("</section>")
+    return "\n".join(parts)
 
 
 def _fmt_num(val: float, fmt: str = ".1f", suffix: str = "") -> str:
@@ -1088,7 +1698,24 @@ def generate_html_report(
     p5 = _plot_surge_pos_and_forces(res, target_dir / "05_surge_pos_and_forces.svg")
     if p5 is not None:
         figs.append(("5. Time-Aligned Surges: Position + Raw vs. Compensated Forces (Shared X-Axis)",
-                     "Direct stacked comparison of commanded/actual surge position above raw vs. inertia-compensated Fy, Fx, and ΔFz on one shared time axis.", p5))
+                     "Direct stacked comparison of commanded/actual surge position above raw vs. inertia-compensated Fy, Fx, and absolute per-plate Fz (Total / Right / Left) on one shared time axis.", p5))
+
+    # Calibration & Deadweight Validation Appendix (+ Figure 6 when an unloaded accel cal is available)
+    appendix_html = ""
+    p6: Path | None = None
+    try:
+        dw = compute_cal_deadweight_validation(res)
+        res["deadweight"] = dw
+        if dw["has_cal"]:
+            p6 = _plot_cal_deadweight(res, dw, target_dir / "06_calibration_and_deadweight.svg")
+        appendix_html = _cal_appendix_html(res, dw, p6)
+    except Exception as exc:  # never lose the main report because of the appendix
+        import sys
+        print(f"WARNING: calibration/deadweight appendix failed: {exc!r}", file=sys.stderr)
+        appendix_html = (
+            '<section class="card appendix" id="cal-deadweight-appendix"><h2>Appendix — Calibration &amp; Deadweight Validation</h2>'
+            f'<div class="callout-warn">Appendix could not be computed: {html.escape(repr(exc))}</div></section>'
+        )
 
     d = res["drops"]
     subj = res["subject"]
@@ -1258,6 +1885,10 @@ def generate_html_report(
     .note {{ color: var(--muted); font-size: 13px; margin: 6px 0 12px 0; }}
     img.fig {{ width: 100%; height: auto; border-radius: 8px; background: #ffffff; display: block; }}
     footer {{ text-align: center; color: var(--muted); font-size: 12px; margin-top: 24px; }}
+    .mat-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }}
+    table.mat td, table.mat th {{ padding: 4px 8px; font-variant-numeric: tabular-nums; text-align: right; }}
+    table.mat td:first-child, table.mat th:first-child {{ text-align: left; }}
+    ol.suggest li {{ margin: 4px 0; font-size: 13px; }}
   </style>
 </head>
 <body>
@@ -1355,6 +1986,7 @@ def generate_html_report(
 
     {inertial_html}
     {''.join(figs_html)}
+    {appendix_html}
 
     <footer>Generated by <code>uv run hexapod-expt-report</code> &mdash; source: <code>{html.escape(str(res['path']))}</code></footer>
   </div>
@@ -1366,7 +1998,7 @@ def generate_html_report(
     return {
         "html_path": html_path,
         "out_dir": target_dir,
-        "figures": [fp for _, _, fp in figs],
+        "figures": [fp for _, _, fp in figs] + ([p6] if p6 is not None else []),
         "analysis": res,
     }
 

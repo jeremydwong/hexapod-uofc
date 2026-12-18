@@ -87,6 +87,99 @@ def _write_synthetic_session(path: Path) -> None:
     )
 
 
+# Deadweight synthetic session constants (shared by the writer and the assertions)
+DW_PLATE_KG = 5.0          # unloaded plate-top inertia per plate (in the K_plate calibration)
+DW_LOAD_KG = 20.0          # deadweight placed on the RIGHT plate after the unloaded moves
+DW_TARE_R, DW_TARE_L = 4.0, -20.0   # empty-plate Fz offsets (N); Left exceeds the 5 N retare threshold
+DW_S_GAIN = 25.0           # accelerometer sensitivity (m/s² per V) on each axis
+DW_FORCE_LAG = 4           # Bertec amplifier delay (ms)
+
+
+def _write_deadweight_session(folder: Path) -> Path:
+    """Write a 1 kHz session with 4 unloaded + 4 loaded (20 kg on Right) surges and a matching accel_cal json."""
+    g = 9.80665
+    n = 32000
+    t = np.arange(n, dtype=np.float64) * 0.001
+    col = {f: i for i, f in enumerate(packet.FIELDS)}
+    data = np.zeros((n, len(packet.FIELDS)), dtype=np.float64)
+    data[:, col["magic"]] = packet.MAGIC
+    data[:, col["version"]] = packet.VERSION
+    data[:, col["seq"]] = np.arange(n)
+    data[:, col["t"]] = t
+
+    cmd = np.zeros(n)
+    T = 400  # 0.4 s quintic moves -> ~0.22 g peak for 60 mm
+    u = np.linspace(0.0, 1.0, T)
+    s = u**3 * (10 - 15 * u + 6 * u**2)
+    onsets = [2000, 5000, 8000, 11000, 17000, 20000, 23000, 26000]
+    pos = 0.0
+    for k, oi in enumerate(onsets):
+        d = 60.0 if k % 2 == 0 else -60.0
+        data[oi, col["events"]] = 1.0
+        data[oi + T, col["events"]] = 2.0
+        data[oi : oi + T, col["state"]] = 2.0
+        cmd[oi : oi + T] = pos + d * s
+        cmd[oi + T :] = pos + d
+        pos += d
+    pose = np.zeros_like(cmd)
+    pose[9:] = cmd[:-9]  # 9 ms pose lag
+    a_surge = np.gradient(np.gradient(pose / 1000.0, 0.001), 0.001)
+    a_f = np.zeros_like(a_surge)
+    a_f[DW_FORCE_LAG:] = a_surge[:-DW_FORCE_LAG]  # forces lag the accel by the amp delay
+
+    rng = np.random.default_rng(11)
+    data[:, col["sp_surge"]] = cmd
+    data[:, col["ai13"]] = 0.90 + rng.normal(0.0, 0.0005, n)
+    data[:, col["ai14"]] = 0.50 + a_surge / DW_S_GAIN + rng.normal(0.0, 0.0005, n)
+    data[:, col["ai15"]] = 0.93 + rng.normal(0.0, 0.0005, n)
+
+    loaded = t >= 14.0
+    m_right = DW_PLATE_KG + DW_LOAD_KG * loaded
+    fy_r = m_right * a_f + rng.normal(0.0, 0.05, n)
+    fy_l = DW_PLATE_KG * a_f + rng.normal(0.0, 0.05, n)
+    fz_r = DW_TARE_R + DW_LOAD_KG * g * loaded + rng.normal(0.0, 0.1, n)
+    fz_l = DW_TARE_L + rng.normal(0.0, 0.1, n)
+    data[:, col["ai2"]] = fy_r / 500.0
+    data[:, col["ai3"]] = fz_r / 1000.0
+    data[:, col["ai8"]] = fy_l / 500.0
+    data[:, col["ai9"]] = fz_l / 1000.0
+
+    folder.mkdir(parents=True, exist_ok=True)
+    npz_path = folder / "deadweight_session.npz"
+    meta = {"name": "deadweight_unit_test", "subject": {"name": "DW"}, "stats": {"packets_received": n, "packets_lost": 0}}
+    np.savez_compressed(
+        npz_path, t=t, seq=np.arange(n, dtype=np.float64), host_t=t, data=data.astype(np.float32),
+        fields=np.array(packet.FIELDS), cop_mm=np.zeros((n, 2), dtype=np.float32),
+        pose_1khz_mm=np.column_stack([np.zeros(n), pose, np.zeros(n)]).astype(np.float32),
+        cmd_1khz_mm=np.column_stack([np.zeros(n), cmd, np.zeros(n)]).astype(np.float32),
+        rpy_1khz_rad=np.zeros((n, 3), dtype=np.float32), meta_json=np.array(json.dumps(meta)),
+    )
+
+    kp = DW_PLATE_KG * DW_S_GAIN
+    k_plate = [[-kp, 0.0, 0.0], [0.0, kp, 0.0], [0.0, 0.0, 0.0], [0.0] * 3, [0.0] * 3, [0.0] * 3]
+    cal = {
+        "created_utc": "2026-12-18T00:00:00+00:00", "unloaded": True, "fz_median_N": DW_TARE_R + DW_TARE_L,
+        "n_moves_total": 8, "n_moves_used": 8, "axes_excited": ["surge", "sway"],
+        "S_ms2_per_v": [[-DW_S_GAIN, 0.0, 0.0], [0.0, DW_S_GAIN, 0.0], [0.0, 0.0, DW_S_GAIN]],
+        "S_rows": ["sway_ms2", "surge_ms2", "heave_ms2"], "S_cols": ["ai13", "ai14", "ai15"],
+        "pose_lag_ms": 9, "pose_fit_rms_mm": 0.5, "pose_fit_r2": {"sway": 0.999, "surge": 0.999},
+        "cmd_actuation_lag_ms": 50, "force_lag_ms": DW_FORCE_LAG, "k_fit_lp_hz": 20.0,
+        "estimated_sens_mv_per_g": {"sway": 392.3, "surge": 392.3},
+        "K_right": k_plate, "K_left": k_plate, "K_total": [[2 * v for v in row] for row in k_plate],
+        "K_rows": ["Fx_N", "Fy_N", "Fz_N", "Mx_Nm", "My_Nm", "Mz_Nm"], "K_cols": ["ai13", "ai14", "ai15"],
+        "plate_cancellation": {
+            "Fx_N": {"raw_rms": 4.0, "residual_rms": 0.4, "reduction_pct": 90.0, "right_res_rms": 0.2, "left_res_rms": 0.2},
+            "Fy_N": {"raw_rms": 4.0, "residual_rms": 0.4, "reduction_pct": 90.0, "right_res_rms": 0.2, "left_res_rms": 0.2},
+            "Fz_N": {"raw_rms": 1.0, "residual_rms": 0.5, "reduction_pct": 50.0, "right_res_rms": 0.3, "left_res_rms": 0.3},
+        },
+        "apparent_plate_mass_kg": {"sway": 2 * DW_PLATE_KG, "surge": 2 * DW_PLATE_KG},
+        "mount_health": {"status": "OK", "metrics": {"mid_sweep_slip_deg": 0.1}, "issues": []},
+        "warnings": [],
+    }
+    (folder / "accel_cal_20261218_000000.json").write_text(json.dumps(cal), encoding="utf-8")
+    return npz_path
+
+
 class TestTrialReviewer(unittest.TestCase):
     def test_load_group_average_exclude_and_render(self):
         import matplotlib
@@ -201,6 +294,103 @@ class TestTrialReviewer(unittest.TestCase):
             self.assertIn("ai15", html_txt)
             self.assertTrue(rep["analysis"]["inertial"]["available"])
             self.assertEqual(rep["analysis"]["inertial"]["surge_channel"], "ai15")
+            # Appendix is always present (no accel_cal json here -> no Figure 6, tare flagged absent)
+            self.assertIn("Appendix — Calibration &amp; Deadweight Validation", html_txt)
+            self.assertLess(html_txt.find('id="cal-deadweight-appendix"'), html_txt.find("<footer>"))
+            self.assertIn("No unloaded accel_cal*.json found", html_txt)
+            self.assertFalse(rep["analysis"]["deadweight"]["tare_present"])
+
+    def test_calibration_deadweight_appendix_mass_fit_friction_and_filters(self):
+        """Figure 5 4th Fz row, Figure 6, tare-corrected static vs. dynamic mass, friction cone, filter table."""
+        import contextlib
+        import io
+        from unittest import mock
+        import matplotlib
+        matplotlib.use("Agg")
+        from uofc_hexa.expt import session_report, svg_utils
+
+        g = 9.80665
+        with tempfile.TemporaryDirectory() as td:
+            npz_path = _write_deadweight_session(Path(td) / "dw")
+
+            saved: dict[str, tuple[int, int]] = {}
+            orig_save = svg_utils.save_svg
+
+            def _spy(fig, out_path, **kw):
+                saved[Path(out_path).name] = (svg_utils.count_figure_points(fig), len(fig.axes))
+                return orig_save(fig, out_path, **kw)
+
+            err = io.StringIO()
+            with mock.patch.object(session_report.svg_utils, "save_svg", side_effect=_spy), contextlib.redirect_stderr(err):
+                rep = session_report.generate_html_report(npz_path, out_dir=Path(td) / "rep")
+
+            names = [fp.name for fp in rep["figures"]]
+            self.assertIn("05_surge_pos_and_forces.svg", names)
+            self.assertIn("06_calibration_and_deadweight.svg", names)
+            for fp in rep["figures"]:
+                self.assertEqual(fp.suffix, ".svg")
+                self.assertTrue(fp.is_file())
+            # Figure 5: 4 shared-X rows x 2 columns (unloaded | loaded); Figure 6: 2x2 panels; both lightweight
+            self.assertEqual(saved["05_surge_pos_and_forces.svg"][1], 8)
+            self.assertEqual(saved["06_calibration_and_deadweight.svg"][1], 4)
+            for nm in ("05_surge_pos_and_forces.svg", "06_calibration_and_deadweight.svg"):
+                self.assertLess(saved[nm][0], 50_000)
+                self.assertNotIn(f"{nm} has", err.getvalue())
+
+            dw = rep["analysis"]["deadweight"]
+            self.assertTrue(dw["has_cal"])
+            self.assertEqual((dw["n_unloaded"], dw["n_loaded"]), (4, 4))
+            self.assertEqual(dw["force_lag_ms"], DW_FORCE_LAG)
+            # Empty-plate tare from in-session unloaded moves
+            self.assertTrue(dw["tare_present"])
+            self.assertAlmostEqual(dw["tare"]["right"], DW_TARE_R, delta=0.2)
+            self.assertAlmostEqual(dw["tare"]["left"], DW_TARE_L, delta=0.2)
+            right, left, total = (dw["plates"][p] for p in ("right", "left", "total"))
+            # Static mass = (Fz - tare) / g; Left empty plate ~0 kg despite its -20 N offset
+            self.assertAlmostEqual(right["m_static_kg"], DW_LOAD_KG, delta=0.1)
+            self.assertAlmostEqual(total["m_static_kg"], DW_LOAD_KG, delta=0.1)
+            self.assertAlmostEqual(left["m_static_kg"], 0.0, delta=0.1)
+            self.assertTrue(left["empty"])
+            self.assertFalse(right["empty"])
+            # Dynamic inertial mass from compensated shear vs. lag-shifted calibrated accel
+            self.assertAlmostEqual(right["m_dyn_kg"], DW_LOAD_KG, delta=0.8)
+            self.assertAlmostEqual(total["m_dyn_kg"], DW_LOAD_KG, delta=0.8)
+            self.assertAlmostEqual(left["m_dyn_kg"], 0.0, delta=0.5)
+            self.assertGreater(right["r2"], 0.95)
+            self.assertAlmostEqual(right["agreement_pct"], 100.0, delta=4.0)
+            self.assertLess(right["resid_rms_n"], 1.0)
+            # Friction cone: rigid deadweight -> mu_req,peak ~ a_peak / g, no slip -> lower bound on mu_s
+            self.assertEqual(dw["headline_plate"], "right")
+            self.assertEqual(right["verdict"], "no_slip")
+            self.assertIn("lower bound μ_s ≥", right["bound_text"])
+            self.assertGreater(dw["a_horiz_peak_g"], 0.15)
+            self.assertAlmostEqual(right["mu_req_peak"], dw["a_horiz_peak_g"], delta=0.2 * dw["a_horiz_peak_g"])
+            self.assertAlmostEqual(right["theta_deg"], float(np.degrees(np.arctan(right["mu_req_peak"]))), places=6)
+            # Unloaded post-subtraction residual ~0 N
+            self.assertLess(dw["unloaded_resid"]["Fy"][1], 0.3 * dw["unloaded_resid"]["Fy"][0])
+            # Filter table reflects accel_cal._zero_phase_lowpass exactly (17 ms x 2 = 33 ms at 20 Hz)
+            self.assertEqual(dw["lp_window_ms"], 17)
+            ftxt = " | ".join(" ".join(row) for row in dw["filters"])
+            for frag in ("1000 Hz IO324", "Δt_amp = +4 ms", "two-pass boxcar", "17 ms window × 2 passes = 33 ms",
+                         "0 ms phase lag", "±0.20 s", "Untouched"):
+                self.assertIn(frag, ftxt)
+            # Data-driven suggestions: Left tare -20 N -> retare; accel >= 0.15 g -> no "faster test" nag
+            sug = " ".join(dw["suggestions"])
+            self.assertIn("retare_expt", sug)
+            self.assertIn("Left plate", sug)
+            self.assertNotIn("0.25–0.40 g", sug)
+            self.assertNotIn("ADXL354", sug)
+
+            html_txt = rep["html_path"].read_text(encoding="utf-8")
+            a_pos = html_txt.find('id="cal-deadweight-appendix"')
+            self.assertGreater(a_pos, html_txt.find("5. Time-Aligned Surges"))
+            self.assertLess(a_pos, html_txt.find("<footer>"))
+            for frag in ("Bertec amplifier delay", "K_total", "K_right", "K_left", "Sensitivity S",
+                         "Unloaded Cancellation", "Static mass ΔFz/g", "Dynamic mass m_dyn",
+                         "Friction Cone Bounds", "Filter Properties", "Suggestions / Next Steps",
+                         "06_calibration_and_deadweight.svg"):
+                self.assertIn(frag, html_txt)
+            self.assertNotIn("data:image/png;base64,", html_txt)
 
     def test_svg_utils_forces_svg_and_warns_when_too_many_points(self):
         import io
