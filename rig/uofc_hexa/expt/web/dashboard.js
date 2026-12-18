@@ -24,17 +24,28 @@
     protocols: [],
     subject: { name: "", height_cm: null, leg_length_cm: null },
     scope_catalog: [],
+    gui_state: null,
     home_xyz_mm: [0.0, 0.0, 0.0],
     window_s: 20.0,
   };
 
   const SCOPE_COLORS = ["#38bdf8", "#f59e0b", "#22c55e", "#e879f9"];
   const SCOPE_DEFAULTS = ["sg:ao1", "sg:ao2", "", ""];
+  const ACCEL_SCOPE_COLORS = ["#38bdf8", "#22c55e", "#f59e0b"];
+  const ACCEL_DEFAULT_LABELS = ["Sway", "Surge", "Heave"];
 
   const FONT_MONO = "'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace";
   const FONT_SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
 
   // ==================== Helpers ====================
+
+  function escapeHtml(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
 
   function isFiniteNum(v) {
     return typeof v === "number" && Number.isFinite(v);
@@ -135,6 +146,8 @@
     btnCalAccel: document.getElementById("btn-cal-accel"),
     btnCalAccelLbl: document.getElementById("btn-cal-accel-lbl"),
     btnToggleScope: document.getElementById("btn-toggle-scope"),
+    btnToggleAccelScope: document.getElementById("btn-toggle-accel-scope"),
+    scopesTray: document.getElementById("scopes-tray"),
     scopePanel: document.getElementById("scope-panel"),
     scopeSelects: [
       document.getElementById("scope-ch-0"),
@@ -156,6 +169,25 @@
     btnScopeClose: document.getElementById("btn-scope-close"),
     scopeReadouts: document.getElementById("scope-readouts"),
     cvScope: document.getElementById("cv-scope"),
+    accelScopePanel: document.getElementById("accel-scope-panel"),
+    accelScopeBadge: document.getElementById("accel-scope-badge"),
+    accelColors: [
+      document.getElementById("accel-col-0"),
+      document.getElementById("accel-col-1"),
+      document.getElementById("accel-col-2"),
+    ],
+    accelLabels: [
+      document.getElementById("accel-lbl-0"),
+      document.getElementById("accel-lbl-1"),
+      document.getElementById("accel-lbl-2"),
+    ],
+    accelYlim: document.getElementById("accel-ylim"),
+    accelYmin: document.getElementById("accel-ymin"),
+    accelYmax: document.getElementById("accel-ymax"),
+    btnAccelAutoscale: document.getElementById("btn-accel-autoscale"),
+    btnAccelClose: document.getElementById("btn-accel-close"),
+    accelScopeReadouts: document.getElementById("accel-scope-readouts"),
+    cvAccelScope: document.getElementById("cv-accel-scope"),
   };
 
   // ==================== Global State ====================
@@ -171,6 +203,7 @@
   let lastSummary = null;
   let lastHistory = null;
   let lastScope = null;
+  let lastAccelScope = null;
   let chartsDirty = true;
 
   let scopeOpen = false;
@@ -188,9 +221,21 @@
     }
   } catch (_err) { /* ignore storage restrictions */ }
   let scopeCatalogVer = -1;
+  let scopeYlimMode = "-5.2,5.2";
   let scopeYMin = -5.2;
   let scopeYMax = 5.2;
   let scopeContinuousAuto = false;
+
+  let accelScopeOpen = false;
+  let accelScopeColors = ACCEL_SCOPE_COLORS.slice();
+  let accelScopeYlimMode = "-0.5,0.5";
+  let accelScopeYMin = -0.5;
+  let accelScopeYMax = 0.5;
+  let accelScopeContinuousAuto = false;
+
+  let guiStateRestored = false;
+  let guiStateSaveTimer = null;
+  let pendingGuiStatePatch = {};
   let metaDebounceTimer = null;
 
   let frameCount = 0;
@@ -1190,7 +1235,86 @@
     }),
   };
 
-  // ==================== Optional Live Signal Scope Plot ====================
+  // ==================== Persistent GUI State Helpers ====================
+
+  function buildScopeGuiState() {
+    return {
+      open: Boolean(scopeOpen),
+      channels: scopeSelected.slice(0, 4),
+      colors: scopeColors.slice(0, 4),
+      ylim_mode: String(scopeYlimMode),
+      ymin: Number.isFinite(scopeYMin) ? Number(scopeYMin) : -5.2,
+      ymax: Number.isFinite(scopeYMax) ? Number(scopeYMax) : 5.2,
+    };
+  }
+
+  function buildAccelScopeGuiState() {
+    return {
+      open: Boolean(accelScopeOpen),
+      colors: accelScopeColors.slice(0, 3),
+      ylim_mode: String(accelScopeYlimMode),
+      ymin: Number.isFinite(accelScopeYMin) ? Number(accelScopeYMin) : -0.5,
+      ymax: Number.isFinite(accelScopeYMax) ? Number(accelScopeYMax) : 0.5,
+    };
+  }
+
+  function flushGuiStateSave() {
+    const keys = Object.keys(pendingGuiStatePatch);
+    if (!keys.length) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const patch = pendingGuiStatePatch;
+    pendingGuiStatePatch = {};
+    ws.send(JSON.stringify({ cmd: "save_gui_state", patch: patch }));
+  }
+
+  function queueGuiStateSave(section, data, immediate) {
+    pendingGuiStatePatch[section] = data;
+    if (immediate) {
+      if (guiStateSaveTimer) {
+        clearTimeout(guiStateSaveTimer);
+        guiStateSaveTimer = null;
+      }
+      flushGuiStateSave();
+      return;
+    }
+    if (guiStateSaveTimer) clearTimeout(guiStateSaveTimer);
+    guiStateSaveTimer = setTimeout(() => {
+      guiStateSaveTimer = null;
+      flushGuiStateSave();
+    }, 250);
+  }
+
+  function saveScopeGuiState(immediate) {
+    queueGuiStateSave("scope", buildScopeGuiState(), Boolean(immediate));
+  }
+
+  function saveAccelScopeGuiState(immediate) {
+    queueGuiStateSave("accel_scope", buildAccelScopeGuiState(), Boolean(immediate));
+  }
+
+  function findMatchingYlimOption(selectEl, ylimMode, ymin, ymax) {
+    if (!selectEl) return "custom";
+    const opts = Array.from(selectEl.options || []);
+    if (typeof ylimMode === "string") {
+      for (let i = 0; i < opts.length; i++) {
+        if (opts[i].value === ylimMode) return ylimMode;
+      }
+      if (ylimMode === "auto" || ylimMode === "custom") return ylimMode;
+    }
+    if (isFiniteNum(ymin) && isFiniteNum(ymax)) {
+      for (let i = 0; i < opts.length; i++) {
+        const val = opts[i].value;
+        if (val === "auto" || val === "custom") continue;
+        const parts = val.split(",").map(Number);
+        if (parts.length === 2 && Math.abs(parts[0] - ymin) < 1e-6 && Math.abs(parts[1] - ymax) < 1e-6) {
+          return val;
+        }
+      }
+    }
+    return "custom";
+  }
+
+  // ==================== Optional Live Signal Scope & Accel Scope Plots ====================
 
   function fmtScopeBound(v) {
     if (!Number.isFinite(v)) return "";
@@ -1199,8 +1323,10 @@
     return String(Number(v.toFixed(dec)));
   }
 
-  function computeScopeAutoRange(traces) {
+  function computeScopeAutoRange(traces, headroomFrac, minSpan) {
     if (!Array.isArray(traces) || traces.length === 0) return null;
+    const hf = isFiniteNum(headroomFrac) ? headroomFrac : 0.14;
+    const ms = isFiniteNum(minSpan) ? minSpan : 0.2;
     let lo = Infinity;
     let hi = -Infinity;
     for (let k = 0; k < traces.length; k++) {
@@ -1215,8 +1341,8 @@
     }
     if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
     const rawSpan = hi - lo;
-    const span = rawSpan > 1e-6 ? rawSpan : Math.max(0.2, Math.abs(hi) * 0.1);
-    const pad = span * 0.14;
+    const span = rawSpan > 1e-6 ? rawSpan : Math.max(ms, Math.abs(hi) * 0.1);
+    const pad = span * hf;
     return [lo - pad, hi + pad];
   }
 
@@ -1229,20 +1355,22 @@
     }
   }
 
-  function setScopeFixedYRange(lo, hi, presetVal) {
+  function setScopeFixedYRange(lo, hi, presetVal, persist) {
     if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return false;
     scopeYMin = lo;
     scopeYMax = hi;
     scopeContinuousAuto = false;
-    syncScopeYInputs(lo, hi);
-    if (dom.scopeYlim && presetVal) {
-      dom.scopeYlim.value = presetVal;
+    if (presetVal) {
+      scopeYlimMode = presetVal;
+      if (dom.scopeYlim) dom.scopeYlim.value = presetVal;
     }
+    syncScopeYInputs(lo, hi);
     chartsDirty = true;
+    if (persist) saveScopeGuiState(true);
     return true;
   }
 
-  function applyScopeManualInputs() {
+  function applyScopeManualInputs(persistMode) {
     if (!dom.scopeYmin || !dom.scopeYmax) return;
     const lo = Number(dom.scopeYmin.value);
     const hi = Number(dom.scopeYmax.value);
@@ -1250,18 +1378,70 @@
       scopeYMin = lo;
       scopeYMax = hi;
       scopeContinuousAuto = false;
+      scopeYlimMode = "custom";
       if (dom.scopeYlim) dom.scopeYlim.value = "custom";
       chartsDirty = true;
+      if (persistMode === "immediate") saveScopeGuiState(true);
+      else if (persistMode === "debounced") saveScopeGuiState(false);
     }
   }
 
   function autoscaleScopeOnce() {
     const traces = (lastScope && Array.isArray(lastScope.traces)) ? lastScope.traces : [];
-    const fit = computeScopeAutoRange(traces);
+    const fit = computeScopeAutoRange(traces, 0.14, 0.2);
     if (!fit) return;
-    setScopeFixedYRange(fit[0], fit[1], "custom");
+    setScopeFixedYRange(fit[0], fit[1], "custom", true);
     if (dom.scopeYmin) dom.scopeYmin.value = fmtScopeBound(fit[0]);
     if (dom.scopeYmax) dom.scopeYmax.value = fmtScopeBound(fit[1]);
+  }
+
+  function syncAccelScopeYInputs(lo, hi) {
+    if (dom.accelYmin && document.activeElement !== dom.accelYmin) {
+      dom.accelYmin.value = fmtScopeBound(lo);
+    }
+    if (dom.accelYmax && document.activeElement !== dom.accelYmax) {
+      dom.accelYmax.value = fmtScopeBound(hi);
+    }
+  }
+
+  function setAccelScopeFixedYRange(lo, hi, presetVal, persist) {
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return false;
+    accelScopeYMin = lo;
+    accelScopeYMax = hi;
+    accelScopeContinuousAuto = false;
+    if (presetVal) {
+      accelScopeYlimMode = presetVal;
+      if (dom.accelYlim) dom.accelYlim.value = presetVal;
+    }
+    syncAccelScopeYInputs(lo, hi);
+    chartsDirty = true;
+    if (persist) saveAccelScopeGuiState(true);
+    return true;
+  }
+
+  function applyAccelScopeManualInputs(persistMode) {
+    if (!dom.accelYmin || !dom.accelYmax) return;
+    const lo = Number(dom.accelYmin.value);
+    const hi = Number(dom.accelYmax.value);
+    if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+      accelScopeYMin = lo;
+      accelScopeYMax = hi;
+      accelScopeContinuousAuto = false;
+      accelScopeYlimMode = "custom";
+      if (dom.accelYlim) dom.accelYlim.value = "custom";
+      chartsDirty = true;
+      if (persistMode === "immediate") saveAccelScopeGuiState(true);
+      else if (persistMode === "debounced") saveAccelScopeGuiState(false);
+    }
+  }
+
+  function autoscaleAccelScopeOnce() {
+    const traces = (lastAccelScope && Array.isArray(lastAccelScope.traces)) ? lastAccelScope.traces : [];
+    const fit = computeScopeAutoRange(traces, 0.10, 0.04);
+    if (!fit) return;
+    setAccelScopeFixedYRange(fit[0], fit[1], "custom", true);
+    if (dom.accelYmin) dom.accelYmin.value = fmtScopeBound(fit[0]);
+    if (dom.accelYmax) dom.accelYmax.value = fmtScopeBound(fit[1]);
   }
 
   class ScopePlot {
@@ -1291,7 +1471,7 @@
       let yHi = scopeYMax;
       const traces = (scopeData && Array.isArray(scopeData.traces)) ? scopeData.traces : [];
       if (scopeContinuousAuto) {
-        const fit = computeScopeAutoRange(traces);
+        const fit = computeScopeAutoRange(traces, 0.14, 0.2);
         if (fit) {
           yLo = fit[0];
           yHi = fit[1];
@@ -1396,7 +1576,162 @@
     }
   }
 
+  class AccelScopePlot {
+    constructor(canvasEl) {
+      this.surface = new HiDPICanvas(canvasEl, () => { chartsDirty = true; });
+    }
+
+    draw(accelData) {
+      if (!accelScopeOpen) return;
+      const ctx = this.surface.begin();
+      const w = this.surface.w;
+      const h = this.surface.h;
+      if (w < 30 || h < 20) return;
+
+      const padL = 52;
+      const padR = 12;
+      const padT = 8;
+      const padB = 20;
+      const plotW = Math.max(10, w - padL - padR);
+      const plotH = Math.max(10, h - padT - padB);
+      const winS = (accelData && isFiniteNum(accelData.window_s) && accelData.window_s > 0)
+        ? accelData.window_s
+        : ((lastHistory && isFiniteNum(lastHistory.window_s) && lastHistory.window_s > 0)
+          ? lastHistory.window_s
+          : (geom.window_s || 20.0));
+
+      let yLo = accelScopeYMin;
+      let yHi = accelScopeYMax;
+      const traces = (accelData && Array.isArray(accelData.traces)) ? accelData.traces : [];
+      if (accelScopeContinuousAuto) {
+        const fit = computeScopeAutoRange(traces, 0.10, 0.04);
+        if (fit) {
+          yLo = fit[0];
+          yHi = fit[1];
+          accelScopeYMin = yLo;
+          accelScopeYMax = yHi;
+          syncAccelScopeYInputs(yLo, yHi);
+        }
+      }
+      if (!Number.isFinite(yLo) || !Number.isFinite(yHi) || yHi <= yLo) {
+        yLo = -0.5;
+        yHi = 0.5;
+      }
+
+      const px = (tRel) => padL + ((tRel + winS) / winS) * plotW;
+      const py = (y) => padT + (1.0 - (y - yLo) / (yHi - yLo)) * plotH;
+
+      ctx.fillStyle = "#0e151e";
+      ctx.fillRect(padL, padT, plotW, plotH);
+
+      // Horizontal Y grid lines
+      const yStep = niceStep(yHi - yLo, 4);
+      const yStart = Math.ceil(yLo / yStep) * yStep;
+      ctx.font = "10px " + FONT_MONO;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.lineWidth = 1;
+      for (let yv = yStart; yv <= yHi + yStep * 0.01; yv += yStep) {
+        const yy = Math.round(py(yv)) + 0.5;
+        if (yy < padT || yy > padT + plotH) continue;
+        const isZero = Math.abs(yv) < yStep * 1e-6;
+        if (!isZero) {
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.11)";
+          ctx.beginPath();
+          ctx.moveTo(padL, yy);
+          ctx.lineTo(padL + plotW, yy);
+          ctx.stroke();
+        }
+        ctx.fillStyle = isZero ? "#cbd5e1" : "#64748b";
+        ctx.fillText(fmtTick(yv, yStep), padL - 5, yy);
+      }
+
+      // Dedicated crisp 0 g horizontal reference line
+      if (yLo <= 0 && yHi >= 0) {
+        const y0 = Math.round(py(0)) + 0.5;
+        if (y0 >= padT && y0 <= padT + plotH) {
+          ctx.save();
+          ctx.strokeStyle = "rgba(226, 232, 240, 0.36)";
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(padL, y0);
+          ctx.lineTo(padL + plotW, y0);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // Vertical time grid lines
+      const xStep = niceStep(winS, 5);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.lineWidth = 1;
+      for (let xv = -Math.floor(winS / xStep) * xStep; xv <= 0.001; xv += xStep) {
+        const xx = Math.round(px(xv)) + 0.5;
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.09)";
+        ctx.beginPath();
+        ctx.moveTo(xx, padT);
+        ctx.lineTo(xx, padT + plotH);
+        ctx.stroke();
+        ctx.fillStyle = "#64748b";
+        ctx.fillText(xv === 0 ? "0s" : String(Math.round(xv)) + "s", xx, padT + plotH + 3);
+      }
+
+      ctx.strokeStyle = "#263648";
+      ctx.strokeRect(padL + 0.5, padT + 0.5, plotW - 1, plotH - 1);
+
+      // Clip & draw 3 accelerometer traces (thick 2.8 px)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, padT, plotW, plotH);
+      ctx.clip();
+
+      if (traces.length === 0) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "11px " + FONT_SANS;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("Waiting for accelerometer stream...", padL + plotW * 0.5, padT + plotH * 0.5);
+      } else {
+        const sharedT = Array.isArray(accelData && accelData.t) ? accelData.t : [];
+        for (let k = 0; k < traces.length; k++) {
+          const tr = traces[k];
+          const ts = Array.isArray(tr.t) ? tr.t : sharedT;
+          const vs = tr.v || [];
+          const n = Math.min(ts.length, vs.length);
+          const col = accelScopeColors[k % accelScopeColors.length];
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 2.8;
+          ctx.lineJoin = "round";
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          let pen = false;
+          for (let i = 0; i < n; i++) {
+            const tv = ts[i];
+            const vv = vs[i];
+            if (isFiniteNum(tv) && isFiniteNum(vv)) {
+              const sx = px(tv);
+              const sy = py(vv);
+              if (!pen) {
+                ctx.moveTo(sx, sy);
+                pen = true;
+              } else {
+                ctx.lineTo(sx, sy);
+              }
+            } else {
+              pen = false;
+            }
+          }
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+  }
+
   const scopePlot = new ScopePlot(dom.cvScope);
+  const accelScopePlot = new AccelScopePlot(dom.cvAccelScope);
 
   // ==================== Protocol Picker, Subject Metadata & Scope Helpers ====================
 
@@ -1594,7 +1929,7 @@
         }
         sel.appendChild(og);
       }
-      if (sel.value !== wanted) {
+      if (items.length > 0 && sel.value !== wanted) {
         scopeSelected[s] = sel.value;
       }
     }
@@ -1624,6 +1959,15 @@
     ws.send(JSON.stringify({ cmd: "scope_set", channels: active }));
   }
 
+  function sendAccelScopeToggle() {
+    if (!accelScopeOpen) {
+      lastAccelScope = null;
+      chartsDirty = true;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ cmd: "accel_scope_toggle", open: Boolean(accelScopeOpen) }));
+  }
+
   function fmtMonoNum2(v) {
     if (!isFiniteNum(v)) return "   -- ";
     const s = (v >= 0 ? "+" : "") + v.toFixed(2);
@@ -1650,13 +1994,13 @@
         continue;
       }
       const col = scopeColors[slotIdx % scopeColors.length];
-      const unit = tr.unit ? " " + tr.unit : "";
+      const unit = tr.unit ? " " + escapeHtml(tr.unit) : "";
       const curStr = fmtMonoNum2(tr.last) + unit;
       const rngStr = "[" + fmtMonoNum2(tr.min) + ".." + fmtMonoNum2(tr.max) + "]";
       slots[slotIdx] =
         "<span class='scope-ro-item'>" +
         "<i class='scope-ro-sw' style='border-color:" + col + "'></i>" +
-        "<strong style='color:" + col + "'>" + tr.id + "</strong> " +
+        "<strong style='color:" + col + "'>" + escapeHtml(tr.id) + "</strong> " +
         "<span class='scope-ro-val'>" + curStr + "</span> " +
         "<span class='scope-ro-range'>" + rngStr + "</span>" +
         "</span>";
@@ -1664,18 +2008,214 @@
     dom.scopeReadouts.innerHTML = slots.join("");
   }
 
-  function setScopeOpen(open) {
+  function updateAccelScopeReadouts(accelData) {
+    if (!accelScopeOpen) return;
+
+    // Update calibration mode badge
+    if (dom.accelScopeBadge && accelData) {
+      const mode = String(accelData.cal_mode || "uncalibrated").toLowerCase();
+      const note = String(accelData.scale_note || "");
+      let badgeTxt = "Uncal 0.40 V/g";
+      let badgeCls = "badge accel-cal-badge cal-uncal";
+      if (mode === "calibrated") {
+        badgeTxt = "Calibrated 3×3";
+        badgeCls = "badge accel-cal-badge cal-ok";
+      } else if (mode === "calibrated_2d") {
+        badgeTxt = "Calibrated 2D";
+        badgeCls = "badge accel-cal-badge cal-2d";
+      }
+      setTextIfChanged(dom.accelScopeBadge, badgeTxt);
+      if (dom.accelScopeBadge.className !== badgeCls) dom.accelScopeBadge.className = badgeCls;
+      const tip = note || badgeTxt;
+      if (dom.accelScopeBadge.title !== tip) dom.accelScopeBadge.title = tip;
+    }
+
+    const traces = (accelData && Array.isArray(accelData.traces)) ? accelData.traces : [];
+
+    // Update color-picker axis labels live from trace labels
+    for (let i = 0; i < dom.accelLabels.length; i++) {
+      const tr = traces[i];
+      const lbl = (tr && tr.label) ? String(tr.label) : ACCEL_DEFAULT_LABELS[i];
+      if (dom.accelLabels[i]) setTextIfChanged(dom.accelLabels[i], lbl);
+      if (dom.accelColors[i]) {
+        const tip = "Pick " + lbl + " trace color";
+        if (dom.accelColors[i].title !== tip) dom.accelColors[i].title = tip;
+      }
+    }
+
+    if (!dom.accelScopeReadouts) return;
+    if (!traces.length) {
+      dom.accelScopeReadouts.innerHTML = "<span style='color:#64748b'>Waiting for accelerometer data...</span>";
+      return;
+    }
+
+    const slots = ["", "", ""];
+    for (let i = 0; i < 3; i++) {
+      const tr = traces[i];
+      if (!tr) {
+        slots[i] = "<span class='scope-ro-item'></span>";
+        continue;
+      }
+      const col = accelScopeColors[i % accelScopeColors.length];
+      const lbl = tr.label || tr.id || ACCEL_DEFAULT_LABELS[i];
+      const unit = tr.unit ? " " + escapeHtml(tr.unit) : " g";
+      const curStr = fmtMonoNum2(tr.last) + unit;
+      const rngStr = "[" + fmtMonoNum2(tr.min) + ".." + fmtMonoNum2(tr.max) + "]";
+      slots[i] =
+        "<span class='scope-ro-item'>" +
+        "<i class='scope-ro-sw' style='border-color:" + col + "'></i>" +
+        "<strong style='color:" + col + "'>" + escapeHtml(lbl) + "</strong> " +
+        "<span class='scope-ro-val'>" + curStr + "</span> " +
+        "<span class='scope-ro-range'>" + rngStr + "</span>" +
+        "</span>";
+    }
+    dom.accelScopeReadouts.innerHTML = slots.join("");
+  }
+
+  function syncScopesTrayLayout() {
+    const anyOpen = scopeOpen || accelScopeOpen;
+    const bothOpen = scopeOpen && accelScopeOpen;
+    if (dom.scopesTray) {
+      dom.scopesTray.classList.toggle("hidden", !anyOpen);
+      dom.scopesTray.classList.toggle("both-open", bothOpen);
+    }
+  }
+
+  function syncAllCanvasSizes() {
+    copPlot.surface.syncSize();
+    Object.values(charts).forEach((c) => c.surface.syncSize());
+    if (scopeOpen) scopePlot.surface.syncSize();
+    if (accelScopeOpen) accelScopePlot.surface.syncSize();
+    scene3d.resize();
+    chartsDirty = true;
+  }
+
+  function setScopeOpen(open, persist) {
     scopeOpen = Boolean(open);
-    dom.scopePanel.classList.toggle("hidden", !scopeOpen);
-    dom.btnToggleScope.classList.toggle("active", scopeOpen);
+    if (dom.scopePanel) dom.scopePanel.classList.toggle("hidden", !scopeOpen);
+    if (dom.btnToggleScope) dom.btnToggleScope.classList.toggle("active", scopeOpen);
+    syncScopesTrayLayout();
     sendScopeSelection();
-    requestAnimationFrame(() => {
-      copPlot.surface.syncSize();
-      Object.values(charts).forEach((c) => c.surface.syncSize());
-      scopePlot.surface.syncSize();
-      scene3d.resize();
-      chartsDirty = true;
-    });
+    if (scopeOpen) updateScopeReadouts(lastScope);
+    if (persist !== false) saveScopeGuiState(true);
+    requestAnimationFrame(syncAllCanvasSizes);
+  }
+
+  function setAccelScopeOpen(open, persist) {
+    accelScopeOpen = Boolean(open);
+    if (dom.accelScopePanel) dom.accelScopePanel.classList.toggle("hidden", !accelScopeOpen);
+    if (dom.btnToggleAccelScope) dom.btnToggleAccelScope.classList.toggle("active", accelScopeOpen);
+    syncScopesTrayLayout();
+    sendAccelScopeToggle();
+    if (accelScopeOpen) updateAccelScopeReadouts(lastAccelScope);
+    if (persist !== false) saveAccelScopeGuiState(true);
+    requestAnimationFrame(syncAllCanvasSizes);
+  }
+
+  function restoreGuiState(gs) {
+    if (!gs || typeof gs !== "object") return { hasScopeOpen: false, hasAccelOpen: false };
+    let restoredScopeOpen = false;
+    let restoredAccelOpen = false;
+    let hasScopeOpen = false;
+    let hasAccelOpen = false;
+
+    const sc = gs.scope;
+    if (sc && typeof sc === "object") {
+      if (Array.isArray(sc.channels)) {
+        for (let i = 0; i < 4; i++) {
+          scopeSelected[i] = typeof sc.channels[i] === "string" ? sc.channels[i] : "";
+        }
+      }
+      if (Array.isArray(sc.colors)) {
+        for (let i = 0; i < SCOPE_COLORS.length; i++) {
+          const c = sc.colors[i];
+          if (typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c)) {
+            scopeColors[i] = c;
+            if (dom.scopeColors[i]) dom.scopeColors[i].value = c;
+          }
+        }
+        try { localStorage.setItem("hexapod_scope_colors", JSON.stringify(scopeColors)); } catch (_err) { /* ignore */ }
+      }
+      const lo = Number(sc.ymin);
+      const hi = Number(sc.ymax);
+      const mode = findMatchingYlimOption(dom.scopeYlim, sc.ylim_mode, lo, hi);
+      scopeYlimMode = mode;
+      if (mode === "auto") {
+        scopeContinuousAuto = true;
+        if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+          scopeYMin = lo;
+          scopeYMax = hi;
+        }
+        syncScopeYInputs(scopeYMin, scopeYMax);
+        if (dom.scopeYlim) dom.scopeYlim.value = "auto";
+      } else if (mode === "custom") {
+        scopeContinuousAuto = false;
+        if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+          scopeYMin = lo;
+          scopeYMax = hi;
+        }
+        syncScopeYInputs(scopeYMin, scopeYMax);
+        if (dom.scopeYlim) dom.scopeYlim.value = "custom";
+      } else {
+        const parts = mode.split(",").map(Number);
+        if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > parts[0]) {
+          setScopeFixedYRange(parts[0], parts[1], mode, false);
+        } else if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+          setScopeFixedYRange(lo, hi, "custom", false);
+        }
+      }
+      if (typeof sc.open === "boolean") {
+        restoredScopeOpen = sc.open;
+        hasScopeOpen = true;
+      }
+    }
+
+    const ac = gs.accel_scope;
+    if (ac && typeof ac === "object") {
+      if (Array.isArray(ac.colors)) {
+        for (let i = 0; i < ACCEL_SCOPE_COLORS.length; i++) {
+          const c = ac.colors[i];
+          if (typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c)) {
+            accelScopeColors[i] = c;
+            if (dom.accelColors[i]) dom.accelColors[i].value = c;
+          }
+        }
+      }
+      const lo = Number(ac.ymin);
+      const hi = Number(ac.ymax);
+      const mode = findMatchingYlimOption(dom.accelYlim, ac.ylim_mode, lo, hi);
+      accelScopeYlimMode = mode;
+      if (mode === "auto") {
+        accelScopeContinuousAuto = true;
+        if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+          accelScopeYMin = lo;
+          accelScopeYMax = hi;
+        }
+        syncAccelScopeYInputs(accelScopeYMin, accelScopeYMax);
+        if (dom.accelYlim) dom.accelYlim.value = "auto";
+      } else if (mode === "custom") {
+        accelScopeContinuousAuto = false;
+        if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+          accelScopeYMin = lo;
+          accelScopeYMax = hi;
+        }
+        syncAccelScopeYInputs(accelScopeYMin, accelScopeYMax);
+        if (dom.accelYlim) dom.accelYlim.value = "custom";
+      } else {
+        const parts = mode.split(",").map(Number);
+        if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > parts[0]) {
+          setAccelScopeFixedYRange(parts[0], parts[1], mode, false);
+        } else if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+          setAccelScopeFixedYRange(lo, hi, "custom", false);
+        }
+      }
+      if (typeof ac.open === "boolean") {
+        restoredAccelOpen = ac.open;
+        hasAccelOpen = true;
+      }
+    }
+
+    return { hasScopeOpen, restoredScopeOpen, hasAccelOpen, restoredAccelOpen };
   }
 
   // ==================== UI & Telemetry Updates ====================
@@ -2121,11 +2661,11 @@
 
   // Optional Scope controls
   dom.btnToggleScope.addEventListener("click", () => {
-    setScopeOpen(!scopeOpen);
+    setScopeOpen(!scopeOpen, true);
     dom.btnToggleScope.blur();
   });
   dom.btnScopeClose.addEventListener("click", () => {
-    setScopeOpen(false);
+    setScopeOpen(false, true);
     dom.btnScopeClose.blur();
   });
   dom.btnScopeClear.addEventListener("click", () => {
@@ -2139,14 +2679,17 @@
     const val = dom.scopeYlim.value;
     if (val === "auto") {
       scopeContinuousAuto = true;
+      scopeYlimMode = "auto";
       chartsDirty = true;
+      saveScopeGuiState(true);
     } else if (val === "custom") {
       scopeContinuousAuto = false;
-      applyScopeManualInputs();
+      scopeYlimMode = "custom";
+      applyScopeManualInputs("immediate");
     } else {
       const parts = val.split(",").map(Number);
       if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > parts[0]) {
-        setScopeFixedYRange(parts[0], parts[1], val);
+        setScopeFixedYRange(parts[0], parts[1], val, true);
       }
     }
     dom.scopeYlim.blur();
@@ -2160,9 +2703,9 @@
   }
   [dom.scopeYmin, dom.scopeYmax].forEach((inp) => {
     if (!inp) return;
-    inp.addEventListener("input", applyScopeManualInputs);
+    inp.addEventListener("input", () => applyScopeManualInputs("debounced"));
     inp.addEventListener("change", () => {
-      applyScopeManualInputs();
+      applyScopeManualInputs("immediate");
       inp.blur();
     });
   });
@@ -2171,20 +2714,83 @@
     sel.addEventListener("change", () => {
       scopeSelected[idx] = sel.value;
       sendScopeSelection();
+      saveScopeGuiState(true);
       chartsDirty = true;
       sel.blur();
     });
   });
   dom.scopeColors.forEach((inp, idx) => {
     if (!inp) return;
-    const onColor = () => {
+    const onColor = (immediate) => {
       scopeColors[idx] = inp.value;
       try { localStorage.setItem("hexapod_scope_colors", JSON.stringify(scopeColors)); } catch (_err) { /* ignore */ }
       if (lastScope) updateScopeReadouts(lastScope);
       chartsDirty = true;
+      saveScopeGuiState(immediate);
     };
-    inp.addEventListener("input", onColor);
-    inp.addEventListener("change", () => { onColor(); inp.blur(); });
+    inp.addEventListener("input", () => onColor(false));
+    inp.addEventListener("change", () => { onColor(true); inp.blur(); });
+  });
+
+  // Dedicated Accelerometer Scope (g) controls
+  if (dom.btnToggleAccelScope) {
+    dom.btnToggleAccelScope.addEventListener("click", () => {
+      setAccelScopeOpen(!accelScopeOpen, true);
+      dom.btnToggleAccelScope.blur();
+    });
+  }
+  if (dom.btnAccelClose) {
+    dom.btnAccelClose.addEventListener("click", () => {
+      setAccelScopeOpen(false, true);
+      dom.btnAccelClose.blur();
+    });
+  }
+  if (dom.accelYlim) {
+    dom.accelYlim.addEventListener("change", () => {
+      const val = dom.accelYlim.value;
+      if (val === "auto") {
+        accelScopeContinuousAuto = true;
+        accelScopeYlimMode = "auto";
+        chartsDirty = true;
+        saveAccelScopeGuiState(true);
+      } else if (val === "custom") {
+        accelScopeContinuousAuto = false;
+        accelScopeYlimMode = "custom";
+        applyAccelScopeManualInputs("immediate");
+      } else {
+        const parts = val.split(",").map(Number);
+        if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > parts[0]) {
+          setAccelScopeFixedYRange(parts[0], parts[1], val, true);
+        }
+      }
+      dom.accelYlim.blur();
+    });
+  }
+  if (dom.btnAccelAutoscale) {
+    dom.btnAccelAutoscale.addEventListener("click", () => {
+      flashButton(dom.btnAccelAutoscale);
+      autoscaleAccelScopeOnce();
+      dom.btnAccelAutoscale.blur();
+    });
+  }
+  [dom.accelYmin, dom.accelYmax].forEach((inp) => {
+    if (!inp) return;
+    inp.addEventListener("input", () => applyAccelScopeManualInputs("debounced"));
+    inp.addEventListener("change", () => {
+      applyAccelScopeManualInputs("immediate");
+      inp.blur();
+    });
+  });
+  dom.accelColors.forEach((inp, idx) => {
+    if (!inp) return;
+    const onColor = (immediate) => {
+      accelScopeColors[idx] = inp.value;
+      if (lastAccelScope) updateAccelScopeReadouts(lastAccelScope);
+      chartsDirty = true;
+      saveAccelScopeGuiState(immediate);
+    };
+    inp.addEventListener("input", () => onColor(false));
+    inp.addEventListener("change", () => { onColor(true); inp.blur(); });
   });
 
   window.addEventListener("keydown", (ev) => {
@@ -2213,13 +2819,7 @@
   });
 
   // Handle DPR / display switch cleanly
-  window.addEventListener("resize", () => {
-    copPlot.surface.syncSize();
-    Object.values(charts).forEach((c) => c.surface.syncSize());
-    scopePlot.surface.syncSize();
-    scene3d.resize();
-    chartsDirty = true;
-  });
+  window.addEventListener("resize", syncAllCanvasSizes);
 
   // ==================== Geometry Bootstrap & WebSocket ====================
 
@@ -2247,8 +2847,20 @@
       populateProtocolSelect(geom.protocols, geom.protocol_path);
       syncSubjectInputs(geom.subject);
     }
+
+    let restored = null;
+    if (!guiStateRestored && geom.gui_state && typeof geom.gui_state === "object") {
+      restored = restoreGuiState(geom.gui_state);
+      guiStateRestored = true;
+    }
+
     scopeCatalogVer = Array.isArray(geom.scope_catalog) ? geom.scope_catalog.length : 0;
     populateScopeSelects(geom.scope_catalog);
+
+    if (restored) {
+      if (restored.hasScopeOpen) setScopeOpen(restored.restoredScopeOpen, false);
+      if (restored.hasAccelOpen) setAccelScopeOpen(restored.restoredAccelOpen, false);
+    }
 
     if (geom.scene) {
       scene3d.init(geom.scene);
@@ -2288,6 +2900,8 @@
       if (scopeOpen) {
         sendScopeSelection();
       }
+      sendAccelScopeToggle();
+      flushGuiStateSave();
     };
 
     // Never block onmessage — keep only the newest message!
@@ -2341,6 +2955,10 @@
         lastScope = msg.scope;
         if (scopeOpen) updateScopeReadouts(lastScope);
       }
+      if (msg.accel_scope !== undefined && msg.accel_scope !== null) {
+        lastAccelScope = msg.accel_scope;
+        if (accelScopeOpen) updateAccelScopeReadouts(lastAccelScope);
+      }
 
       updateUI(lastSummary, lastScene, lastHistory);
       if (lastScene) scene3d.apply(lastScene);
@@ -2359,6 +2977,7 @@
       charts.sd.draw(lastHistory, lastSummary);
       charts.stable.draw(lastHistory, lastSummary);
       if (scopeOpen) scopePlot.draw(lastScope);
+      if (accelScopeOpen) accelScopePlot.draw(lastAccelScope);
     }
 
     // Always render 3D scene so OrbitControls stay silky 60 fps

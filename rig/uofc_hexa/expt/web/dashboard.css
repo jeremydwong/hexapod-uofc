@@ -1015,18 +1015,54 @@ body {
   background: #38bdf8;
 }
 
-/* ==================== Optional Live Scope Drawer ==================== */
+.btn-accel-scope {
+  background: rgba(34, 197, 94, 0.10);
+}
+
+.btn-accel-scope:hover {
+  border-color: var(--accent-green);
+  background: rgba(34, 197, 94, 0.22);
+  color: #ffffff;
+}
+
+.btn-accel-scope.active {
+  border-color: var(--accent-green);
+  background: rgba(34, 197, 94, 0.26);
+  color: #ffffff;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.22);
+}
+
+.btn-accel-scope.active .scope-dot {
+  background: #22c55e;
+}
+
+/* ==================== Bottom Scopes Tray & Drawers ==================== */
+
+.scopes-tray {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 6px;
+  padding: 0 6px 6px 6px;
+  min-width: 0;
+}
 
 .scope-panel {
-  flex: 0 0 215px;
-  height: 215px;
-  margin: 0 6px 6px 6px;
+  flex: 1 1 50%;
+  min-width: 0;
+  height: 185px;
+  margin: 0;
 }
 
 .scope-hdr {
-  flex: 0 0 28px;
-  height: 28px;
-  gap: 8px;
+  flex: 0 0 auto;
+  height: auto;
+  min-height: 28px;
+  padding: 2px 8px;
+  flex-wrap: wrap;
+  row-gap: 3px;
+  column-gap: 8px;
 }
 
 .scope-selectors {
@@ -1038,11 +1074,55 @@ body {
   overflow: hidden;
 }
 
+.accel-selectors {
+  gap: 8px;
+  overflow: visible;
+  flex-wrap: wrap;
+}
+
 .scope-ch {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
+}
+
+.accel-ch {
+  cursor: pointer;
+}
+
+.accel-ch-lbl {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.accel-cal-badge {
+  height: 18px;
+  padding: 0 6px;
+  font-size: 10px;
+  max-width: 150px;
+  flex-shrink: 0;
+}
+
+.accel-cal-badge.cal-ok {
+  background: rgba(34, 197, 94, 0.20);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.48);
+}
+
+.accel-cal-badge.cal-2d {
+  background: rgba(20, 184, 166, 0.20);
+  color: #5eead4;
+  border: 1px solid rgba(20, 184, 166, 0.48);
+}
+
+.accel-cal-badge.cal-uncal {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.50);
 }
 
 .scope-color {
@@ -1073,10 +1153,23 @@ body {
   height: 20px;
   font-size: 10.5px;
   max-width: 210px;
+  min-width: 0;
 }
 
 .scope-ylim {
   max-width: 132px;
+}
+
+.scopes-tray.both-open .scope-select {
+  max-width: 112px;
+}
+
+.scopes-tray.both-open .scope-ylim {
+  max-width: 108px;
+}
+
+.scopes-tray.both-open .scope-y-inp {
+  width: 48px;
 }
 
 .scope-y-pair {
@@ -1123,6 +1216,7 @@ body {
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 
 .scope-readouts {
@@ -1141,6 +1235,10 @@ body {
   color: var(--text-secondary);
   overflow: hidden;
   white-space: pre;
+}
+
+.accel-scope-readouts {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .scope-ro-item {
@@ -1229,6 +1327,29 @@ body {
   }
 }
 
+@media (max-width: 1100px) {
+  .scopes-tray {
+    flex-direction: column;
+  }
+  .scopes-tray .scope-panel {
+    flex: 0 0 185px;
+    height: 185px;
+  }
+  .scopes-tray.both-open .scope-panel {
+    flex: 0 0 155px;
+    height: 155px;
+  }
+  .scopes-tray.both-open .scope-select {
+    max-width: 180px;
+  }
+  .scopes-tray.both-open .scope-ylim {
+    max-width: 132px;
+  }
+  .scopes-tray.both-open .scope-y-inp {
+    width: 56px;
+  }
+}
+
 @media (min-width: 2200px) {
   :root {
     --topbar-h: 54px;
@@ -1239,6 +1360,11 @@ body {
   .panel-hdr {
     flex: 0 0 27px;
     height: 27px;
+  }
+  .panel-hdr.scope-hdr {
+    flex: 0 0 auto;
+    height: auto;
+    min-height: 30px;
   }
   .panel-title {
     font-size: 12.5px;

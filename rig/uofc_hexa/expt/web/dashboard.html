@@ -156,6 +156,9 @@
       <button id="btn-toggle-scope" class="btn-scope" type="button" title="Toggle live signal scope (DAC triggers, aux AI, or custom Python variables)">
         <span class="scope-dot"></span>Scope
       </button>
+      <button id="btn-toggle-accel-scope" class="btn-scope btn-accel-scope" type="button" title="Toggle live 3-axis Accelerometer Scope in g (calibrated S matrix or ADXL354 0.40 V/g)">
+        <span class="scope-dot accel-scope-dot"></span>Accel (g)
+      </button>
     </div>
   </div>
 
@@ -301,38 +304,75 @@
     </section>
   </main>
 
-  <!-- Optional Lightweight Live Signal Scope Drawer (hidden until toggled) -->
-  <section id="scope-panel" class="panel scope-panel hidden" aria-label="Live Signal Scope">
-    <div class="panel-hdr scope-hdr">
-      <span class="panel-title">Live Scope</span>
-      <div class="scope-selectors">
-        <label class="scope-ch"><input id="scope-col-0" class="scope-color" type="color" value="#38bdf8" title="Pick Ch 1 trace color" aria-label="Ch 1 color"><select id="scope-ch-0" class="scope-select"></select></label>
-        <label class="scope-ch"><input id="scope-col-1" class="scope-color" type="color" value="#f59e0b" title="Pick Ch 2 trace color" aria-label="Ch 2 color"><select id="scope-ch-1" class="scope-select"></select></label>
-        <label class="scope-ch"><input id="scope-col-2" class="scope-color" type="color" value="#22c55e" title="Pick Ch 3 trace color" aria-label="Ch 3 color"><select id="scope-ch-2" class="scope-select"></select></label>
-        <label class="scope-ch"><input id="scope-col-3" class="scope-color" type="color" value="#e879f9" title="Pick Ch 4 trace color" aria-label="Ch 4 color"><select id="scope-ch-3" class="scope-select"></select></label>
+  <!-- Bottom Scopes Tray (zero vertical space when both drawers are closed) -->
+  <div id="scopes-tray" class="scopes-tray hidden">
+    <!-- Optional Lightweight Live Signal Scope Drawer (hidden until toggled) -->
+    <section id="scope-panel" class="panel scope-panel hidden" aria-label="Live Signal Scope">
+      <div class="panel-hdr scope-hdr">
+        <span class="panel-title">Live Scope</span>
+        <div class="scope-selectors">
+          <label class="scope-ch"><input id="scope-col-0" class="scope-color" type="color" value="#38bdf8" title="Pick Ch 1 trace color" aria-label="Ch 1 color"><select id="scope-ch-0" class="scope-select"></select></label>
+          <label class="scope-ch"><input id="scope-col-1" class="scope-color" type="color" value="#f59e0b" title="Pick Ch 2 trace color" aria-label="Ch 2 color"><select id="scope-ch-1" class="scope-select"></select></label>
+          <label class="scope-ch"><input id="scope-col-2" class="scope-color" type="color" value="#22c55e" title="Pick Ch 3 trace color" aria-label="Ch 3 color"><select id="scope-ch-2" class="scope-select"></select></label>
+          <label class="scope-ch"><input id="scope-col-3" class="scope-color" type="color" value="#e879f9" title="Pick Ch 4 trace color" aria-label="Ch 4 color"><select id="scope-ch-3" class="scope-select"></select></label>
+        </div>
+        <div class="scope-controls">
+          <select id="scope-ylim" class="scope-select scope-ylim" title="Quick Y-axis scale presets (holds fixed scale)">
+            <option value="-5.2,5.2" selected>±5.2 V (IO324)</option>
+            <option value="0,5.5">0..5.5 V (TTL)</option>
+            <option value="-0.2,2.2">0..2.2 V (ADXL354)</option>
+            <option value="custom">Custom Y</option>
+            <option value="auto">Continuous Auto</option>
+          </select>
+          <label class="scope-y-pair" title="Manual fixed Y-axis bottom and top limits">
+            <span class="scope-y-lbl">Y</span>
+            <input id="scope-ymin" class="scope-y-inp" type="number" step="any" value="-5.2" aria-label="Scope Y min">
+            <span class="scope-y-sep">..</span>
+            <input id="scope-ymax" class="scope-y-inp" type="number" step="any" value="5.2" aria-label="Scope Y max">
+          </label>
+          <button id="btn-scope-autoscale" class="btn-mini btn-scope-auto" type="button" title="Snap Y min/max once to fit all active traces, then hold fixed">Autoscale</button>
+          <button id="btn-scope-clear" class="btn-mini" type="button" title="Clear custom Python scope circular buffers">Clear</button>
+          <button id="btn-scope-close" class="btn-mini" type="button" title="Hide Scope panel (zero overhead when closed)">&times;</button>
+        </div>
       </div>
-      <div class="scope-controls">
-        <select id="scope-ylim" class="scope-select scope-ylim" title="Quick Y-axis scale presets (holds fixed scale)">
-          <option value="-5.2,5.2" selected>±5.2 V (IO324)</option>
-          <option value="0,5.5">0..5.5 V (TTL)</option>
-          <option value="-0.2,2.2">0..2.2 V (ADXL354)</option>
-          <option value="custom">Custom Y</option>
-          <option value="auto">Continuous Auto</option>
-        </select>
-        <label class="scope-y-pair" title="Manual fixed Y-axis bottom and top limits">
-          <span class="scope-y-lbl">Y</span>
-          <input id="scope-ymin" class="scope-y-inp" type="number" step="any" value="-5.2" aria-label="Scope Y min">
-          <span class="scope-y-sep">..</span>
-          <input id="scope-ymax" class="scope-y-inp" type="number" step="any" value="5.2" aria-label="Scope Y max">
-        </label>
-        <button id="btn-scope-autoscale" class="btn-mini btn-scope-auto" type="button" title="Snap Y min/max once to fit all active traces, then hold fixed">Autoscale</button>
-        <button id="btn-scope-clear" class="btn-mini" type="button" title="Clear custom Python scope circular buffers">Clear</button>
-        <button id="btn-scope-close" class="btn-mini" type="button" title="Hide Scope panel (zero overhead when closed)">&times;</button>
+      <div id="scope-readouts" class="scope-readouts"></div>
+      <div class="canvas-wrap scope-canvas-wrap"><canvas id="cv-scope"></canvas></div>
+    </section>
+
+    <!-- Dedicated Live 3-Axis Accelerometer Scope (g) Drawer (hidden until toggled) -->
+    <section id="accel-scope-panel" class="panel scope-panel accel-scope-panel hidden" aria-label="Accelerometer Scope (g)">
+      <div class="panel-hdr scope-hdr accel-scope-hdr">
+        <span class="panel-title">Accel Scope (g)</span>
+        <span id="accel-scope-badge" class="badge accel-cal-badge cal-uncal" title="Uncalibrated 0.40 V/g (ADXL354 ±2g)">Uncal 0.40 V/g</span>
+        <div class="scope-selectors accel-selectors">
+          <label class="scope-ch accel-ch"><input id="accel-col-0" class="scope-color" type="color" value="#38bdf8" title="Pick Sway trace color" aria-label="Axis 1 color"><span id="accel-lbl-0" class="accel-ch-lbl">Sway</span></label>
+          <label class="scope-ch accel-ch"><input id="accel-col-1" class="scope-color" type="color" value="#22c55e" title="Pick Surge trace color" aria-label="Axis 2 color"><span id="accel-lbl-1" class="accel-ch-lbl">Surge</span></label>
+          <label class="scope-ch accel-ch"><input id="accel-col-2" class="scope-color" type="color" value="#f59e0b" title="Pick Heave trace color" aria-label="Axis 3 color"><span id="accel-lbl-2" class="accel-ch-lbl">Heave</span></label>
+        </div>
+        <div class="scope-controls">
+          <select id="accel-ylim" class="scope-select scope-ylim" title="Quick Y-axis scale presets in g (holds fixed scale)">
+            <option value="-0.1,0.1">±0.1 g</option>
+            <option value="-0.25,0.25">±0.25 g</option>
+            <option value="-0.5,0.5" selected>±0.5 g</option>
+            <option value="-1.0,1.0">±1.0 g</option>
+            <option value="-2.0,2.0">±2.0 g</option>
+            <option value="custom">Custom Y</option>
+            <option value="auto">Continuous Auto</option>
+          </select>
+          <label class="scope-y-pair" title="Manual fixed Y-axis bottom and top limits (g)">
+            <span class="scope-y-lbl">Y</span>
+            <input id="accel-ymin" class="scope-y-inp" type="number" step="any" value="-0.5" aria-label="Accel Scope Y min">
+            <span class="scope-y-sep">..</span>
+            <input id="accel-ymax" class="scope-y-inp" type="number" step="any" value="0.5" aria-label="Accel Scope Y max">
+          </label>
+          <button id="btn-accel-autoscale" class="btn-mini btn-scope-auto" type="button" title="Snap Y min/max once with 10% headroom, then hold fixed">Autoscale</button>
+          <button id="btn-accel-close" class="btn-mini" type="button" title="Hide Accelerometer Scope panel (zero overhead when closed)">&times;</button>
+        </div>
       </div>
-    </div>
-    <div id="scope-readouts" class="scope-readouts"></div>
-    <div class="canvas-wrap scope-canvas-wrap"><canvas id="cv-scope"></canvas></div>
-  </section>
+      <div id="accel-scope-readouts" class="scope-readouts accel-scope-readouts"></div>
+      <div class="canvas-wrap scope-canvas-wrap"><canvas id="cv-accel-scope"></canvas></div>
+    </section>
+  </div>
 
   <!-- Vendored Three.js r128 + OrbitControls (zero external CDNs) -->
   <script src="/web/three.min.js"></script>
