@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+import copy
 from datetime import datetime, timezone
 import inspect
 import json
@@ -50,6 +51,7 @@ from uofc_hexa.expt import (
     command,
     dashboard,
     forces,
+    gui_state,
     io_worker,
     packet,
     protocol,
@@ -322,6 +324,8 @@ class Session:
         hold_delsys_on_pause: bool = True,
         audio_cues: bool | None = None,
         grade_feedback: bool | None = None,
+        compensate_forces: bool = True,
+        on_gui_state_save=None,
         no_audio: bool = False,
         voice_engine=None,
         cue_scheduler=None,
@@ -361,7 +365,8 @@ class Session:
         self._stopped_mid_trial = False
         self.wake_motion = bool(wake_motion)
         self.start_delay_s = max(0.0, float(start_delay_s))
-        self.compensate_forces: bool = True
+        self.compensate_forces: bool = bool(compensate_forces)
+        self._on_gui_state_save = on_gui_state_save
         self._start_countdown_deadline: float | None = None
         self._start_countdown_last_sec: int | None = None
         self.pause_between_blocks = bool(pause_between_blocks)
@@ -548,12 +553,21 @@ class Session:
         merged.update(self.all_trials[global_idx])
         return merged
 
+    def _save_gui_state(self, patch: dict) -> None:
+        if callable(self._on_gui_state_save) and isinstance(patch, dict):
+            try:
+                self._on_gui_state_save(patch)
+            except Exception as exc:
+                print(f"Warning: could not save GUI state: {exc}", file=sys.stderr)
+
     def set_options(self, opts: dict) -> None:
         """Update live GUI runtime options (`wake_motion`, `pause_between_blocks`, `audio_cues`, `grade_feedback`)."""
         if not isinstance(opts, dict):
             return
+        saved_opts: dict[str, Any] = {}
         if "wake_motion" in opts:
             self.wake_motion = bool(opts["wake_motion"])
+            saved_opts["wake_motion"] = self.wake_motion
             print(f"Option updated: Wake motion = {'ON' if self.wake_motion else 'OFF'}")
         if "start_delay_s" in opts:
             val = opts["start_delay_s"]
@@ -564,26 +578,34 @@ class Session:
                     self.start_delay_s = max(0.0, float(val))
                 except (TypeError, ValueError):
                     pass
+            saved_opts["start_delay_s"] = self.start_delay_s
             print(f"Option updated: Start countdown = {self.start_delay_s:g} s")
         if "pause_between_blocks" in opts:
             self.pause_between_blocks = bool(opts["pause_between_blocks"])
+            saved_opts["pause_between_blocks"] = self.pause_between_blocks
             print(f"Option updated: Pause between blocks = {'ON' if self.pause_between_blocks else 'OFF'}")
         if "hold_delsys_on_pause" in opts:
             self.hold_delsys_on_pause = bool(opts["hold_delsys_on_pause"])
+            saved_opts["hold_delsys_on_pause"] = self.hold_delsys_on_pause
             print(f"Option updated: Hold Delsys on pause = {'ON' if self.hold_delsys_on_pause else 'OFF'}")
             if not self.hold_delsys_on_pause and self._get_start_code() == 3:
                 self._set_start_code(0)
         if "audio_cues" in opts:
             self.audio_cues = bool(opts["audio_cues"])
+            saved_opts["audio_cues"] = self.audio_cues
             if self.cue_scheduler is not None and hasattr(self.cue_scheduler, "enabled"):
                 self.cue_scheduler.enabled = bool(self.audio_cues and not self.no_audio)
             print(f"Option updated: Audio cues = {'ON' if self.audio_cues else 'OFF'}")
         if "grade_feedback" in opts:
             self.grade_feedback = bool(opts["grade_feedback"])
+            saved_opts["grade_feedback"] = self.grade_feedback
             print(f"Option updated: Trial grades = {'ON' if self.grade_feedback else 'OFF'}")
         if "compensate_forces" in opts:
             self.compensate_forces = bool(opts["compensate_forces"])
+            saved_opts["compensate_forces"] = self.compensate_forces
             print(f"Option updated: Live compensated forces = {'ON' if self.compensate_forces else 'OFF'}")
+        if saved_opts:
+            self._save_gui_state({"options": saved_opts})
 
     def _find_span_for_global_trial(self, global_idx: int) -> dict | None:
         for sp in self.block_spans:
@@ -1139,6 +1161,8 @@ class Session:
         })
         if self.trial_queue is not None:
             self.trial_queue.put(list(new_trials))
+        if not accel_cal.is_calibration_protocol(new_name, new_spec):
+            self._save_gui_state({"protocol_path": self.protocol_path})
         msg = f"Reloaded {new_name} ({len(new_trials)} trials) — uploading to Speedgoat..."
         self.status = msg
         print(f"Protocol reloaded: {new_name} ({resolved}), {len(new_trials)} trials, "
@@ -2078,11 +2102,29 @@ def parse_trial_selection(text: str, n_trials: int) -> list[int]:
     return sorted(picked)
 
 
+_CLI_OPTION_DEFAULTS: dict[str, Any] = {
+    "protocol": "experiments/demo_surge.json",
+    "wake_motion": True,
+    "start_delay": 5.0,
+    "pause_between_blocks": False,
+    "hold_delsys_on_pause": True,
+}
+_TRACKED_EXPLICIT_FLAGS = (
+    "protocol",
+    "wake_motion",
+    "start_delay",
+    "pause_between_blocks",
+    "hold_delsys_on_pause",
+    "audio_cues",
+    "grade_feedback",
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_read_every = 1 if sys.platform.startswith("linux") else tfp.READ_EVERY
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--protocol", default="experiments/demo_surge.json",
-                        help="protocol JSON path (also searches <Documents>/hexapod automatically)")
+    parser.add_argument("--protocol", default=None,
+                        help="protocol JSON path (default: experiments/demo_surge.json; also searches <Documents>/hexapod automatically)")
     parser.add_argument("--trials", metavar="LIST",
                         help="run only these trials, 1-based in protocol order, e.g. 1-5 or 1-3,21,41-42 "
                              "(default: all); the Speedgoat numbers them 1..N, the bundle maps them back")
@@ -2126,18 +2168,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--subject-name", default="", help="optional subject name/ID stored in session metadata")
     parser.add_argument("--subject-height", type=float, default=None, help="optional subject height (cm) in metadata")
     parser.add_argument("--subject-leg-length", type=float, default=None, help="optional leg length (cm) in metadata")
-    parser.add_argument("--wake-motion", action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument("--wake-motion", action=argparse.BooleanOptionalAction, default=None,
                         help="run a gentle ~2 s heave wake motion before Start/Resume (default: on)")
-    parser.add_argument("--start-delay", type=float, default=5.0,
+    parser.add_argument("--start-delay", type=float, default=None,
                         help="countdown seconds after clicking Start/Resume before motion begins (default: 5; 0 to disable)")
-    parser.add_argument("--pause-between-blocks", action=argparse.BooleanOptionalAction, default=False,
+    parser.add_argument("--pause-between-blocks", action=argparse.BooleanOptionalAction, default=None,
                         help="auto-pause at block boundaries so Start toggles to Resume (default: off)")
-    parser.add_argument("--hold-delsys-on-pause", action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument("--hold-delsys-on-pause", action=argparse.BooleanOptionalAction, default=None,
                         help="keep DAC 1 (+5 V) high across inter-block/mid-run Pauses for one continuous Delsys recording (default: on)")
     parser.add_argument("--audio-cues", action=argparse.BooleanOptionalAction, default=None,
                         help="enable/disable per-trial audio cues (default: auto from protocol)")
     parser.add_argument("--grade-feedback", action=argparse.BooleanOptionalAction, default=None,
                         help="enable/disable post-trial postural grading & spoken feedback (default: auto from protocol)")
+    parser.add_argument("--gui-state-file", type=Path, default=None,
+                        help="path to persistent GUI state JSON (default: <Documents>/hexapod/expt_gui_state.json)")
+    parser.add_argument("--no-gui-state", action="store_true",
+                        help="do not load or save persistent GUI state")
     parser.add_argument("--no-log-file", action="store_true", help="do not duplicate terminal output to a .log file")
     parser.add_argument("--scene", action=argparse.BooleanOptionalAction, default=None,
                         help="legacy --ui matplotlib only: separate three.js 3D scene in the browser "
@@ -2167,12 +2213,77 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def parse_args(
+    argv: list[str] | None = None,
+    *,
+    parser: argparse.ArgumentParser | None = None,
+) -> argparse.Namespace:
+    p = parser if parser is not None else build_parser()
+    args = p.parse_args(argv)
+    explicit_flags: set[str] = set()
+    for flag_name in _TRACKED_EXPLICIT_FLAGS:
+        if getattr(args, flag_name, None) is not None:
+            explicit_flags.add(flag_name)
+    for flag_name, default_val in _CLI_OPTION_DEFAULTS.items():
+        if getattr(args, flag_name, None) is None:
+            setattr(args, flag_name, default_val)
+    args._explicit_flags = explicit_flags
+    args.compensate_forces = True
     if args.matplotlib:
         args.ui = "matplotlib"
     return args
+
+
+def apply_gui_state_defaults(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
+    """Restore saved protocol & runtime options into `args` for interactive launches.
+
+    Any flag explicitly supplied on the CLI (`args._explicit_flags`) always wins over
+    persisted state. Returns `(saved_gui_state, use_gui_state)`.
+    """
+    if not hasattr(args, "compensate_forces"):
+        args.compensate_forces = True
+    use_gui_state = not bool(
+        getattr(args, "no_plot", False)
+        or getattr(args, "headless", None)
+        or getattr(args, "auto_start", False)
+        or getattr(args, "no_gui_state", False)
+    )
+    if not use_gui_state:
+        return copy.deepcopy(gui_state.DEFAULT_GUI_STATE), False
+
+    saved_gui = gui_state.load_gui_state(getattr(args, "gui_state_file", None))
+    explicit = set(getattr(args, "_explicit_flags", ()))
+
+    if "protocol" not in explicit:
+        saved_proto = str(saved_gui.get("protocol_path") or "").strip()
+        if saved_proto:
+            p_saved = Path(saved_proto)
+            if p_saved.is_file():
+                args.protocol = str(p_saved)
+                print(f"Restored last protocol: {p_saved}")
+
+    opts = saved_gui.get("options") if isinstance(saved_gui.get("options"), dict) else {}
+    option_specs = (
+        ("start_delay_s", "start_delay", "start_delay", lambda v: max(0.0, float(v))),
+        ("wake_motion", "wake_motion", "wake_motion", bool),
+        ("pause_between_blocks", "pause_between_blocks", "pause_between_blocks", bool),
+        ("hold_delsys_on_pause", "hold_delsys_on_pause", "hold_delsys_on_pause", bool),
+        ("audio_cues", "audio_cues", "audio_cues", bool),
+        ("grade_feedback", "grade_feedback", "grade_feedback", bool),
+        ("compensate_forces", "compensate_forces", "compensate_forces", bool),
+    )
+    for opt_key, arg_attr, exp_key, coerce in option_specs:
+        if exp_key in explicit:
+            continue
+        raw_val = opts.get(opt_key)
+        if raw_val is None:
+            continue
+        try:
+            setattr(args, arg_attr, coerce(raw_val))
+        except (TypeError, ValueError):
+            pass
+
+    return saved_gui, True
 
 
 def _format_startup_troubleshooting(
@@ -2255,9 +2366,8 @@ def _notify_startup_failure(
 
 def main(argv: list[str] | None = None):
     parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.matplotlib:
-        args.ui = "matplotlib"
+    args = parse_args(argv, parser=parser)
+    saved_gui, use_gui_state = apply_gui_state_defaults(args)
 
     use_relay = bool(args.hexapod or args.mock_hexapod)
     headless_req = bool(args.headless or args.no_plot)
@@ -2428,6 +2538,19 @@ def main(argv: list[str] | None = None):
                     time.sleep(0.05)
                 print("[3/3] Hexapod ready at home! Opening live dashboard...", flush=True)
 
+            def _persist_gui_state(patch: dict) -> None:
+                if not use_gui_state or not isinstance(patch, dict):
+                    return
+                try:
+                    gui_state.save_gui_state(patch, args.gui_state_file)
+                except OSError as exc:
+                    print(f"Warning: could not save GUI state: {exc}", file=sys.stderr)
+
+            def _persist_session_gui_state(patch: dict) -> None:
+                _persist_gui_state(patch)
+                if dash_srv is not None:
+                    dash_srv.update_gui_state(patch)
+
             session = Session(
                 rx,
                 cmd,
@@ -2449,6 +2572,8 @@ def main(argv: list[str] | None = None):
                 hold_delsys_on_pause=bool(args.hold_delsys_on_pause),
                 audio_cues=args.audio_cues,
                 grade_feedback=args.grade_feedback,
+                compensate_forces=bool(getattr(args, "compensate_forces", True)),
+                on_gui_state_save=_persist_session_gui_state if use_gui_state else None,
                 no_audio=bool(args.no_audio),
                 state_bin_path=state_bin,
                 relay_bin_path=relay_bin,
@@ -2535,10 +2660,12 @@ def main(argv: list[str] | None = None):
                     subject=session.subject,
                     home_xyz_mm=session.home_xyz_mm,
                     scope_registry=scope_reg,
+                    gui_state=saved_gui,
                     on_command=cmd_queue.put,
                     on_protocol_load=lambda p: cmd_queue.put(("load_protocol", p)),
                     on_metadata=lambda m: cmd_queue.put(("set_metadata", m)),
                     on_options=lambda o: cmd_queue.put(("set_options", o)),
+                    on_gui_state_save=_persist_gui_state if use_gui_state else None,
                     open_window=False,
                 ).start()
                 tick()
