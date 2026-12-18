@@ -1073,9 +1073,7 @@
     inpBlkCond: document.getElementById("inp-blk-cond"),
     selBlkOrder: document.getElementById("sel-blk-order"),
     fldBlkStationkeep: document.getElementById("fld-blk-stationkeep"),
-    lblBlkStationkeep: document.getElementById("lbl-blk-stationkeep"),
-    chkBlkStationkeep: document.getElementById("chk-blk-stationkeep"),
-    blkSkState: document.getElementById("blk-sk-state"),
+    segBlkReturn: document.getElementById("seg-blk-return"),
     blkSkHint: document.getElementById("blk-sk-hint"),
     blkOrderHint: document.getElementById("blk-order-hint"),
     selBlkDelayMode: document.getElementById("sel-blk-delay-mode"),
@@ -2059,56 +2057,50 @@
     const active = effectiveBlockStationkeep(blk);
     const disabled = elig === "blocked" || elig === "quiet";
 
-    dom.chkBlkStationkeep.disabled = disabled;
-    dom.chkBlkStationkeep.checked = active;
-
-    let stateTxt = active ? "On (No-Return)" : "Off (Return Home)";
     let hintTxt = "";
     let tipTxt = "";
     if (elig === "blocked") {
-      stateTxt = "Disabled";
-      hintTxt = "Blocked trials repeat one direction and must return home";
-      tipTxt = hintTxt;
+      hintTxt = "Blocked repeats one direction — must home every trial";
+      tipTxt = "Blocked trials repeat one direction and must return home after every trial.";
     } else if (elig === "quiet") {
-      stateTxt = "Disabled";
-      hintTxt = "Blocked trials repeat one direction and must return home";
-      if (mode !== "predictable_blocked") {
-        hintTxt = "Quiet stance trials stay at home and always return home";
-      }
-      tipTxt = hintTxt;
+      hintTxt = "Quiet stance stays at home";
+      tipTxt = "Quiet stance trials stay at home and always return home.";
     } else if (elig === "alternating") {
       hintTxt = active
-        ? "Opted in — stays in place between alternating pairs"
-        : "Optional for alternating pairs";
-      tipTxt = "Alternating pairs bounce symmetrically; opt in to stay in place between trials.";
+        ? "Faster; stays in place between alternating pairs & homes at end"
+        : "Homes after every trial (Stationkeep optional for alternating)";
+      tipTxt = "Alternating pairs bounce symmetrically; opt into Stationkeep to stay in place between trials and home at end.";
     } else {
       if (active) {
         hintTxt = blk._ui_return_mode === "return_stationkeep"
-          ? "Active (per-block override)"
-          : "Active (follows Setup)";
+          ? "Faster; homes at end (block override)"
+          : "Faster; homes at end (follows Setup)";
       } else {
         hintTxt = blk._ui_return_mode === "return_always"
-          ? "Off (per-block override)"
-          : "Off (follows Setup)";
+          ? "Homes after every trial (block override)"
+          : "Homes after every trial (follows Setup)";
       }
-      tipTxt = "Randomized blocks can stay in place between trials without returning home.";
+      tipTxt = "Randomized blocks can use Stationkeep (faster; stays in place and homes at end of block).";
     }
 
-    if (dom.blkSkState) dom.blkSkState.textContent = stateTxt;
+    if (dom.segBlkReturn) {
+      dom.segBlkReturn.classList.toggle("is-disabled", disabled);
+      dom.segBlkReturn.title = tipTxt;
+      dom.segBlkReturn.querySelectorAll(".mini-seg-btn").forEach((btn) => {
+        const isSkBtn = btn.dataset.val === "return_stationkeep";
+        btn.classList.toggle("active", isSkBtn ? active : !active);
+        btn.disabled = disabled && isSkBtn;
+        if (isSkBtn) btn.title = disabled ? tipTxt : "Stationkeep (faster; homes at end of block).";
+      });
+    }
     if (dom.blkSkHint) {
       dom.blkSkHint.textContent = hintTxt;
       dom.blkSkHint.classList.toggle("is-active", active && !disabled);
       dom.blkSkHint.classList.toggle("is-disabled", disabled);
     }
-    if (dom.lblBlkStationkeep) {
-      dom.lblBlkStationkeep.classList.toggle("is-active", active && !disabled);
-      dom.lblBlkStationkeep.classList.toggle("is-disabled", disabled);
-      dom.lblBlkStationkeep.title = tipTxt;
-    }
     if (dom.fldBlkStationkeep) {
       dom.fldBlkStationkeep.title = tipTxt;
     }
-    dom.chkBlkStationkeep.title = tipTxt;
   }
 
   function syncSelectedBlockUI() {
@@ -3989,26 +3981,25 @@
       renderBlocksList();
       markEdited();
     });
-    dom.chkBlkStationkeep.addEventListener("change", () => {
-      const b = curBlk(); if (!b) return;
-      const elig = blockStationkeepEligibility(b);
-      if (elig === "blocked" || elig === "quiet") {
-        dom.chkBlkStationkeep.checked = false;
-        return;
-      }
-      const wantSk = dom.chkBlkStationkeep.checked;
-      if (elig === "alternating") {
-        b._ui_return_mode = wantSk ? "return_stationkeep" : "default";
-      } else {
-        const protoSk = state.config.return_mode === "return_stationkeep";
-        b._ui_return_mode = wantSk === protoSk ? "default" : (wantSk ? "return_stationkeep" : "return_always");
-      }
-      b.return_mode = effectiveBlockStationkeep(b) ? "return_stationkeep" : "return_always";
-      syncBlockOrderAndStationkeepUI(b);
-      updateStationkeepVisibility();
-      updateHomeReadoutAndOverlay();
-      renderBlocksList();
-      markEdited();
+    dom.segBlkReturn.querySelectorAll(".mini-seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const b = curBlk(); if (!b) return;
+        const elig = blockStationkeepEligibility(b);
+        const wantSk = btn.dataset.val === "return_stationkeep";
+        if (wantSk && (elig === "blocked" || elig === "quiet")) return;
+        if (elig === "alternating") {
+          b._ui_return_mode = wantSk ? "return_stationkeep" : "default";
+        } else {
+          const protoSk = state.config.return_mode === "return_stationkeep";
+          b._ui_return_mode = wantSk === protoSk ? "default" : (wantSk ? "return_stationkeep" : "return_always");
+        }
+        b.return_mode = effectiveBlockStationkeep(b) ? "return_stationkeep" : "return_always";
+        syncBlockOrderAndStationkeepUI(b);
+        updateStationkeepVisibility();
+        updateHomeReadoutAndOverlay();
+        renderBlocksList();
+        markEdited();
+      });
     });
 
     dom.selBlkDelayMode.addEventListener("change", () => {

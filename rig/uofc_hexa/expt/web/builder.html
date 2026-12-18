@@ -99,8 +99,8 @@
             <div class="sec-card">
               <div class="sec-hdr">Return Mode</div>
               <div class="seg-control" id="seg-return-mode" role="radiogroup" aria-label="Protocol Return Mode">
-                <button type="button" class="seg-btn active" data-val="return_always" title="Platform returns to Home after every trial in all blocks.">Return Always</button>
-                <button type="button" class="seg-btn" data-val="return_stationkeep" title="Randomized blocks stay in place without returning home; Blocked &amp; Quiet Stance blocks always return home.">Stationkeep (Randomized)</button>
+                <button type="button" class="seg-btn active" data-val="return_always" title="Platform returns to Home after every trial in all blocks.">Home-Every</button>
+                <button type="button" class="seg-btn" data-val="return_stationkeep" title="Stationkeep (faster; homes at end): Randomized blocks stay in place between trials and return home after the last trial; Blocked &amp; Quiet Stance blocks always return home.">Stationkeep (faster; homes at end)</button>
               </div>
               <div id="setup-return-hint" class="hint-strip hidden"></div>
 
@@ -362,12 +362,12 @@
                     <option value="unpredictable_random" title="Random trial order across the block (eligible for Stationkeep).">Randomized</option>
                   </select>
                 </label>
-                <div class="field" id="fld-blk-stationkeep" title="Stay in place between trials without returning home (randomized or opted-in alternating blocks only).">
-                  <span class="field-lbl">Stationkeep (No-Return)</span>
-                  <label class="sk-toggle-box" id="lbl-blk-stationkeep">
-                    <input id="chk-blk-stationkeep" type="checkbox">
-                    <span id="blk-sk-state" class="sk-toggle-state">Off</span>
-                  </label>
+                <div class="field" id="fld-blk-stationkeep" title="Choose Home-Every (returns after each trial) or Stationkeep (faster; stays in place and homes at end of block).">
+                  <span class="field-lbl">Between Trials</span>
+                  <div class="mini-seg blk-return-seg" id="seg-blk-return" role="radiogroup" aria-label="Block Return Behavior">
+                    <button type="button" class="mini-seg-btn active" data-val="return_always" title="Home-Every: returns to Home after every trial.">Home-Every</button>
+                    <button type="button" class="mini-seg-btn" data-val="return_stationkeep" title="Stationkeep (faster; homes at end): stays in place between trials and returns home after the last trial.">Stationkeep</button>
+                  </div>
                   <span id="blk-sk-hint" class="sk-hint"></span>
                 </div>
               </div>

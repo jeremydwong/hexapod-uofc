@@ -2047,6 +2047,23 @@ body {
   user-select: text;
 }
 
+.blk-return-seg {
+  display: flex;
+  width: 100%;
+}
+.blk-return-seg .mini-seg-btn {
+  flex: 1 1 0;
+  height: 25px;
+  font-size: 10.5px;
+}
+.blk-return-seg .mini-seg-btn[data-val="return_stationkeep"].active {
+  background: rgba(20, 184, 166, 0.28);
+  color: #ccfbf1;
+}
+.blk-return-seg.is-disabled {
+  opacity: 0.72;
+}
+
 /* ==================== Compact 1366x768 Responsive Polish ==================== */
 
 @media (max-width: 1440px) {
