@@ -39,6 +39,11 @@ from uofc_hexa.expt import forces, protocol, review, svg_utils
 from uofc_hexa.expt.fsm import S_MOVETGT, S_RETURN
 
 AUX_CHANNELS = ("ai13", "ai14", "ai15")
+AUX_CHANNEL_COLORS: dict[str, tuple[str, str]] = {
+    "ai13": ("Red", "#dc2626"),
+    "ai14": ("Green", "#16a34a"),
+    "ai15": ("Blue", "#2563eb"),
+}
 LOAD_NAMES = ("Fx_N", "Fy_N", "Fz_N", "Mx_Nm", "My_Nm", "Mz_Nm")
 BERTEC_GAINS = np.asarray(forces.GAINS, dtype=np.float64)
 
@@ -436,9 +441,10 @@ def assess_mount_quality(
     move_data: list[dict[str, Any]],
     S_ms2_per_v: np.ndarray,
     *,
-    axis_names: list[str],
+    axis_names: list[str] | tuple[str, ...],
     axes_excited: list[str],
     pose_lag_ms: int,
+    cmd_actuation_lag_ms: int = 0,
     active_cols: np.ndarray,
     sens_mv_per_g: dict[str, float | None],
     thresholds: dict[str, float] | None = None,
@@ -446,9 +452,9 @@ def assess_mount_quality(
     """Detect whether the accelerometer housing/mount is wiggling, rattling, flexing, or slipping.
 
     Evaluates six physical indicators during the calibration sweep:
-      1. High-frequency rattle ratio (>15 Hz vs <=15 Hz acceleration during moves)
-      2. Post-stop ringing ratio (vibration RMS >180 ms after stop vs quiet pre-move floor)
-      3. Mid-sweep resting tilt slip (DC gravity shift between pre- and post-move rest)
+      1. High-frequency rattle ratio (>20 Hz vs <=20 Hz acceleration during moves)
+      2. Post-stop ringing ratio (vibration RMS >250 ms after actuation-lagged stop vs quiet pre-move floor)
+      3. Mid-sweep resting tilt slip (horizontal gravity-projected DC shift between verified-quiet rest windows)
       4. Fitted axis orthogonality error (rows of S must be ~90 deg apart for a rigid mount)
       5. Cross-axis sensitivity spread (large gain mismatch implies compliant/loose mounting)
       6. Worst single-move displacement fit RMS (catches an isolated housing clunk/slip)
@@ -458,14 +464,42 @@ def assess_mount_quality(
     valid_sens = [float(v) for v in sens_mv_per_g.values() if v is not None and v > 1.0]
     sens_v_per_g = (float(np.median(valid_sens)) / 1000.0) if valid_sens else 0.40
     lag_s = float(pose_lag_ms) / 1000.0
+    cmd_lag_s = max(0.0, float(cmd_actuation_lag_ms) / 1000.0)
     ax_idx_map = {name: i for i, name in enumerate(axis_names)}
+    horiz_rows = [
+        i for i, ax in enumerate(axis_names)
+        if ax in ("sway", "surge") and ax in axes_excited and i < S.shape[0]
+    ]
+
+    def _window_is_quiet(a_win: np.ndarray) -> bool:
+        """Verify a candidate rest window is genuinely stationary (not a deceleration tail or ringing)."""
+        if len(a_win) < 20:
+            return False
+        centered = a_win - np.mean(a_win, axis=0, keepdims=True)
+        std_mg = (float(np.sqrt(np.mean(np.sum(centered ** 2, axis=1)))) / 9.80665) * 1000.0
+        half = len(a_win) // 2
+        shift_mg = (
+            float(np.linalg.norm(np.mean(a_win[half:], axis=0) - np.mean(a_win[:half], axis=0))) / 9.80665
+        ) * 1000.0
+        return (std_mg < 30.0) and (shift_mg < 15.0)
+
+    def _slip_step_deg(dv_full: np.ndarray) -> float:
+        """Convert a resting DC voltage shift into tilt angle (deg) via gravity-sensitive horizontal projection."""
+        if len(horiz_rows) >= 2:
+            da_horiz_ms2 = S[horiz_rows, :] @ dv_full
+            sin_th = min(1.0, float(np.linalg.norm(da_horiz_ms2)) / 9.80665)
+        else:
+            sin_th = min(1.0, float(np.linalg.norm(dv_full[act_cols])) / max(sens_v_per_g, 1e-3))
+        return float(math.degrees(math.asin(sin_th)))
 
     rattle_ratios: list[float] = []
     rattle_mgs: list[float] = []
     ring_ratios: list[float] = []
     ring_post_mgs: list[float] = []
-    slip_steps_v: list[float] = []
+    slip_degs: list[float] = []
     per_move_rms_mm: list[float] = []
+    last_quiet_mean: np.ndarray | None = None
+    last_quiet_t: float = float("-inf")
 
     for md in move_data:
         t_seg = md["t_seg"]
@@ -478,7 +512,7 @@ def assess_mount_quality(
         t_e = float(mv["t_end"])
         ax_i = ax_idx_map.get(str(mv.get("axis", "")))
 
-        ai_raw_act = md["ai_raw"][:, act_cols] if "ai_raw" in md else md["ai_z"][:, act_cols]
+        ai_raw_full = md["ai_raw"] if "ai_raw" in md else md["ai_z"]
         a_plat = md["ai_z"] @ S.T  # (M, n_dim) in m/s²
 
         # 1. High-frequency rattle (>20 Hz vs <=20 Hz) along this move's excited platform axis
@@ -493,21 +527,14 @@ def assess_mount_quality(
                 rattle_ratios.append(hf_rms / lp_rms)
                 rattle_mgs.append((hf_rms / 9.80665) * 1000.0)
 
-        # 2 & 3. Post-stop ringing (>250 ms after stop) & per-move resting tilt slip
+        # 2 & 3. Post-stop ringing (>250 ms after actuation-lagged stop) & verified-quiet resting tilt slip
         pre_mask = t_seg <= (t_s - 0.02)
-        post_mask = t_seg >= (t_e + 0.25)
+        post_mask = t_seg >= (t_e + cmd_lag_s + 0.25)
         if int(np.sum(post_mask)) < 20:
-            post_mask = t_seg >= (t_e + 0.18)
+            post_mask = t_seg >= (t_e + cmd_lag_s + 0.18)
         n_pre = int(np.sum(pre_mask))
         n_post = int(np.sum(post_mask))
         if n_pre >= 20 and n_post >= 20:
-            pre_seg = ai_raw_act[pre_mask]
-            post_seg = ai_raw_act[post_mask]
-            pre_mean = np.mean(pre_seg, axis=0)
-            post_mean = np.mean(post_seg, axis=0)
-            # Per-move DC step (immune to slow 45 s thermal drift across the whole sweep)
-            slip_steps_v.append(float(np.linalg.norm(post_mean - pre_mean)))
-
             # Ringing measured in projected physical acceleration (m/s²) so unexcited axes don't bias it
             a_pre = a_plat[pre_mask]
             a_post = a_plat[post_mask]
@@ -518,6 +545,28 @@ def assess_mount_quality(
             if post_mg > 15.0:
                 floor_ms2 = max(a_pre_rms, 0.002 * 9.80665)
                 ring_ratios.append(a_post_rms / floor_ms2)
+
+        # Per-move resting tilt slip: only compare genuinely stationary windows (skip deceleration/ringing tails),
+        # bridging across a non-quiet window to the next nearby quiet anchor (<=4 s) so permanent slips are still caught.
+        pre_q = (n_pre >= 20) and _window_is_quiet(a_plat[pre_mask])
+        post_q = (n_post >= 20) and _window_is_quiet(a_plat[post_mask])
+        pre_mean: np.ndarray | None = None
+        if pre_q:
+            pre_mean = np.mean(ai_raw_full[pre_mask], axis=0)
+            t_pre = float(np.mean(t_seg[pre_mask]))
+            if last_quiet_mean is not None and 0.0 < (t_pre - last_quiet_t) <= 4.0:
+                slip_degs.append(_slip_step_deg(pre_mean - last_quiet_mean))
+            last_quiet_mean = pre_mean
+            last_quiet_t = t_pre
+        if post_q:
+            post_mean = np.mean(ai_raw_full[post_mask], axis=0)
+            t_post = float(np.mean(t_seg[post_mask]))
+            if pre_q and pre_mean is not None:
+                slip_degs.append(_slip_step_deg(post_mean - pre_mean))
+            elif last_quiet_mean is not None and 0.0 < (t_post - last_quiet_t) <= 4.0:
+                slip_degs.append(_slip_step_deg(post_mean - last_quiet_mean))
+            last_quiet_mean = post_mean
+            last_quiet_t = t_post
 
         # 6. Single-move displacement fit RMS at optimal pose lag
         t_q = md["t_p"] - lag_s
@@ -534,8 +583,7 @@ def assess_mount_quality(
     hf_rattle_mg = round(float(np.median(rattle_mgs)), 1) if rattle_mgs else 0.0
     post_ring = round(float(np.median(ring_ratios)), 2) if ring_ratios else 1.0
     med_post_ring_mg = round(float(np.median(ring_post_mgs)), 1) if ring_post_mgs else 0.0
-    max_slip_v = max(slip_steps_v) if slip_steps_v else 0.0
-    slip_deg = round(float(math.degrees(math.asin(min(1.0, max_slip_v / max(sens_v_per_g, 1e-3))))), 2)
+    slip_deg = round(float(max(slip_degs)), 2) if slip_degs else 0.0
     p90_move_rms = round(float(np.percentile(per_move_rms_mm, 90)), 2) if per_move_rms_mm else 0.0
 
     # 4. Pairwise orthogonality of excited rows of S
@@ -949,6 +997,7 @@ def calibrate_from_arrays(
         axis_names=axis_names,
         axes_excited=axes_excited,
         pose_lag_ms=best_lag,
+        cmd_actuation_lag_ms=best_cmd_lag,
         active_cols=active_cols,
         sens_mv_per_g=sens_mv_per_g,
     )
@@ -1354,6 +1403,187 @@ def _vec_angle_deg(u: np.ndarray, v: np.ndarray) -> float | None:
         return None
     cos_a = float(np.clip(np.dot(u, v) / (nu * nv), -1.0, 1.0))
     return float(math.degrees(math.acos(cos_a)))
+
+
+def describe_accel_alignment(cal: dict[str, Any]) -> dict[str, Any]:
+    """Compute physical 3D unit vectors, sensitivities, and plain-English orientation for ai13/ai14/ai15.
+
+    Interprets columns of `S_ms2_per_v` (rows `[sway(+X), surge(+Y), heave(+Z)]`, cols `[ai13, ai14, ai15]`)
+    as each sensor channel's direction in platform coordinates `[+Sway (Right), +Surge (Forward), +Heave (Up)]`.
+    Handles both 3x3 (with heave) and 2x3 (horizontal-only) calibrations.
+    """
+    S = np.asarray(cal.get("S_ms2_per_v") or [], dtype=np.float64)
+    s_cols = list(cal.get("S_cols") or AUX_CHANNELS)
+    aux_meta = cal.get("aux_channels") or {}
+    has_heave_row = (S.ndim == 2 and S.shape[0] >= 3 and float(np.linalg.norm(S[2])) > 1e-6)
+
+    def _horiz_dir_phrase(ux: float, uy: float) -> tuple[str, str]:
+        """Return `(full_phrase, short_dir)` describing a horizontal projection `(ux=sway, uy=surge)`."""
+        sx_full, sx_short = ("+Sway (right)", "right") if ux >= 0.0 else ("−Sway (left)", "left")
+        sy_full, sy_short = ("+Surge (forward)", "forward") if uy >= 0.0 else ("−Surge (backward)", "backward")
+        if abs(uy) >= abs(ux):
+            off_deg = math.degrees(math.atan2(abs(ux), max(abs(uy), 1e-12)))
+            if off_deg < 5.0:
+                return f"aligned with {sy_full} ({off_deg:.1f}° off-axis)", sy_short
+            return f"mostly {sy_full} & {sx_full}, ~{off_deg:.0f}° {sx_short} of {sy_short}", f"{sy_short}-{sx_short}"
+        off_deg = math.degrees(math.atan2(abs(uy), max(abs(ux), 1e-12)))
+        if off_deg < 5.0:
+            return f"aligned with {sx_full} ({off_deg:.1f}° off-axis)", sx_short
+        return f"mostly {sx_full} & {sy_full}, ~{off_deg:.0f}° {sy_short} of {sx_short}", f"{sx_short}-{sy_short}"
+
+    channels: dict[str, dict[str, Any]] = {}
+    unit_vecs: dict[str, np.ndarray] = {}
+    calibrated_chs: list[str] = []
+
+    for j, ch in enumerate(s_cols):
+        cname, chex = AUX_CHANNEL_COLORS.get(ch, ("Gray", "#64748b"))
+        is_active = bool((aux_meta.get(ch) or {}).get("active", True))
+        if S.ndim == 2 and j < S.shape[1] and S.shape[0] >= 2:
+            vx = float(S[0, j])
+            vy = float(S[1, j])
+            vz = float(S[2, j]) if has_heave_row else 0.0
+            v3 = np.array([vx, vy, vz], dtype=np.float64)
+            norm = float(np.linalg.norm(v3))
+        else:
+            v3 = np.zeros(3, dtype=np.float64)
+            norm = 0.0
+
+        if norm > 1e-3:
+            u = v3 / norm
+            ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+            u_h = math.hypot(ux, uy)
+            sens = round((9.80665 / norm) * 1000.0, 1)
+            elev_deg = math.degrees(math.atan2(uz, u_h))
+            tilt_horiz = round(abs(elev_deg), 1)
+            tilt_vert = round(math.degrees(math.acos(min(1.0, abs(uz)))), 1)
+            az_deg = round(math.degrees(math.atan2(ux, uy)), 1) if u_h > 1e-3 else None
+
+            if abs(uz) >= 0.85:
+                orient = "vertical"
+                v_dir = "UP (+Heave)" if uz >= 0.0 else "DOWN (−Heave)"
+                if tilt_vert <= 5.0:
+                    desc = f"{ch} ({cname}): vertical, straight {v_dir}, {tilt_vert:.1f}° from vertical, {sens:.0f} mV/g"
+                else:
+                    _, lean_short = _horiz_dir_phrase(ux, uy)
+                    desc = (
+                        f"{ch} ({cname}): vertical, {v_dir}, tilted {tilt_vert:.1f}° toward {lean_short}, "
+                        f"{sens:.0f} mV/g"
+                    )
+            elif abs(uz) <= 0.35:
+                orient = "horizontal"
+                h_phrase, _ = _horiz_dir_phrase(ux, uy)
+                if has_heave_row:
+                    desc = f"{ch} ({cname}): horizontal, {h_phrase} ({tilt_horiz:.1f}° from horizontal), {sens:.0f} mV/g"
+                else:
+                    desc = f"{ch} ({cname}): horizontal, {h_phrase} (2D fit; vertical tilt uncalibrated), {sens:.0f} mV/g"
+            else:
+                orient = "tilted"
+                h_phrase, _ = _horiz_dir_phrase(ux, uy)
+                v_dir = "+Heave (up)" if uz >= 0.0 else "−Heave (down)"
+                desc = (
+                    f"{ch} ({cname}): tilted 3D ({elev_deg:+.1f}° from horizontal, {v_dir}), "
+                    f"horizontal {h_phrase}, {sens:.0f} mV/g"
+                )
+
+            unit_vecs[ch] = u
+            calibrated_chs.append(ch)
+            channels[ch] = {
+                "channel": ch,
+                "color_name": cname,
+                "color_hex": chex,
+                "calibrated": True,
+                "inferred": False,
+                "active": is_active,
+                "unit_vec": [round(ux, 4), round(uy, 4), round(uz, 4)],
+                "sens_mv_per_g": sens,
+                "orientation": orient,
+                "tilt_from_horiz_deg": tilt_horiz if has_heave_row else None,
+                "tilt_from_vert_deg": tilt_vert if has_heave_row else None,
+                "azimuth_deg": az_deg,
+                "description": desc,
+            }
+        else:
+            channels[ch] = {
+                "channel": ch,
+                "color_name": cname,
+                "color_hex": chex,
+                "calibrated": False,
+                "inferred": False,
+                "active": is_active,
+                "unit_vec": None,
+                "sens_mv_per_g": None,
+                "orientation": "uncalibrated",
+                "tilt_from_horiz_deg": None,
+                "tilt_from_vert_deg": None,
+                "azimuth_deg": None,
+                "description": (
+                    f"{ch} ({cname}): uncalibrated "
+                    f"({'channel excluded/railed' if not is_active else 'vertical axis uncalibrated'})"
+                ),
+            }
+
+    # For 2x3 horizontal-only calibrations with 2 calibrated axes, infer the 3rd axis via right-handed cross product
+    if len(calibrated_chs) == 2 and len(s_cols) == 3:
+        cyclic_pairs = {0: (1, 2), 1: (2, 0), 2: (0, 1)}
+        for k, ch in enumerate(s_cols):
+            if not channels[ch]["calibrated"]:
+                i_a, i_b = cyclic_pairs[k]
+                ch_a, ch_b = s_cols[i_a], s_cols[i_b]
+                if ch_a in unit_vecs and ch_b in unit_vecs:
+                    cross = np.cross(unit_vecs[ch_a], unit_vecs[ch_b])
+                    cn = float(np.linalg.norm(cross))
+                    if cn > 1e-3:
+                        u_inf = cross / cn
+                        uz_inf = float(u_inf[2])
+                        v_dir = "UP (+Heave)" if uz_inf >= 0.0 else "DOWN (−Heave)"
+                        cname = channels[ch]["color_name"]
+                        reason = "channel excluded/railed" if not channels[ch]["active"] else "horizontal-only sweep"
+                        channels[ch].update({
+                            "inferred": True,
+                            "unit_vec": [round(float(u_inf[0]), 4), round(float(u_inf[1]), 4), round(uz_inf, 4)],
+                            "orientation": "vertical" if abs(uz_inf) >= 0.85 else "tilted",
+                            "tilt_from_vert_deg": round(math.degrees(math.acos(min(1.0, abs(uz_inf)))), 1),
+                            "tilt_from_horiz_deg": round(abs(math.degrees(math.atan2(uz_inf, math.hypot(float(u_inf[0]), float(u_inf[1]))))), 1),
+                            "description": (
+                                f"{ch} ({cname}): vertical axis uncalibrated ({reason}; "
+                                f"inferred {v_dir} via right-handed cross product)"
+                            ),
+                        })
+
+    # Pairwise angles among calibrated channels
+    pairwise_angles_deg: dict[str, float] = {}
+    ortho_errs: list[float] = []
+    for idx_a in range(len(calibrated_chs)):
+        for idx_b in range(idx_a + 1, len(calibrated_chs)):
+            ca, cb = calibrated_chs[idx_a], calibrated_chs[idx_b]
+            ang = _vec_angle_deg(unit_vecs[ca], unit_vecs[cb])
+            if ang is not None:
+                pairwise_angles_deg[f"{ca}_{cb}"] = round(ang, 2)
+                ortho_errs.append(abs(ang - 90.0))
+    max_ortho_err = round(float(max(ortho_errs)), 2) if ortho_errs else None
+
+    # Determinant / right-handedness (only defined when all 3 channels are directly calibrated in 3D)
+    det_val: float | None = None
+    right_handed: bool | None = None
+    if len(calibrated_chs) == 3 and all(ch in unit_vecs for ch in s_cols[:3]):
+        U = np.column_stack([unit_vecs[ch] for ch in s_cols[:3]])
+        det_val = round(float(np.linalg.det(U)), 4)
+        right_handed = bool(det_val > 0.0)
+        handedness = "right-handed" if right_handed else "left-handed"
+    else:
+        handedness = "uncalibrated (2D horizontal fit)"
+
+    summary_lines = [channels[ch]["description"] for ch in s_cols if ch in channels]
+    return {
+        "has_3d": bool(has_heave_row and len(calibrated_chs) == 3),
+        "channels": channels,
+        "pairwise_angles_deg": pairwise_angles_deg,
+        "max_ortho_err_deg": max_ortho_err,
+        "det": det_val,
+        "right_handed": right_handed,
+        "handedness": handedness,
+        "summary_lines": summary_lines,
+    }
 
 
 def compare_calibrations(
