@@ -664,6 +664,43 @@ class TestPostTrialGrading(unittest.TestCase):
         sched.on_state(S_HOMED, trial_idx=2, t_state=0.01, sg_t=12.01, trial_spec={"beeps": 1, "random_s": 1.0})
         self.assertEqual(len(flushed), 1)
 
+    def test_win32_double_beep_never_uses_forbidden_snd_memory_async_and_direction_voice_cue(self):
+        import types
+        calls = []
+
+        fake_winsound = types.SimpleNamespace(
+            SND_MEMORY=4,
+            SND_ASYNC=1,
+            SND_FILENAME=131072,
+        )
+
+        def _play_sound(sound, flags):
+            if (flags & fake_winsound.SND_MEMORY) and (flags & fake_winsound.SND_ASYNC):
+                raise RuntimeError("Cannot play asynchronously from memory")
+            calls.append((type(sound).__name__, flags))
+
+        fake_winsound.PlaySound = _play_sound
+
+        wav = audio._make_double_beep_wav_bytes(0.5)
+        with tempfile.TemporaryDirectory() as td:
+            cp = Path(td) / "dbeep.wav"
+            with mock.patch.object(audio.sys, "platform", "win32"), mock.patch.dict("sys.modules", {"winsound": fake_winsound}):
+                self.assertTrue(audio.play_wav_bytes_sync(wav, cache_path=cp, async_win=True))
+                self.assertTrue(audio.play_wav_bytes_sync(wav, cache_path=cp, async_win=False))
+                self.assertTrue(cp.is_file())
+        # async_win=True -> SND_FILENAME|SND_ASYNC (str path); async_win=False -> SND_MEMORY (bytes)
+        self.assertEqual(calls[0], ("str", fake_winsound.SND_FILENAME | fake_winsound.SND_ASYNC))
+        self.assertEqual(calls[1], ("bytes", fake_winsound.SND_MEMORY))
+
+        # Verify Builder's voice_cue="direction" maps to actual direction text ("Forward"/"Backward")
+        spoken = []
+        ve = mock.MagicMock()
+        ve.speak.side_effect = lambda txt, **kw: spoken.append(txt)
+        sched = audio.TrialCueScheduler(voice_engine=ve, enabled=True, play_double_beep_fn=lambda *a: None)
+        sched.on_state(S_HOMED, trial_idx=1, t_state=0.01, sg_t=1.01,
+                       trial_spec={"axis": "surge", "distance_mm": 60.0, "beeps": 2, "beep_gap_s": 0.5, "random_s": 1.0, "voice_cue": "direction"})
+        self.assertEqual(spoken, ["Forward"])
+
 
 if __name__ == "__main__":
     unittest.main()

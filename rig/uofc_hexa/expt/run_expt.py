@@ -102,6 +102,9 @@ def _protocol_has_audio_cues(spec: dict | None) -> bool:
     sources = [spec]
     if isinstance(spec.get("defaults"), dict):
         sources.append(spec["defaults"])
+    cues_top = spec.get("cues")
+    if isinstance(cues_top, dict) and bool(cues_top.get("enabled", True)):
+        sources.append(cues_top)
     for key in ("trials", "blocks"):
         items = spec.get(key)
         if isinstance(items, list):
@@ -391,8 +394,13 @@ class Session:
             self.cue_scheduler = cue_scheduler
         else:
             cs_cls = _get_cue_scheduler_cls()
+            default_cues = protocol_spec.get("cues") if isinstance(protocol_spec, dict) else None
             self.cue_scheduler = (
-                cs_cls(voice_engine=self.voice_engine, enabled=(self.audio_cues and not self.no_audio))
+                cs_cls(
+                    voice_engine=self.voice_engine,
+                    enabled=(self.audio_cues and not self.no_audio),
+                    default_cues=default_cues if isinstance(default_cues, dict) else None,
+                )
                 if cs_cls is not None
                 else None
             )
@@ -1140,6 +1148,9 @@ class Session:
         self.audio_cues = _protocol_has_audio_cues(new_spec)
         self.grade_feedback = _protocol_has_grade_feedback(new_spec)
         if self.cue_scheduler is not None:
+            if hasattr(self.cue_scheduler, "default_cues"):
+                new_cues = new_spec.get("cues") if isinstance(new_spec, dict) else None
+                self.cue_scheduler.default_cues = dict(new_cues) if isinstance(new_cues, dict) else {}
             if hasattr(self.cue_scheduler, "enabled"):
                 self.cue_scheduler.enabled = bool(self.audio_cues and not self.no_audio)
             if hasattr(self.cue_scheduler, "reset"):

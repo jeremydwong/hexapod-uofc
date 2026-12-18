@@ -242,14 +242,25 @@ def play_wav(path: Path | str) -> None:
 
 
 def play_wav_bytes_sync(wav_bytes: bytes, *, cache_path: Path | None = None, async_win: bool = False) -> bool:
-    """Play WAV bytes directly (`SND_MEMORY` on Windows, cached file on macOS/Linux; never raises)."""
+    """Play WAV bytes directly (`SND_MEMORY` sync or `SND_FILENAME|SND_ASYNC` on Windows; never raises)."""
     try:
         if not wav_bytes:
             return False
         if sys.platform == "win32":
             import winsound
-            flags = winsound.SND_MEMORY | (winsound.SND_ASYNC if async_win else 0)
-            winsound.PlaySound(wav_bytes, flags)
+            if async_win:
+                # CPython winsound forbids combining SND_MEMORY | SND_ASYNC (raises RuntimeError);
+                # use the cached file path with SND_FILENAME | SND_ASYNC for non-blocking playback.
+                target = cache_path
+                if target is None:
+                    digest = hashlib.sha1(wav_bytes).hexdigest()[:12]
+                    target = Path(tempfile.gettempdir()) / "uofc_hexa_audio" / f"mem_{digest}.wav"
+                if not target.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(wav_bytes)
+                winsound.PlaySound(str(target), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                return True
+            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
             return True
         if cache_path is not None:
             if not cache_path.is_file():
@@ -276,10 +287,19 @@ def play_double_beep_sync(
     *,
     async_win: bool = False,
 ) -> bool:
-    """Play a sample-exact pre-rendered two-beep WAV synchronously (never raises)."""
+    """Play a sample-exact pre-rendered two-beep WAV synchronously (with two-tone fallback, never raises)."""
     try:
         wav_bytes, path = _cached_double_beep_wav(gap_s, freq1_hz, dur1_ms, freq2_hz, dur2_ms, volume)
-        return play_wav_bytes_sync(wav_bytes, cache_path=path, async_win=async_win)
+        if play_wav_bytes_sync(wav_bytes, cache_path=path, async_win=async_win):
+            return True
+    except Exception:
+        pass
+    try:
+        play_beep_sync(freq1_hz, dur1_ms, volume)
+        wait_s = max(0.01, float(gap_s) - (float(dur1_ms) / 1000.0))
+        time.sleep(wait_s)
+        play_beep_sync(freq2_hz, dur2_ms, volume)
+        return True
     except Exception:
         return False
 
@@ -714,7 +734,7 @@ class TrialCueScheduler:
                 self.BEEP2_FREQ_HZ,
                 self.BEEP2_DURATION_MS,
                 self.BEEP_VOLUME,
-                async_win=True,
+                async_win=False,
             ),
             priority=0,
             droppable=False,
@@ -764,7 +784,7 @@ class TrialCueScheduler:
         if raw_vc is None and defaults_enabled:
             raw_vc = self.default_cues.get("voice_cue", "")
         vc_str = str(raw_vc or "").strip()
-        if vc_str.lower() == "auto":
+        if vc_str.lower() in ("auto", "direction"):
             voice_text = VoiceCueEngine.direction_cue_for_trial(spec)
         elif vc_str.lower() in ("", "none", "off"):
             voice_text = ""
