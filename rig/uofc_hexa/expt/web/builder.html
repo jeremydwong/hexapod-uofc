@@ -99,9 +99,10 @@
             <div class="sec-card">
               <div class="sec-hdr">Return Mode</div>
               <div class="seg-control" id="seg-return-mode" role="radiogroup" aria-label="Protocol Return Mode">
-                <button type="button" class="seg-btn active" data-val="return_always">Return Always</button>
-                <button type="button" class="seg-btn" data-val="return_stationkeep">Return Stationkeep (No-Return Wander)</button>
+                <button type="button" class="seg-btn active" data-val="return_always" title="Platform returns to Home after every trial in all blocks.">Return Always</button>
+                <button type="button" class="seg-btn" data-val="return_stationkeep" title="Randomized blocks stay in place without returning home; Blocked &amp; Quiet Stance blocks always return home.">Stationkeep (Randomized)</button>
               </div>
+              <div id="setup-return-hint" class="hint-strip hidden"></div>
 
               <div id="stationkeep-bounds-box" class="sub-card hidden">
                 <div class="sub-hdr">Stationkeep Workspace Bounds</div>
@@ -110,9 +111,9 @@
                     <span class="field-lbl">Edge Margin (mm)</span>
                     <input id="inp-sk-margin" class="ctrl-input mono" type="number" step="1" min="0" max="150" value="25">
                   </label>
-                  <label class="field" title="Max consecutive perturbations in same (axis, sign); 0 = unlimited">
+                  <label class="field" title="0 = pure unconstrained random walk; 3 = cap same-direction runs at 3">
                     <span class="field-lbl">Max Consec. Dir (0=off)</span>
-                    <input id="inp-sk-max-consec" class="ctrl-input mono" type="number" step="1" min="0" max="50" value="3">
+                    <input id="inp-sk-max-consec" class="ctrl-input mono" type="number" step="1" min="0" max="50" value="3" title="0 = pure unconstrained random walk; 3 = cap same-direction runs at 3">
                   </label>
                 </div>
                 <div class="form-row">
@@ -352,25 +353,25 @@
                 </label>
               </div>
 
-              <div class="form-grid-2">
-                <label class="field">
+              <div class="form-grid-2 blk-order-sk-row">
+                <label class="field" title="Controls trial sequence ordering within this block">
                   <span class="field-lbl">Trial Order Mode</span>
-                  <select id="sel-blk-order" class="ctrl-select">
-                    <option value="predictable_blocked">Predictable Blocked</option>
-                    <option value="unpredictable_pseudo">Unpredictable Pseudo-Rand</option>
-                    <option value="unpredictable_random">Unpredictable Full Random</option>
-                    <option value="alternating">Alternating</option>
+                  <select id="sel-blk-order" class="ctrl-select" title="Runs all repetitions of each trial type in sequence (predictable direction; always returns home).">
+                    <option value="predictable_blocked" title="Runs all repetitions of each trial type in sequence (predictable direction; always returns home).">Blocked</option>
+                    <option value="alternating" title="Strict round-robin alternation A, B, A, B… (predictable direction).">Alternating</option>
+                    <option value="unpredictable_random" title="Random trial order across the block (eligible for Stationkeep).">Randomized</option>
                   </select>
                 </label>
-                <label class="field">
-                  <span class="field-lbl">Return Mode</span>
-                  <select id="sel-blk-return" class="ctrl-select">
-                    <option value="default">Protocol setting</option>
-                    <option value="return_always">Return Always</option>
-                    <option value="return_stationkeep">Stationkeep (No-Return)</option>
-                  </select>
-                </label>
+                <div class="field" id="fld-blk-stationkeep" title="Stay in place between trials without returning home (randomized or opted-in alternating blocks only).">
+                  <span class="field-lbl">Stationkeep (No-Return)</span>
+                  <label class="sk-toggle-box" id="lbl-blk-stationkeep">
+                    <input id="chk-blk-stationkeep" type="checkbox">
+                    <span id="blk-sk-state" class="sk-toggle-state">Off</span>
+                  </label>
+                  <span id="blk-sk-hint" class="sk-hint"></span>
+                </div>
               </div>
+              <div id="blk-order-hint" class="hint-strip blk-order-hint"></div>
 
               <!-- Delay Mode (shows ONLY active mode's fields!) -->
               <div class="sub-card">

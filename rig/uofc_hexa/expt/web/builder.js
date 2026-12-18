@@ -27,6 +27,28 @@
     feedback_window_s: 0.0,
   };
 
+  const ORDER_MODE_META = {
+    predictable_blocked: {
+      label: "Blocked",
+      hint: "Runs all repetitions of each trial type in sequence (predictable direction; always returns home).",
+    },
+    alternating: {
+      label: "Alternating",
+      hint: "Strict round-robin alternation A, B, A, B… (predictable direction).",
+    },
+    unpredictable_random: {
+      label: "Randomized",
+      hint: "Random trial order across the block (eligible for Stationkeep).",
+    },
+  };
+
+  function normalizeOrderMode(mode) {
+    const m = String(mode || "").trim().toLowerCase();
+    if (m === "unpredictable_pseudo" || m === "unpredictable_random") return "unpredictable_random";
+    if (m === "alternating") return "alternating";
+    return "predictable_blocked";
+  }
+
   const BLOCK_PALETTE = [
     "#38bdf8", "#a855f7", "#22c55e", "#f59e0b",
     "#ec4899", "#14b8a6", "#f97316", "#818cf8",
@@ -998,6 +1020,7 @@
     inpHomeHeave: document.getElementById("inp-home-heave"),
     homeReachReadout: document.getElementById("home-reach-readout"),
     segReturnMode: document.getElementById("seg-return-mode"),
+    setupReturnHint: document.getElementById("setup-return-hint"),
     skBoundsBox: document.getElementById("stationkeep-bounds-box"),
     inpSkMargin: document.getElementById("inp-sk-margin"),
     inpSkMaxConsec: document.getElementById("inp-sk-max-consec"),
@@ -1049,7 +1072,12 @@
     inpBlkName: document.getElementById("inp-blk-name"),
     inpBlkCond: document.getElementById("inp-blk-cond"),
     selBlkOrder: document.getElementById("sel-blk-order"),
-    selBlkReturn: document.getElementById("sel-blk-return"),
+    fldBlkStationkeep: document.getElementById("fld-blk-stationkeep"),
+    lblBlkStationkeep: document.getElementById("lbl-blk-stationkeep"),
+    chkBlkStationkeep: document.getElementById("chk-blk-stationkeep"),
+    blkSkState: document.getElementById("blk-sk-state"),
+    blkSkHint: document.getElementById("blk-sk-hint"),
+    blkOrderHint: document.getElementById("blk-order-hint"),
     selBlkDelayMode: document.getElementById("sel-blk-delay-mode"),
     delayFieldsNone: document.getElementById("delay-fields-none"),
     delayFieldsFixed: document.getElementById("delay-fields-fixed"),
@@ -1266,14 +1294,17 @@
 
     // Infer protocol-level return_mode and stationkeep from config or blocks
     const rawBlocks = Array.isArray(c.blocks) ? c.blocks : [];
-    let protoReturnMode = c.return_mode || "return_always";
+    let protoReturnMode = c.return_mode ? (isStationkeepMode(c.return_mode) ? "return_stationkeep" : "return_always") : "return_always";
     let protoSk = Object.assign({}, STATIONKEEP_DEFAULTS, c.stationkeep || {});
 
     if (!c.return_mode && rawBlocks.length > 0) {
-      const anySk = rawBlocks.some((b) => isStationkeepMode(b.return_mode));
+      const anySk = rawBlocks.some((b) => {
+        const om = normalizeOrderMode(b && b.order_mode);
+        return om !== "predictable_blocked" && isStationkeepMode(b && b.return_mode);
+      });
       if (anySk) {
         protoReturnMode = "return_stationkeep";
-        const firstSk = rawBlocks.find((b) => b.stationkeep && typeof b.stationkeep === "object");
+        const firstSk = rawBlocks.find((b) => b && b.stationkeep && typeof b.stationkeep === "object");
         if (firstSk) protoSk = Object.assign({}, STATIONKEEP_DEFAULTS, firstSk.stationkeep);
       }
     }
@@ -1289,14 +1320,30 @@
         delay_max_s: 4.0,
         counts: {},
       }, b || {});
-      // Keep explicit per-block override or "default"
-      if (b && b.return_mode != null && b.return_mode !== "") {
-        const normRm = isStationkeepMode(b.return_mode) ? "return_stationkeep" : "return_always";
-        blk._ui_return_mode = normRm === protoReturnMode ? "default" : normRm;
-        blk.return_mode = normRm;
-      } else {
+      blk.order_mode = normalizeOrderMode(blk.order_mode);
+
+      const quietOnly = isBlockQuietOnlyForTypes(blk, trialTypes);
+      const rawRm = b && b.return_mode != null ? String(b.return_mode).trim() : "";
+      const hasExplicitRm = rawRm !== "" && rawRm.toLowerCase() !== "default";
+      const explicitIsSk = hasExplicitRm && isStationkeepMode(b.return_mode);
+
+      if (blk.order_mode === "predictable_blocked" || quietOnly) {
         blk._ui_return_mode = "default";
-        blk.return_mode = protoReturnMode;
+        blk.return_mode = "return_always";
+      } else if (blk.order_mode === "alternating") {
+        // Opt-in only for alternating blocks; defaults OFF unless explicitly saved as stationkeep
+        blk._ui_return_mode = explicitIsSk ? "return_stationkeep" : "default";
+        blk.return_mode = explicitIsSk ? "return_stationkeep" : "return_always";
+      } else {
+        // unpredictable_random: follows Setup by default, preserves explicit per-block override
+        if (hasExplicitRm) {
+          const normRm = explicitIsSk ? "return_stationkeep" : "return_always";
+          blk._ui_return_mode = normRm === protoReturnMode ? "default" : normRm;
+          blk.return_mode = normRm;
+        } else {
+          blk._ui_return_mode = "default";
+          blk.return_mode = protoReturnMode;
+        }
       }
       if (b && b.stationkeep) {
         blk.stationkeep = Object.assign({}, protoSk, b.stationkeep);
@@ -1328,6 +1375,52 @@
     return s === "return_stationkeep" || s === "stationkeep" || s === "no_return" || s === "1";
   }
 
+  function isBlockQuietOnlyForTypes(blk, trialTypes) {
+    if (!blk || !blk.counts) return false;
+    const ttById = new Map((trialTypes || []).map((t) => [t.id, t]));
+    let total = 0;
+    let hasPerturb = false;
+    for (const [ttId, rawCnt] of Object.entries(blk.counts)) {
+      const cnt = Math.max(0, Math.round(Number(rawCnt) || 0));
+      if (cnt <= 0) continue;
+      total += cnt;
+      const tt = ttById.get(ttId);
+      if (tt && tt.trial_kind !== "quiet_stance" && Math.abs(Number(tt.distance_mm) || 0) >= 1e-6) {
+        hasPerturb = true;
+      }
+    }
+    return total > 0 && !hasPerturb;
+  }
+
+  function isBlockQuietOnly(blk) {
+    return isBlockQuietOnlyForTypes(blk, state.config.trial_types);
+  }
+
+  function blockStationkeepEligibility(blk) {
+    if (!blk) return "blocked";
+    const mode = normalizeOrderMode(blk.order_mode);
+    if (mode === "predictable_blocked") return "blocked";
+    if (isBlockQuietOnly(blk)) return "quiet";
+    if (mode === "alternating") return "alternating";
+    return "random";
+  }
+
+  function effectiveBlockStationkeep(blk) {
+    if (!blk) return false;
+    const elig = blockStationkeepEligibility(blk);
+    if (elig === "blocked" || elig === "quiet") return false;
+    if (elig === "alternating") return blk._ui_return_mode === "return_stationkeep";
+    if (blk._ui_return_mode === "return_stationkeep") return true;
+    if (blk._ui_return_mode === "return_always") return false;
+    return state.config.return_mode === "return_stationkeep";
+  }
+
+  function syncBlockReturnModesFromSetup() {
+    for (const b of state.config.blocks) {
+      b.return_mode = effectiveBlockStationkeep(b) ? "return_stationkeep" : "return_always";
+    }
+  }
+
   function exportableConfig() {
     const c = state.config;
     const sk = {
@@ -1338,13 +1431,12 @@
     };
 
     const blocksOut = c.blocks.map((b) => {
-      const effReturn = b._ui_return_mode && b._ui_return_mode !== "default"
-        ? b._ui_return_mode
-        : c.return_mode;
+      const effSk = effectiveBlockStationkeep(b);
+      const effReturn = effSk ? "return_stationkeep" : "return_always";
       const out = {
         name: b.name || "Block",
         condition: b.condition || "",
-        order_mode: b.order_mode || "predictable_blocked",
+        order_mode: normalizeOrderMode(b.order_mode),
         delay_mode: b.delay_mode || "none",
         delay_s: Number(b.delay_s) || 0,
         delay_min_s: Number(b.delay_min_s) || 0,
@@ -1371,7 +1463,7 @@
       }
       if (b.voice_cue) out.voice_cue = String(b.voice_cue);
       if (b.grade_feedback) out.grade_feedback = true;
-      if (effReturn === "return_stationkeep") {
+      if (effSk) {
         out.stationkeep = Object.assign({}, sk);
       }
       return out;
@@ -1420,8 +1512,7 @@
   }
 
   function anyBlockUsesStationkeep() {
-    if (state.config.return_mode === "return_stationkeep") return true;
-    return state.config.blocks.some((b) => b._ui_return_mode === "return_stationkeep");
+    return state.config.blocks.some((b) => effectiveBlockStationkeep(b));
   }
 
   function anyBlockHasGradeFeedback() {
@@ -1723,10 +1814,34 @@
   }
 
   function updateStationkeepVisibility() {
-    const showSk = anyBlockUsesStationkeep();
+    const blocks = state.config.blocks || [];
+    const nSk = blocks.filter((b) => effectiveBlockStationkeep(b)).length;
+    const showSk = nSk > 0;
     dom.skBoundsBox.classList.toggle("hidden", !showSk);
     const showFb = showSk && anyBlockHasGradeFeedback();
     dom.rowSkFbWindow.classList.toggle("hidden", !showFb);
+
+    if (dom.setupReturnHint) {
+      if (state.config.return_mode === "return_stationkeep") {
+        dom.setupReturnHint.classList.remove("hidden");
+        if (nSk > 0) {
+          dom.setupReturnHint.textContent =
+            "Stationkeep active on " + nSk + " of " + blocks.length +
+            " block" + (blocks.length === 1 ? "" : "s") +
+            " — Blocked & Quiet Stance blocks always return home.";
+        } else {
+          dom.setupReturnHint.textContent =
+            "No randomized blocks active yet — Blocked & Quiet Stance blocks always return home (Alternating can opt in per block).";
+        }
+      } else if (nSk > 0) {
+        dom.setupReturnHint.classList.remove("hidden");
+        dom.setupReturnHint.textContent =
+          "Stationkeep enabled on " + nSk + " block" + (nSk === 1 ? "" : "s") + " via per-block setting.";
+      } else {
+        dom.setupReturnHint.classList.add("hidden");
+        dom.setupReturnHint.textContent = "";
+      }
+    }
   }
 
   function updateHomeReadoutAndOverlay() {
@@ -1874,10 +1989,7 @@
 
     blocks.forEach((blk, idx) => {
       const nTr = blockTrialTotal(blk);
-      const effRet = blk._ui_return_mode && blk._ui_return_mode !== "default"
-        ? blk._ui_return_mode
-        : state.config.return_mode;
-      const isSk = effRet === "return_stationkeep";
+      const isSk = effectiveBlockStationkeep(blk);
       const col = BLOCK_PALETTE[idx % BLOCK_PALETTE.length];
 
       const card = document.createElement("div");
@@ -1893,6 +2005,7 @@
         random_normal: "Norm " + (blk.delay_min_s || 0) + "–" + (blk.delay_max_s || 0) + "s",
       }[blk.delay_mode || "none"] || blk.delay_mode;
 
+      const orderMeta = ORDER_MODE_META[normalizeOrderMode(blk.order_mode)];
       card.innerHTML =
         "<div class='item-card-main'>" +
           "<span class='item-dot' style='background:" + col + "'></span>" +
@@ -1902,12 +2015,12 @@
           "</div>" +
         "</div>" +
         "<div class='item-badges'>" +
-          (isSk ? "<span class='chip-tag teal'>SK</span>" : "") +
+          (isSk ? "<span class='chip-tag teal' title='Stationkeep (no-return) active on this block'>SK</span>" : "") +
           "<span class='chip-tag'>" + delayShort + "</span>" +
           "<span class='chip-tag sky'>" + nTr + " tr</span>" +
         "</div>";
       card.querySelector(".item-title").textContent = (idx + 1) + ". " + (blk.name || "Block " + (idx + 1));
-      card.querySelector(".item-sub").textContent = blk.condition || blk.order_mode;
+      card.querySelector(".item-sub").textContent = blk.condition || (orderMeta ? orderMeta.label : blk.order_mode);
       card.addEventListener("click", () => {
         state.selectedBlkIdx = idx;
         renderBlocksList();
@@ -1930,6 +2043,74 @@
     dom.delayFieldsNormal.classList.toggle("hidden", mode !== "random_normal");
   }
 
+  function syncBlockOrderAndStationkeepUI(blk) {
+    if (!blk) return;
+    const mode = normalizeOrderMode(blk.order_mode);
+    blk.order_mode = mode;
+    const meta = ORDER_MODE_META[mode] || ORDER_MODE_META.predictable_blocked;
+
+    dom.selBlkOrder.value = mode;
+    dom.selBlkOrder.title = meta.hint;
+    if (dom.blkOrderHint) {
+      dom.blkOrderHint.textContent = meta.hint;
+    }
+
+    const elig = blockStationkeepEligibility(blk);
+    const active = effectiveBlockStationkeep(blk);
+    const disabled = elig === "blocked" || elig === "quiet";
+
+    dom.chkBlkStationkeep.disabled = disabled;
+    dom.chkBlkStationkeep.checked = active;
+
+    let stateTxt = active ? "On (No-Return)" : "Off (Return Home)";
+    let hintTxt = "";
+    let tipTxt = "";
+    if (elig === "blocked") {
+      stateTxt = "Disabled";
+      hintTxt = "Blocked trials repeat one direction and must return home";
+      tipTxt = hintTxt;
+    } else if (elig === "quiet") {
+      stateTxt = "Disabled";
+      hintTxt = "Blocked trials repeat one direction and must return home";
+      if (mode !== "predictable_blocked") {
+        hintTxt = "Quiet stance trials stay at home and always return home";
+      }
+      tipTxt = hintTxt;
+    } else if (elig === "alternating") {
+      hintTxt = active
+        ? "Opted in — stays in place between alternating pairs"
+        : "Optional for alternating pairs";
+      tipTxt = "Alternating pairs bounce symmetrically; opt in to stay in place between trials.";
+    } else {
+      if (active) {
+        hintTxt = blk._ui_return_mode === "return_stationkeep"
+          ? "Active (per-block override)"
+          : "Active (follows Setup)";
+      } else {
+        hintTxt = blk._ui_return_mode === "return_always"
+          ? "Off (per-block override)"
+          : "Off (follows Setup)";
+      }
+      tipTxt = "Randomized blocks can stay in place between trials without returning home.";
+    }
+
+    if (dom.blkSkState) dom.blkSkState.textContent = stateTxt;
+    if (dom.blkSkHint) {
+      dom.blkSkHint.textContent = hintTxt;
+      dom.blkSkHint.classList.toggle("is-active", active && !disabled);
+      dom.blkSkHint.classList.toggle("is-disabled", disabled);
+    }
+    if (dom.lblBlkStationkeep) {
+      dom.lblBlkStationkeep.classList.toggle("is-active", active && !disabled);
+      dom.lblBlkStationkeep.classList.toggle("is-disabled", disabled);
+      dom.lblBlkStationkeep.title = tipTxt;
+    }
+    if (dom.fldBlkStationkeep) {
+      dom.fldBlkStationkeep.title = tipTxt;
+    }
+    dom.chkBlkStationkeep.title = tipTxt;
+  }
+
   function syncSelectedBlockUI() {
     const blk = state.config.blocks[state.selectedBlkIdx];
     if (!blk) {
@@ -1940,8 +2121,7 @@
 
     dom.inpBlkName.value = blk.name || "";
     dom.inpBlkCond.value = blk.condition || "";
-    dom.selBlkOrder.value = blk.order_mode || "predictable_blocked";
-    dom.selBlkReturn.value = blk._ui_return_mode || "default";
+    syncBlockOrderAndStationkeepUI(blk);
 
     const dm = blk.delay_mode || "none";
     dom.selBlkDelayMode.value = dm;
@@ -2016,6 +2196,10 @@
         else blk.counts[tt.id] = nv;
         inp.value = String(nv);
         dom.blkTotalReps.textContent = blockTrialTotal(blk) + " trials";
+        blk.return_mode = effectiveBlockStationkeep(blk) ? "return_stationkeep" : "return_always";
+        syncBlockOrderAndStationkeepUI(blk);
+        updateStationkeepVisibility();
+        updateHomeReadoutAndOverlay();
         renderBlocksList();
         markEdited();
       };
@@ -3434,9 +3618,11 @@
         dom.segReturnMode.querySelectorAll(".seg-btn").forEach((b) =>
           b.classList.toggle("active", b.dataset.val === state.config.return_mode)
         );
+        syncBlockReturnModesFromSetup();
         updateStationkeepVisibility();
         updateHomeReadoutAndOverlay();
         renderBlocksList();
+        syncSelectedBlockUI();
         markEdited();
         persistBuilderState();
       });
@@ -3663,19 +3849,23 @@
         counts[state.config.trial_types[0].id] = 4;
         if (state.config.trial_types.length > 1) counts[state.config.trial_types[1].id] = 4;
       }
-      state.config.blocks.push({
+      const newBlk = {
         name: "Block " + (state.config.blocks.length + 1),
         condition: "",
-        order_mode: "unpredictable_pseudo",
+        order_mode: "unpredictable_random",
         delay_mode: "random_uniform",
         delay_s: 0.5,
         delay_min_s: 1.0,
         delay_max_s: 3.0,
         _ui_return_mode: "default",
-        return_mode: state.config.return_mode,
+        return_mode: "return_always",
         counts,
-      });
+      };
+      newBlk.return_mode = effectiveBlockStationkeep(newBlk) ? "return_stationkeep" : "return_always";
+      state.config.blocks.push(newBlk);
       state.selectedBlkIdx = state.config.blocks.length - 1;
+      updateStationkeepVisibility();
+      updateHomeReadoutAndOverlay();
       renderBlocksList();
       syncSelectedBlockUI();
       markEdited();
@@ -3711,11 +3901,12 @@
         delay_s: 0,
         delay_min_s: 0,
         delay_max_s: 0,
-        _ui_return_mode: "return_always",
+        _ui_return_mode: "default",
         return_mode: "return_always",
         counts,
       });
       state.selectedBlkIdx = state.config.blocks.length - 1;
+      updateStationkeepVisibility();
       renderBlocksList();
       syncSelectedBlockUI();
       markEdited();
@@ -3728,6 +3919,8 @@
       clone.name = (blk.name || "Block") + " Copy";
       state.config.blocks.splice(state.selectedBlkIdx + 1, 0, clone);
       state.selectedBlkIdx++;
+      updateStationkeepVisibility();
+      updateHomeReadoutAndOverlay();
       renderBlocksList();
       syncSelectedBlockUI();
       markEdited();
@@ -3759,9 +3952,10 @@
       if (state.config.blocks.length <= 1) return;
       state.config.blocks.splice(state.selectedBlkIdx, 1);
       state.selectedBlkIdx = Math.min(state.selectedBlkIdx, state.config.blocks.length - 1);
+      updateStationkeepVisibility();
+      updateHomeReadoutAndOverlay();
       renderBlocksList();
       syncSelectedBlockUI();
-      updateStationkeepVisibility();
       markEdited();
     });
 
@@ -3782,14 +3976,35 @@
     });
     dom.selBlkOrder.addEventListener("change", () => {
       const b = curBlk(); if (!b) return;
-      b.order_mode = dom.selBlkOrder.value;
+      const nextMode = normalizeOrderMode(dom.selBlkOrder.value);
+      b.order_mode = nextMode;
+      // Blocked never stationkeeps; Alternating defaults OFF until explicitly opted in
+      if (nextMode === "predictable_blocked" || nextMode === "alternating") {
+        b._ui_return_mode = "default";
+      }
+      b.return_mode = effectiveBlockStationkeep(b) ? "return_stationkeep" : "return_always";
+      syncBlockOrderAndStationkeepUI(b);
+      updateStationkeepVisibility();
+      updateHomeReadoutAndOverlay();
       renderBlocksList();
       markEdited();
     });
-    dom.selBlkReturn.addEventListener("change", () => {
+    dom.chkBlkStationkeep.addEventListener("change", () => {
       const b = curBlk(); if (!b) return;
-      b._ui_return_mode = dom.selBlkReturn.value;
-      b.return_mode = b._ui_return_mode === "default" ? state.config.return_mode : b._ui_return_mode;
+      const elig = blockStationkeepEligibility(b);
+      if (elig === "blocked" || elig === "quiet") {
+        dom.chkBlkStationkeep.checked = false;
+        return;
+      }
+      const wantSk = dom.chkBlkStationkeep.checked;
+      if (elig === "alternating") {
+        b._ui_return_mode = wantSk ? "return_stationkeep" : "default";
+      } else {
+        const protoSk = state.config.return_mode === "return_stationkeep";
+        b._ui_return_mode = wantSk === protoSk ? "default" : (wantSk ? "return_stationkeep" : "return_always");
+      }
+      b.return_mode = effectiveBlockStationkeep(b) ? "return_stationkeep" : "return_always";
+      syncBlockOrderAndStationkeepUI(b);
       updateStationkeepVisibility();
       updateHomeReadoutAndOverlay();
       renderBlocksList();
