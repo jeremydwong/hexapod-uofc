@@ -7,7 +7,8 @@ compensation, then writes:
   - Vector SVG figures (`01_session_overview.svg`, `02_trial_tracking.svg`,
     `03_drops_and_timing.svg`, and `04_inertial_compensation.svg` when AI 13-15 are active,
     `05_surge_pos_and_forces.svg` (position / Fy / Fx / absolute per-plate Fz on one shared X-axis),
-    and `06_calibration_and_deadweight.svg` when an unloaded `accel_cal*.json` is available)
+    `06_calibration_and_deadweight.svg`, and `07_accel_alignment.svg` when an unloaded
+    `accel_cal*.json` is available)
   - A self-contained HTML report (`<session_stem>_report.html`) with embedded base64 figures
     and interactive tables that opens directly in any browser, ending with a Calibration &
     Deadweight Validation Appendix (cal matrices, empty-plate tare, static vs. dynamic load mass,
@@ -1534,6 +1535,261 @@ def _plot_cal_deadweight(res: dict[str, Any], dw: dict[str, Any], out_svg: Path)
     return saved
 
 
+def _box_faces_3d(
+    x0: float, x1: float, y0: float, y1: float, z0: float, z1: float
+) -> list[list[tuple[float, float, float]]]:
+    """Return the 6 quad faces of an axis-aligned 3D rectangular prism."""
+    return [
+        [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)],  # bottom
+        [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)],  # top
+        [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)],  # front (-y)
+        [(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)],  # back (+y)
+        [(x0, y0, z0), (x0, y1, z0), (x0, y1, z1), (x0, y0, z1)],  # left (-x)
+        [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)],  # right (+x)
+    ]
+
+
+def _plot_accel_alignment(
+    res: dict[str, Any],
+    out_svg: Path,
+    accel_pos_m: tuple[float, float, float] = (-0.05, 0.30, -0.05),
+) -> Path | None:
+    """Figure 7: Top-down XY deck view & 3D isometric view of calibrated RGB accelerometer axes vs. force plates."""
+    cal_obj = res.get("cal_obj")
+    if not isinstance(cal_obj, dict) or not cal_obj.get("S_ms2_per_v"):
+        return None
+
+    from matplotlib.patches import Circle, FancyBboxPatch, Rectangle
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    from uofc_hexa.expt import accel_cal
+
+    align = res.get("accel_alignment") or accel_cal.describe_accel_alignment(cal_obj)
+    channels = align.get("channels") or {}
+    ax_x, ax_y, ax_z = (float(accel_pos_m[0]), float(accel_pos_m[1]), float(accel_pos_m[2]))
+
+    fig = plt.figure(figsize=(14.0, 7.2))
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.0, 1.12], left=0.06, right=0.98, top=0.88, bottom=0.19, wspace=0.14)
+    ax_xy = fig.add_subplot(gs[0, 0])
+    ax_3d = fig.add_subplot(gs[0, 1], projection="3d")
+
+    hand_str = align.get("handedness", "—")
+    if align.get("det") is not None:
+        hand_str = f"{hand_str}, det = {align['det']:+.3f}"
+    fig.suptitle(
+        f"Accelerometer Physical Alignment — Hexapod Deck, Force Plates & RGB Sensor Axes ({hand_str})",
+        fontsize=12.2,
+        fontweight="bold",
+        y=0.96,
+    )
+
+    # ── Left Panel: Top-Down XY Deck View ─────────────────────────────────
+    ax_xy.set_title("Top-Down XY Deck View (Looking Down −Z)", fontsize=10.2, fontweight="bold")
+    # 1.0 x 1.0 m hexapod top deck
+    ax_xy.add_patch(
+        Rectangle((-0.50, -0.50), 1.0, 1.0, facecolor="#f8fafc", edgecolor="#94a3b8", lw=1.6, zorder=1)
+    )
+    ax_xy.axhline(0.0, color="#cbd5e1", ls="--", lw=0.8, zorder=1)
+    ax_xy.axvline(0.0, color="#cbd5e1", ls="--", lw=0.8, zorder=1)
+    ax_xy.plot(0.0, 0.0, "+", color="#334155", ms=8, mew=1.5, zorder=4)
+    ax_xy.text(0.012, -0.025, "(0, 0)", fontsize=7.5, color="#475569", ha="left", va="top", zorder=4)
+    ax_xy.text(0.48, -0.47, "Hexapod Deck (1.0 × 1.0 m)", fontsize=7.8, color="#64748b", ha="right", va="bottom")
+
+    # Platform +X Sway (Right) & +Y Surge (Forward) reference arrows in lower-left corner
+    ref_x, ref_y, ref_len = -0.43, -0.43, 0.16
+    ax_xy.annotate(
+        "", xy=(ref_x + ref_len, ref_y), xytext=(ref_x, ref_y),
+        arrowprops=dict(arrowstyle="-|>,head_width=0.28,head_length=0.45", color="#334155", lw=1.6),
+        zorder=5,
+    )
+    ax_xy.annotate(
+        "", xy=(ref_x, ref_y + ref_len), xytext=(ref_x, ref_y),
+        arrowprops=dict(arrowstyle="-|>,head_width=0.28,head_length=0.45", color="#334155", lw=1.6),
+        zorder=5,
+    )
+    ax_xy.text(ref_x + ref_len + 0.01, ref_y, "+X Sway\n(Right)", fontsize=7.6, fontweight="bold",
+               color="#334155", ha="left", va="center", zorder=5)
+    ax_xy.text(ref_x, ref_y + ref_len + 0.015, "+Y Surge\n(Forward)", fontsize=7.6, fontweight="bold",
+               color="#334155", ha="center", va="bottom", zorder=5)
+
+    # Two grey Bertec force plates (0.20 x 0.20 m at x = ±0.125 m, y = 0)
+    for fp_x, fp_lbl in ((-0.125, "Left FP"), (+0.125, "Right FP")):
+        ax_xy.add_patch(
+            Rectangle(
+                (fp_x - 0.10, -0.10), 0.20, 0.20,
+                facecolor="#9ca3af", edgecolor="#374151", lw=1.6, alpha=0.88, zorder=3,
+            )
+        )
+        ax_xy.text(
+            fp_x, 0.0, f"{fp_lbl}\n({fp_x:+.3f}, 0)", fontsize=8.2, fontweight="bold",
+            color="#111827", ha="center", va="center", zorder=4,
+        )
+
+    # Accelerometer housing at accel_pos_m[:2]
+    ax_xy.add_patch(
+        FancyBboxPatch(
+            (ax_x - 0.030, ax_y - 0.022), 0.060, 0.044,
+            boxstyle="round,pad=0.005", facecolor="#1e293b", edgecolor="#0f172a", lw=1.3, zorder=5,
+        )
+    )
+    ax_xy.text(
+        ax_x - 0.02, ax_y - 0.075, f"Acc [{ax_x:+.2f}, {ax_y:+.2f}, {ax_z:+.2f}] m",
+        fontsize=8.0, fontweight="bold", color="#0f172a", ha="center", va="top",
+        bbox=dict(boxstyle="round,pad=0.22", facecolor="#ffffff", edgecolor="#cbd5e1", alpha=0.92),
+        zorder=7,
+    )
+
+    # RGB calibrated arrows in XY (using ⊗ down / ⊙ up for near-vertical axes)
+    arrow_len_xy = 0.20
+    vert_count = 0
+    for ch in ("ai13", "ai14", "ai15"):
+        ci = channels.get(ch)
+        if not ci or ci.get("unit_vec") is None:
+            continue
+        ux, uy, uz = (float(v) for v in ci["unit_vec"])
+        clr = ci["color_hex"]
+        inferred = bool(ci.get("inferred"))
+        ls = "--" if inferred else "-"
+        tag_inf = " (inf)" if inferred else ""
+        if abs(uz) >= 0.85:
+            # Near-vertical axis: draw ⊗ (into deck, DOWN -Z) or ⊙ (out of deck, UP +Z)
+            r_circ = 0.024
+            cx = ax_x + vert_count * 0.055
+            cy = ax_y
+            vert_count += 1
+            ax_xy.add_patch(
+                Circle((cx, cy), r_circ, facecolor="#ffffff", edgecolor=clr, lw=2.0, linestyle=ls, zorder=8)
+            )
+            if uz < 0.0:
+                d_x = r_circ * 0.62
+                ax_xy.plot([cx - d_x, cx + d_x], [cy - d_x, cy + d_x], color=clr, lw=1.8, zorder=9)
+                ax_xy.plot([cx - d_x, cx + d_x], [cy + d_x, cy - d_x], color=clr, lw=1.8, zorder=9)
+                sym_txt = f"{ch} ⊗ DOWN{tag_inf}"
+            else:
+                ax_xy.plot(cx, cy, "o", color=clr, ms=4.5, zorder=9)
+                sym_txt = f"{ch} ⊙ UP{tag_inf}"
+            ax_xy.annotate(
+                sym_txt, xy=(cx + r_circ, cy),
+                xytext=(cx + 0.14, cy - 0.02 - 0.055 * (vert_count - 1)),
+                fontsize=8.2, fontweight="bold", color=clr, ha="left", va="center",
+                arrowprops=dict(arrowstyle="-", color=clr, lw=0.9, ls=":"),
+                bbox=dict(boxstyle="round,pad=0.18", facecolor="#ffffff", edgecolor=clr, alpha=0.92),
+                zorder=9,
+            )
+        else:
+            tx, ty = ax_x + arrow_len_xy * ux, ax_y + arrow_len_xy * uy
+            ax_xy.annotate(
+                "", xy=(tx, ty), xytext=(ax_x, ax_y),
+                arrowprops=dict(arrowstyle="-|>,head_width=0.34,head_length=0.58", color=clr, lw=2.5, linestyle=ls),
+                zorder=7,
+            )
+            lx, ly = ax_x + (arrow_len_xy + 0.045) * ux, ax_y + (arrow_len_xy + 0.045) * uy
+            ax_xy.text(
+                lx, ly, f"{ch}{tag_inf}", fontsize=8.6, fontweight="bold", color=clr,
+                ha="center", va="center",
+                bbox=dict(boxstyle="round,pad=0.15", facecolor="#ffffff", edgecolor="none", alpha=0.8),
+                zorder=8,
+            )
+
+    ax_xy.set_xlim(-0.56, 0.56)
+    ax_xy.set_ylim(-0.56, 0.56)
+    ax_xy.set_aspect("equal", adjustable="box")
+    ax_xy.set_xlabel("Sway X — Right (m)")
+    ax_xy.set_ylabel("Surge Y — Forward (m)")
+    ax_xy.grid(True, alpha=0.25)
+
+    # ── Right Panel: 3D Isometric View ────────────────────────────────────
+    ax_3d.set_title("3D Isometric View (Deck, Plates & Under-Deck Mount)", fontsize=10.2, fontweight="bold", pad=8)
+
+    # Translucent hexapod deck slab at z = 0
+    deck_poly = Poly3DCollection(
+        [[(-0.50, -0.50, 0.0), (0.50, -0.50, 0.0), (0.50, 0.50, 0.0), (-0.50, 0.50, 0.0)]],
+        facecolor="#cbd5e1", edgecolor="#64748b", linewidths=1.0, alpha=0.26,
+    )
+    ax_3d.add_collection3d(deck_poly)
+    ax_3d.plot([-0.50, 0.50], [0.0, 0.0], [0.0, 0.0], color="#94a3b8", ls=":", lw=0.8)
+    ax_3d.plot([0.0, 0.0], [-0.50, 0.50], [0.0, 0.0], color="#94a3b8", ls=":", lw=0.8)
+    ax_3d.scatter([0.0], [0.0], [0.0], color="#334155", s=16, depthshade=False)
+
+    # Two grey Bertec force plates on top (z = 0..0.02 m, x = ±0.125, y = 0)
+    for fp_x, fp_lbl in ((-0.125, "Left FP"), (+0.125, "Right FP")):
+        faces = _box_faces_3d(fp_x - 0.10, fp_x + 0.10, -0.10, 0.10, 0.0, 0.02)
+        fp_poly = Poly3DCollection(faces, facecolor="#9ca3af", edgecolor="#374151", linewidths=0.8, alpha=0.90)
+        ax_3d.add_collection3d(fp_poly)
+        ax_3d.text(fp_x, 0.0, 0.035, fp_lbl, fontsize=7.8, fontweight="bold", color="#1f2937", ha="center", va="bottom")
+
+    # Platform reference triad at deck corner (-0.42, -0.42, 0.0)
+    rx3, ry3, rz3, rl3 = -0.42, -0.42, 0.0, 0.14
+    for dx, dy, dz, lbl in ((rl3, 0.0, 0.0, "+X"), (0.0, rl3, 0.0, "+Y"), (0.0, 0.0, rl3, "+Z")):
+        ax_3d.quiver(rx3, ry3, rz3, dx, dy, dz, color="#475569", lw=1.2, arrow_length_ratio=0.22)
+        ax_3d.text(rx3 + dx * 1.18, ry3 + dy * 1.18, rz3 + dz * 1.18, lbl, fontsize=7.2, color="#475569", ha="center")
+
+    # Dashed drop-line from deck projection down to accelerometer housing
+    ax_3d.plot([ax_x, ax_x], [ax_y, ax_y], [0.0, ax_z], color="#334155", ls="--", lw=1.4)
+    ax_3d.scatter([ax_x], [ax_y], [0.0], color="#64748b", s=18, depthshade=False)
+
+    # 3D accelerometer housing box at accel_pos_m
+    hx, hy, hz = 0.028, 0.022, 0.010
+    acc_poly = Poly3DCollection(
+        _box_faces_3d(ax_x - hx, ax_x + hx, ax_y - hy, ax_y + hy, ax_z - hz, ax_z + hz),
+        facecolor="#1e293b", edgecolor="#0f172a", linewidths=0.9, alpha=0.95,
+    )
+    ax_3d.add_collection3d(acc_poly)
+    ax_3d.text(
+        ax_x + 0.05, ax_y - 0.05, ax_z + 0.02,
+        f"Acc [{ax_x:+.2f}, {ax_y:+.2f}, {ax_z:+.2f}] m",
+        fontsize=7.6, fontweight="bold", color="#0f172a", ha="left",
+    )
+
+    # 3D RGB calibrated XYZ arrows
+    arrow_len_3d = 0.22
+    for ch in ("ai13", "ai14", "ai15"):
+        ci = channels.get(ch)
+        if not ci or ci.get("unit_vec") is None:
+            continue
+        ux, uy, uz = (float(v) for v in ci["unit_vec"])
+        clr = ci["color_hex"]
+        inferred = bool(ci.get("inferred"))
+        ax_3d.quiver(
+            ax_x, ax_y, ax_z,
+            arrow_len_3d * ux, arrow_len_3d * uy, arrow_len_3d * uz,
+            color=clr, lw=2.5, arrow_length_ratio=0.18, linestyle="--" if inferred else "-",
+        )
+        lx = ax_x + (arrow_len_3d * 1.15) * ux
+        ly = ax_y + (arrow_len_3d * 1.15) * uy
+        lz = ax_z + (arrow_len_3d * 1.15) * uz
+        ax_3d.text(
+            lx, ly, lz, f"{ch}{' (inf)' if inferred else ''}",
+            fontsize=8.4, fontweight="bold", color=clr, ha="center", va="center",
+        )
+
+    ax_3d.set_xlim(-0.52, 0.52)
+    ax_3d.set_ylim(-0.52, 0.52)
+    ax_3d.set_zlim(-0.35, 0.20)
+    ax_3d.set_box_aspect((1.04, 1.04, 0.58))
+    ax_3d.view_init(elev=25, azim=-52)
+    ax_3d.set_xlabel("Sway X (m)", fontsize=8.5, labelpad=4)
+    ax_3d.set_ylabel("Surge Y (m)", fontsize=8.5, labelpad=4)
+    ax_3d.set_zlabel("Heave Z (m)", fontsize=8.5, labelpad=4)
+    ax_3d.tick_params(labelsize=7.5)
+
+    # Plain-English footer summary inside figure
+    summary_lines = list(align.get("summary_lines") or [])
+    pw = align.get("pairwise_angles_deg") or {}
+    if pw:
+        pw_txt = ", ".join(f"{k.replace('_', '–')} = {v:.1f}°" for k, v in pw.items())
+        summary_lines.append(f"Pairwise angles: {pw_txt}  |  Frame: {hand_str}")
+    if summary_lines:
+        fig.text(
+            0.50, 0.025, "\n".join(summary_lines),
+            ha="center", va="bottom", fontsize=8.3, color="#1e293b",
+            bbox=dict(boxstyle="round,pad=0.45", facecolor="#f8fafc", edgecolor="#cbd5e1"),
+        )
+
+    saved, _ = svg_utils.save_svg(fig, out_svg)
+    plt.close(fig)
+    return saved
+
+
 def _matrix_html(mat: Any, rows: list[str], cols: list[str], fmt: str = "+.3f") -> str:
     arr = np.asarray(mat, dtype=np.float64)
     head = "".join(f"<th>{html.escape(c)}</th>" for c in cols)
@@ -1545,7 +1801,12 @@ def _matrix_html(mat: Any, rows: list[str], cols: list[str], fmt: str = "+.3f") 
     return f'<table class="mat"><thead><tr><th></th>{head}</tr></thead><tbody>{body}</tbody></table>'
 
 
-def _cal_appendix_html(res: dict[str, Any], dw: dict[str, Any], fig6: Path | None) -> str:
+def _cal_appendix_html(
+    res: dict[str, Any],
+    dw: dict[str, Any],
+    fig6: Path | None,
+    fig7: Path | None = None,
+) -> str:
     """HTML for the Calibration & Deadweight Validation Appendix (placed right before <footer>)."""
     cal = res.get("cal_obj") or {}
 
@@ -1584,6 +1845,46 @@ def _cal_appendix_html(res: dict[str, Any], dw: dict[str, Any], fig6: Path | Non
                 mats.append((f"{key} (N or N·m per V)", _matrix_html(cal[key], k_rows, k_cols, "+.2f")))
         parts.append('<h3>Calibration Matrices</h3><div class="mat-grid">' + "".join(
             f'<div><div class="note"><strong>{html.escape(t)}</strong></div>{m}</div>' for t, m in mats) + "</div>")
+
+        # Plain-English accelerometer axis orientation summary + visual alignment figure (07_accel_alignment.svg)
+        from uofc_hexa.expt import accel_cal
+        align = res.get("accel_alignment") or accel_cal.describe_accel_alignment(cal)
+        al_rows = []
+        for ch in ("ai13", "ai14", "ai15"):
+            ci = (align.get("channels") or {}).get(ch)
+            if not ci:
+                continue
+            uv = ci.get("unit_vec")
+            uv_str = f"[{uv[0]:+.3f}, {uv[1]:+.3f}, {uv[2]:+.3f}]" if uv is not None else "—"
+            sens_str = f"{ci['sens_mv_per_g']:.1f} mV/g" if ci.get("sens_mv_per_g") is not None else "—"
+            al_rows.append(
+                f'<tr><td><span class="ch-dot" style="background:{html.escape(ci["color_hex"])}"></span>'
+                f'<code>{html.escape(ch)}</code> ({html.escape(ci["color_name"])})</td>'
+                f"<td><code>{html.escape(uv_str)}</code></td>"
+                f"<td>{html.escape(sens_str)}</td>"
+                f"<td>{html.escape(ci['description'])}</td></tr>"
+            )
+        pw = align.get("pairwise_angles_deg") or {}
+        pw_txt = ", ".join(f"{k.replace('_', '–')} = {v:.1f}°" for k, v in pw.items()) or "—"
+        hand_txt = str(align.get("handedness") or "—")
+        if align.get("det") is not None:
+            hand_txt = f"{hand_txt} (det = {align['det']:+.4f})"
+        parts.append(f"""
+        <h3>Accelerometer Axis Alignment (Plain-English Orientation)</h3>
+        <table>
+          <thead><tr><th>Channel</th><th>Unit Vector [+Sway, +Surge, +Heave]</th><th>Sensitivity</th><th>Plain-English Direction</th></tr></thead>
+          <tbody>{''.join(al_rows)}</tbody>
+        </table>
+        <p class="note">Pairwise sensor-axis angles: {html.escape(pw_txt)} &nbsp;|&nbsp; Triad handedness: <strong>{html.escape(hand_txt)}</strong>.</p>""")
+        if fig7 is not None:
+            parts.append(
+                f'<h3>7. Accelerometer Physical Alignment (Hexapod Deck &amp; Bertec Force Plates)</h3>'
+                f'<p class="note">Top-down XY deck view (left) and 3D isometric view (right) showing the two grey Bertec force plates '
+                f'at x = ±0.125 m and the calibrated RGB sensor axes at Acc [−0.05, +0.30, −0.05] m. '
+                f'(Saved as <code>{html.escape(fig7.name)}</code>)</p>'
+                f'<img class="fig" src="data:image/svg+xml;base64,{_b64_svg(fig7)}" alt="Accelerometer physical alignment on hexapod deck">'
+            )
+
         apm = cal.get("apparent_plate_mass_kg") or {}
         pc = cal.get("plate_cancellation") or {}
         pc_rows = "".join(
@@ -1751,15 +2052,19 @@ def generate_html_report(
         figs.append(("5. Time-Aligned Surges: Position + Raw vs. Compensated Forces (Shared X-Axis)",
                      "Direct stacked comparison of commanded/actual surge position above raw vs. inertia-compensated Fy, Fx, and absolute per-plate Fz (Total / Right / Left) on one shared time axis.", p5))
 
-    # Calibration & Deadweight Validation Appendix (+ Figure 6 when an unloaded accel cal is available)
+    # Calibration & Deadweight Validation Appendix (+ Figures 6 & 7 when an unloaded accel cal is available)
     appendix_html = ""
     p6: Path | None = None
+    p7: Path | None = None
     try:
         dw = compute_cal_deadweight_validation(res)
         res["deadweight"] = dw
         if dw["has_cal"]:
+            from uofc_hexa.expt import accel_cal
+            res["accel_alignment"] = accel_cal.describe_accel_alignment(res["cal_obj"])
             p6 = _plot_cal_deadweight(res, dw, target_dir / "06_calibration_and_deadweight.svg")
-        appendix_html = _cal_appendix_html(res, dw, p6)
+            p7 = _plot_accel_alignment(res, target_dir / "07_accel_alignment.svg")
+        appendix_html = _cal_appendix_html(res, dw, p6, p7)
     except Exception as exc:  # never lose the main report because of the appendix
         import sys
         print(f"WARNING: calibration/deadweight appendix failed: {exc!r}", file=sys.stderr)
@@ -1966,6 +2271,7 @@ def generate_html_report(
     img.fig {{ width: 100%; height: auto; border-radius: 8px; background: #ffffff; display: block; }}
     footer {{ text-align: center; color: var(--muted); font-size: 12px; margin-top: 24px; }}
     .mat-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }}
+    .ch-dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }}
     table.mat td, table.mat th {{ padding: 4px 8px; font-variant-numeric: tabular-nums; text-align: right; }}
     table.mat td:first-child, table.mat th:first-child {{ text-align: left; }}
     ol.suggest li {{ margin: 4px 0; font-size: 13px; }}
@@ -2079,7 +2385,7 @@ def generate_html_report(
     return {
         "html_path": html_path,
         "out_dir": target_dir,
-        "figures": [fp for _, _, fp in figs] + ([p6] if p6 is not None else []),
+        "figures": [fp for _, _, fp in figs] + [fp for fp in (p6, p7) if fp is not None],
         "analysis": res,
     }
 

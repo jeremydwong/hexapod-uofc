@@ -717,6 +717,130 @@ class TestAccelCalibration(unittest.TestCase):
             bus.close()
             bus.unlink()
 
+    def test_mount_slip_ignores_non_quiet_heave_tail_and_catches_real_tilt_slip(self):
+        """A deceleration tail / vertical Z transient on Move 1 must not cause MOUNT FAIL; real >=2.5 deg tilt must."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            clean_npz = td_p / "heave_tail.npz"
+            _make_unloaded_cal_npz(
+                clean_npz,
+                include_heave=True,
+                mount_yaw_deg=28.0,
+                mount_pitch_deg=0.5,
+                mount_roll_deg=-0.5,
+                pose_lag_ms=10,
+                cmd_lag_ms=52,
+                seed=201,
+            )
+            # Inject a strong vertical-only (ai15=heave in rot3) deceleration transient right at Move 1's post window
+            # (mirroring real Move 1 soft-start heave settling), leaving horizontal channels quiet & unslipped.
+            with np.load(clean_npz, allow_pickle=False) as z:
+                payload = {k: z[k] for k in z.files}
+            data = payload["data"].astype(np.float64)
+            t = payload["t"].astype(np.float64)
+            # Move 1 of heave sweep starts near t=0.80 s and ends ~1.25 s; disturb pre & post of Move 1 on Z only
+            m_tail = (t >= 0.65) & (t <= 1.65)
+            rng = np.random.default_rng(202)
+            # High-variance Z oscillation (>80 mg) + -25 mV transient offset in the unlagged post window (1.45..1.55 s)
+            data[m_tail, _COL["ai15"]] += rng.normal(0.0, 0.040, int(np.sum(m_tail)))
+            data[(t >= 1.48) & (t <= 1.54), _COL["ai15"]] -= 0.025
+            payload["data"] = data.astype(np.float32)
+            np.savez_compressed(clean_npz, **payload)
+
+            cal_ok = accel_cal.calibrate_from_npz(clean_npz)
+            self.assertEqual(cal_ok["mount_health"]["status"], "OK")
+            self.assertLess(cal_ok["mount_health"]["metrics"]["mid_sweep_slip_deg"], 0.5)
+            self.assertFalse(any("MOUNT FAIL" in w for w in cal_ok["warnings"]))
+
+            # Genuine mid-sweep horizontal tilt slip (2.8 deg) without rattle/ringing must still be caught as FAIL!
+            slip_npz = td_p / "real_slip.npz"
+            _make_unloaded_cal_npz(
+                slip_npz,
+                include_heave=True,
+                mount_yaw_deg=28.0,
+                mount_pitch_deg=0.5,
+                pose_lag_ms=10,
+                cmd_lag_ms=52,
+                wiggle_slip_deg=2.8,
+                seed=203,
+            )
+            cal_slip = accel_cal.calibrate_from_npz(slip_npz)
+            self.assertEqual(cal_slip["mount_health"]["status"], "FAIL")
+            self.assertGreater(cal_slip["mount_health"]["metrics"]["mid_sweep_slip_deg"], 2.5)
+            self.assertTrue(any("MOUNT FAIL" in w for w in cal_slip["warnings"]))
+
+    def test_describe_accel_alignment_3d_and_2d_horizontal(self):
+        """Verify plain-English descriptions, unit vectors, sensitivities, pairwise angles & handedness."""
+        # 1. Exact 3x3 calibration matching real session geometry
+        cal_3d = {
+            "S_ms2_per_v": [
+                [11.70943, -0.47139, -21.52912],
+                [21.66435, -0.22703, 12.17130],
+                [-0.39386, -25.44239, 0.61114],
+            ],
+            "S_rows": ["sway_ms2", "surge_ms2", "heave_ms2"],
+            "S_cols": ["ai13", "ai14", "ai15"],
+            "axes_excited": ["heave", "surge", "sway"],
+            "aux_channels": {
+                "ai13": {"active": True},
+                "ai14": {"active": True},
+                "ai15": {"active": True},
+            },
+        }
+        al3 = accel_cal.describe_accel_alignment(cal_3d)
+        self.assertTrue(al3["has_3d"])
+        self.assertTrue(al3["right_handed"])
+        self.assertAlmostEqual(al3["det"], 1.0, delta=0.02)
+        self.assertEqual(al3["handedness"], "right-handed")
+        self.assertEqual(set(al3["pairwise_angles_deg"].keys()), {"ai13_ai14", "ai13_ai15", "ai14_ai15"})
+        for ang in al3["pairwise_angles_deg"].values():
+            self.assertAlmostEqual(ang, 90.0, delta=1.5)
+
+        c13, c14, c15 = al3["channels"]["ai13"], al3["channels"]["ai14"], al3["channels"]["ai15"]
+        self.assertEqual(c13["orientation"], "horizontal")
+        self.assertAlmostEqual(c13["sens_mv_per_g"], 398.2, delta=0.5)
+        self.assertIn("ai13 (Red)", c13["description"])
+        self.assertIn("+Surge (forward)", c13["description"])
+        self.assertIn("28° right of forward", c13["description"])
+
+        self.assertEqual(c14["orientation"], "vertical")
+        self.assertAlmostEqual(c14["sens_mv_per_g"], 385.4, delta=0.5)
+        self.assertIn("ai14 (Green)", c14["description"])
+        self.assertIn("DOWN (−Heave)", c14["description"])
+
+        self.assertEqual(c15["orientation"], "horizontal")
+        self.assertAlmostEqual(c15["sens_mv_per_g"], 396.4, delta=0.5)
+        self.assertIn("ai15 (Blue)", c15["description"])
+        self.assertIn("−Sway (left)", c15["description"])
+        self.assertIn("29° forward of left", c15["description"])
+
+        # 2. 2x3 horizontal-only calibration (railed ai14 -> inferred vertical axis via cross product)
+        cal_2d = {
+            "S_ms2_per_v": [
+                [21.65, 0.0, -12.50],
+                [12.50, 0.0, 21.65],
+            ],
+            "S_rows": ["sway_ms2", "surge_ms2"],
+            "S_cols": ["ai13", "ai14", "ai15"],
+            "axes_excited": ["surge", "sway"],
+            "aux_channels": {
+                "ai13": {"active": True},
+                "ai14": {"active": False},
+                "ai15": {"active": True},
+            },
+        }
+        al2 = accel_cal.describe_accel_alignment(cal_2d)
+        self.assertFalse(al2["has_3d"])
+        self.assertIsNone(al2["det"])
+        self.assertIsNone(al2["right_handed"])
+        self.assertEqual(set(al2["pairwise_angles_deg"].keys()), {"ai13_ai15"})
+        self.assertAlmostEqual(al2["pairwise_angles_deg"]["ai13_ai15"], 90.0, delta=0.5)
+        self.assertFalse(al2["channels"]["ai14"]["calibrated"])
+        self.assertTrue(al2["channels"]["ai14"]["inferred"])
+        self.assertIsNotNone(al2["channels"]["ai14"]["unit_vec"])
+        self.assertAlmostEqual(abs(al2["channels"]["ai14"]["unit_vec"][2]), 1.0, delta=1e-3)
+        self.assertIn("uncalibrated", al2["channels"]["ai14"]["description"])
+
 
 if __name__ == "__main__":
     unittest.main()
