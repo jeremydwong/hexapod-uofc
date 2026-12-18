@@ -1,0 +1,6 @@
+trial,random_s,axis,distance_mm,peak_speed_mm_s,thresh_seconds_cop_stable,cop_radius_mm,cop_sd_mm,max_wait_s,return_mode,start_sway_mm,start_surge_mm,min_pre_s
+1,1.0,1,60,200,1.0,20,6,5.0,1,0,0,0
+2,1.0,2,50,200,1.0,20,6,5.0,1,0,60,0.5
+3,1.0,1,-100,200,1.0,20,6,5.0,1,50,60,0
+4,1.0,2,-50,200,1.0,20,6,5.0,1,50,-40,0
+5,1.0,1,-40,200,1.0,20,6,5.0,0,0,-40,0

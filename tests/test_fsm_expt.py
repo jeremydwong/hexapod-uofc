@@ -1,9 +1,10 @@
 """Unit tests for the S_PRE_COP -> S_HOMED -> S_MOVETGT -> S_WAIT_COP -> S_RETURN FSM contract."""
 from __future__ import annotations
 
+from pathlib import Path
 import unittest
 
-from uofc_hexa.expt import audio, dashboard, live_view, packet
+from uofc_hexa.expt import audio, command, dashboard, live_view, packet
 from uofc_hexa.expt.fsm import (
     FsmExpt,
     S_DONE,
@@ -14,7 +15,13 @@ from uofc_hexa.expt.fsm import (
     S_PRE_COP,
     S_RETURN,
     S_WAIT_COP,
+    home_ok,
+    in_kite,
+    limits_for_home,
+    load_trials,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _trial(
@@ -27,6 +34,10 @@ def _trial(
     radius_mm: float = 25.0,
     sd_mm: float = 10.0,
     max_wait_s: float = 5.0,
+    return_mode: float = 0.0,
+    start_sway_mm: float = 0.0,
+    start_surge_mm: float = 0.0,
+    min_pre_s: float = 0.0,
 ) -> dict[str, float]:
     return {
         "random_s": random_s,
@@ -37,6 +48,10 @@ def _trial(
         "cop_radius_mm": radius_mm,
         "cop_sd_mm": sd_mm,
         "max_wait_s": max_wait_s,
+        "return_mode": float(return_mode),
+        "start_sway_mm": float(start_sway_mm),
+        "start_surge_mm": float(start_surge_mm),
+        "min_pre_s": float(min_pre_s),
     }
 
 
@@ -218,6 +233,231 @@ class TestFsmPreCopContract(unittest.TestCase):
         out2 = fsm.step(round(t + 0.001, 6), start=True, host_ok=False, cop_xy=(60.0, 0.0), fz_total=700.0)
         self.assertEqual(out2["state"], S_FAULT)
         self.assertTrue(int(out2["events"]) & 16)
+
+
+class TestFsmStationkeepAndCommandV2(unittest.TestCase):
+    def test_stationkeep_csv_skips_intermediate_returns_respects_min_pre_and_returns_at_end(self) -> None:
+        trials = load_trials(REPO_ROOT / "rig" / "speedgoat" / "trials_stationkeep.csv")
+        self.assertEqual(len(trials), 5)
+        fsm = FsmExpt(trials, tare_s=0.1, cop_center_auto=False, cop_center_mm=(0.0, 0.0))
+
+        t, _, _ = _step_for(fsm, 0.0, 0.2, start=False, cop_xy=(0.0, 0.0))
+        per_trial_states: dict[int, list[int]] = {k: [] for k in range(1, 6)}
+        pre_times: dict[int, list[float]] = {k: [] for k in range(1, 6)}
+        onset_count = 0
+        done_count = 0
+        out = None
+        for i in range(40_000):
+            cur_t = round(t + i * 0.001, 6)
+            out = fsm.step(cur_t, start=1, host_ok=True, cop_xy=(0.0, 0.0), fz_total=700.0)
+            st = int(out["state"])
+            tr = int(out["trial"])
+            ev = int(out["events"])
+            if ev & 1:
+                onset_count += 1
+            if ev & 8:
+                done_count += 1
+            if st == S_DONE:
+                break
+            if st == S_PRE_COP:
+                pre_times[tr].append(cur_t)
+            if not per_trial_states[tr] or per_trial_states[tr][-1] != st:
+                per_trial_states[tr].append(st)
+
+        self.assertEqual(out["state"], S_DONE)
+        self.assertAlmostEqual(out["sp_sway"], 0.0, places=6)
+        self.assertAlmostEqual(out["sp_surge"], 0.0, places=6)
+        self.assertEqual(onset_count, 5)
+        self.assertEqual(done_count, 5)
+        # Chained trials 1..4 skip S_RETURN; last trial 5 MUST return home via S_RETURN
+        for k in range(1, 5):
+            self.assertEqual(per_trial_states[k], [S_PRE_COP, S_HOMED, S_MOVETGT, S_WAIT_COP])
+        self.assertEqual(per_trial_states[5], [S_PRE_COP, S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN])
+        # Trial 2 has min_pre_s = 0.5 s (feedback window); Trial 3 has min_pre_s = 0 s (passes in 1 ms)
+        self.assertGreaterEqual(pre_times[2][-1] - pre_times[2][0], 0.49)
+        self.assertLess(pre_times[3][-1] - pre_times[3][0], 0.02)
+
+    def test_stationkeep_last_trial_forces_return_even_with_return_mode_1(self) -> None:
+        trials = [
+            _trial(random_s=0.1, distance_mm=60.0, thresh_s=0.2, return_mode=1),
+            _trial(random_s=0.1, distance_mm=40.0, thresh_s=0.2, return_mode=1, start_surge_mm=60.0),
+        ]
+        fsm = FsmExpt(trials, tare_s=0.1, cop_center_auto=False)
+        t, _, _ = _step_for(fsm, 0.0, 0.2, start=False, cop_xy=(0.0, 0.0))
+        t, out, visited = _step_for(fsm, t, 15.0, start=1, cop_xy=(0.0, 0.0), stop_on_state=S_DONE)
+        self.assertEqual(out["state"], S_DONE)
+        self.assertIn(S_RETURN, visited)
+        self.assertAlmostEqual(out["sp_surge"], 0.0, places=6)
+        self.assertAlmostEqual(out["sp_sway"], 0.0, places=6)
+
+    def test_stationkeep_timeout_resets_stable_credit_for_next_trial(self) -> None:
+        trials = [
+            _trial(random_s=0.1, distance_mm=50.0, thresh_s=0.5, max_wait_s=0.4, return_mode=1),
+            _trial(random_s=0.1, distance_mm=-50.0, thresh_s=0.5, max_wait_s=5.0, return_mode=0, start_surge_mm=50.0),
+        ]
+        fsm = FsmExpt(trials, tare_s=0.1, cop_center_auto=False)
+        t, _, _ = _step_for(fsm, 0.0, 0.2, start=False, cop_xy=(0.0, 0.0))
+        # Advance to trial 1 WAIT_COP
+        t, out, _ = _step_for(fsm, t, 3.0, start=1, cop_xy=(0.0, 0.0), stop_on_state=S_WAIT_COP)
+        self.assertEqual(out["trial"], 1)
+        # Keep participant off-centre past max_wait_s=0.4 so trial 1 exits on timeout -> trial 2 PRE_COP
+        t, out2, _ = _step_for(fsm, t, 1.0, start=1, cop_xy=(60.0, 0.0), stop_on_state=S_PRE_COP)
+        self.assertEqual(out2["trial"], 2)
+        self.assertEqual(out2["state"], S_PRE_COP)
+        self.assertEqual(out2["stable_s"], 0.0)
+        # Hold off-centre for 1 s: MUST stay in PRE_COP at offset 50 mm (no premature perturbation!)
+        t, out3, _ = _step_for(fsm, t, 1.0, start=1, cop_xy=(60.0, 0.0))
+        self.assertEqual(out3["state"], S_PRE_COP)
+        self.assertAlmostEqual(out3["sp_surge"], 50.0, places=4)
+
+    def test_stop_in_homed_at_offset_glides_home_without_counting_trial(self) -> None:
+        trials = [
+            _trial(random_s=0.1, distance_mm=60.0, thresh_s=0.2, return_mode=1),
+            _trial(random_s=2.0, distance_mm=40.0, thresh_s=0.2, return_mode=0, start_surge_mm=60.0),
+        ]
+        fsm = FsmExpt(trials, tare_s=0.1, cop_center_auto=False)
+        t, _, _ = _step_for(fsm, 0.0, 0.2, start=False, cop_xy=(0.0, 0.0))
+        # Reach trial 2 S_HOMED at offset +60 mm surge
+        out = None
+        for i in range(10_000):
+            cur_t = round(t + i * 0.001, 6)
+            out = fsm.step(cur_t, start=1, host_ok=True, cop_xy=(0.0, 0.0), fz_total=700.0)
+            if out["trial"] == 2 and out["state"] == S_HOMED:
+                t = round(cur_t + 0.001, 6)
+                break
+        self.assertEqual(out["trial"], 2)
+        self.assertEqual(out["state"], S_HOMED)
+        self.assertAlmostEqual(out["sp_surge"], 60.0, places=4)
+
+        # Drop start -> 0: must glide home via S_RETURN before S_IDLE, trial stays 2, no event 8
+        visited = []
+        saw_done_ev = False
+        for i in range(5_000):
+            cur_t = round(t + i * 0.001, 6)
+            out = fsm.step(cur_t, start=0, host_ok=True, cop_xy=(0.0, 0.0), fz_total=700.0)
+            if not visited or visited[-1] != out["state"]:
+                visited.append(out["state"])
+            if int(out["events"]) & 8:
+                saw_done_ev = True
+            if out["state"] == S_IDLE:
+                break
+        self.assertEqual(visited, [S_RETURN, S_IDLE])
+        self.assertFalse(saw_done_ev)
+        self.assertEqual(out["trial"], 2)
+        self.assertAlmostEqual(out["sp_surge"], 0.0, places=6)
+
+    def test_start_code_2_pause_in_wait_cop_finishes_recovery_then_glides_home(self) -> None:
+        trials = [
+            _trial(random_s=0.1, distance_mm=80.0, thresh_s=0.6, max_wait_s=5.0, return_mode=1),
+            _trial(random_s=0.1, distance_mm=-40.0, thresh_s=0.6, return_mode=0, start_surge_mm=80.0),
+        ]
+        fsm = FsmExpt(trials, tare_s=0.1, cop_center_auto=False)
+        t, _, _ = _step_for(fsm, 0.0, 0.2, start=False, cop_xy=(0.0, 0.0))
+        t, out, _ = _step_for(fsm, t, 3.0, start=1, cop_xy=(0.0, 0.0), stop_on_state=S_WAIT_COP)
+        t_wait_enter = t
+
+        # Issue Pause (start=2) while participant is still unsettled for 0.8 s: MUST stay in WAIT_COP!
+        t, out_hold, _ = _step_for(fsm, t, 0.8, start=2, cop_xy=(60.0, 0.0))
+        self.assertEqual(out_hold["state"], S_WAIT_COP)
+        self.assertAlmostEqual(out_hold["sp_surge"], 80.0, places=4)
+
+        # Participant centres CoP -> recovery completes, glides home via S_RETURN -> S_IDLE (never starts trial 2!)
+        t, out_ret, visited = _step_for(fsm, t, 5.0, start=2, cop_xy=(0.0, 0.0), stop_on_state=S_IDLE)
+        self.assertEqual(visited, [S_WAIT_COP, S_RETURN, S_IDLE])
+        self.assertGreater(t - t_wait_enter, 1.4)
+        self.assertAlmostEqual(out_ret["sp_surge"], 0.0, places=6)
+        self.assertEqual(out_ret["trial"], 2)
+
+    def test_resume_nonzero_row1_start_glides_without_onset_and_mid_glide_abort_returns_home(self) -> None:
+        resumed = [_trial(random_s=0.2, axis=1, distance_mm=-60.0, thresh_s=0.3,
+                          start_sway_mm=50.0, start_surge_mm=60.0, return_mode=0)]
+        fsm = FsmExpt(resumed, tare_s=0.1, cop_center_auto=False)
+        t, _, _ = _step_for(fsm, 0.0, 0.2, start=False, cop_xy=(0.0, 0.0))
+
+        # Start=1: must glide from (0,0) -> (50,60) via S_RETURN without event bit 1 or 8, then S_PRE_COP
+        saw_glide = False
+        saw_pre = False
+        out = None
+        for i in range(5_000):
+            cur_t = round(t + i * 0.001, 6)
+            out = fsm.step(cur_t, start=1, host_ok=True, cop_xy=(0.0, 0.0), fz_total=700.0)
+            if out["state"] == S_RETURN and not saw_pre:
+                saw_glide = True
+                self.assertEqual(int(out["events"]) & 1, 0)
+                self.assertEqual(int(out["events"]) & 8, 0)
+            if out["state"] == S_PRE_COP:
+                saw_pre = True
+                self.assertAlmostEqual(out["sp_sway"], 50.0, places=4)
+                self.assertAlmostEqual(out["sp_surge"], 60.0, places=4)
+                break
+        self.assertTrue(saw_glide and saw_pre)
+
+        # Mid-glide abort: start=1 for 0.1 s (still gliding), then start=0 -> finishes glide, glides home -> IDLE
+        fsm2 = FsmExpt(resumed, tare_s=0.1, cop_center_auto=False)
+        t2, _, _ = _step_for(fsm2, 0.0, 0.2, start=False, cop_xy=(0.0, 0.0))
+        t2, out_g, _ = _step_for(fsm2, t2, 0.1, start=1, cop_xy=(0.0, 0.0))
+        self.assertEqual(out_g["state"], S_RETURN)
+        t2, out_i, vis2 = _step_for(fsm2, t2, 5.0, start=0, cop_xy=(0.0, 0.0), stop_on_state=S_IDLE)
+        self.assertEqual(vis2, [S_RETURN, S_IDLE])
+        self.assertAlmostEqual(out_i["sp_sway"], 0.0, places=6)
+        self.assertAlmostEqual(out_i["sp_surge"], 0.0, places=6)
+
+    def test_command_v2_wire_format_kite_home_and_host_rx(self) -> None:
+        self.assertEqual(command.VERSION, 2)
+        self.assertEqual(command.SIZE, 168)
+
+        # Legacy 8-column row still packs, validates, and checksums with defaults
+        legacy = {
+            "random_s": 1.0, "axis": 1.0, "distance_mm": 100.0, "peak_speed_mm_s": 200.0,
+            "thresh_seconds_cop_stable": 1.0, "cop_radius_mm": 20.0, "cop_sd_mm": 5.0, "max_wait_s": 5.0,
+        }
+        self.assertTrue(command.row_ok(legacy))
+        pkt = command.pack(7, 2, 3, 1, legacy, home=(0.0, 0.0, -20.0))
+        self.assertEqual(len(pkt), 168)
+        u = command.unpack(pkt)
+        self.assertIsNotNone(u)
+        self.assertEqual(u["start"], 2)
+        self.assertEqual(u["home"], (0.0, 0.0, -20.0))
+        self.assertEqual(u["row"]["return_mode"], 0.0)
+        self.assertEqual(u["row"]["min_pre_s"], 0.0)
+
+        # Convex kite check: on-axis limits match legacy box, but corners (241, 248) and (200, 200) are rejected
+        self.assertTrue(in_kite((0.0, 248.0)))
+        self.assertTrue(in_kite((0.0, -281.0)))
+        self.assertTrue(in_kite((241.0, 0.0)))
+        self.assertFalse(in_kite((241.0, 248.0)))
+        self.assertFalse(in_kite((200.0, 200.0)))
+        kite_bad = _trial(axis=1, distance_mm=200.0, start_sway_mm=200.0, start_surge_mm=0.0, return_mode=1)
+        self.assertFalse(command.row_ok(kite_bad))
+
+        # Home validation & widened lowered-home limits [-30, -15]
+        self.assertTrue(home_ok((0.0, 0.0, 0.0)))
+        self.assertTrue(home_ok((0.0, 0.0, -20.0)))
+        self.assertTrue(home_ok((0.0, 0.0, -30.0)))
+        self.assertFalse(home_ok((0.0, 0.0, -35.0)))
+        self.assertFalse(home_ok((0.0, 0.0, 5.0)))
+        self.assertFalse(home_ok((55.0, 0.0, -20.0)))
+        self.assertEqual(limits_for_home(0.0)[1], (-281.0, 248.0))
+        self.assertEqual(limits_for_home(-20.0)[1], (-302.0, 268.0))
+
+        wide = _trial(axis=1, distance_mm=265.0)
+        self.assertFalse(command.row_ok(wide, home=(0.0, 0.0, 0.0)))
+        self.assertTrue(command.row_ok(wide, home=(0.0, 0.0, -20.0)))
+        self.assertFalse(command.row_ok(_trial(axis=1, distance_mm=50.0), home=(0.0, 0.0, -40.0)))
+
+        # HostRx: home change clears loaded rows, table_sum includes home, start=2 passes through
+        rx = command.HostRx()
+        r1 = _trial(axis=1, distance_mm=100.0)
+        out1 = rx.step(0.01, command.unpack(command.pack(1, 0, 1, 1, r1, home=(0.0, 0.0, 0.0))))
+        self.assertEqual(out1["n_loaded"], 1)
+        out2 = rx.step(0.02, command.unpack(command.pack(2, 0, 1, 0, None, home=(0.0, 0.0, -20.0))))
+        self.assertEqual(out2["n_loaded"], 0)
+        out3 = rx.step(0.03, command.unpack(command.pack(3, 0, 1, 1, wide, home=(0.0, 0.0, -20.0))))
+        self.assertEqual(out3["n_loaded"], 1)
+        self.assertTrue(command.sums_match(out3["table_sum"], command.table_sum([wide], home=(0.0, 0.0, -20.0))))
+        self.assertNotAlmostEqual(out3["table_sum"], command.table_sum([wide], home=(0.0, 0.0, 0.0)))
+        out4 = rx.step(0.04, command.unpack(command.pack(4, 2, 1, 0, None, home=(0.0, 0.0, -20.0))))
+        self.assertEqual(out4["start"], 2)
 
 
 if __name__ == "__main__":

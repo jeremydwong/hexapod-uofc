@@ -7,9 +7,9 @@ live-plots it:
 
 ```
 host (Windows)                                       Speedgoat (expt_rt, 1 kHz)
-hexapod-expt-run --- UDP 25001, 100 Hz ---------->  host_rx: heartbeat, Start, trial rows
-  protocol JSON      112 B: seq, start, row k            | table + start + host_ok
-                                                         v
+hexapod-expt-run --- UDP 25001, 100 Hz ---------->  host_rx: heartbeat, Start (0/1/2), home, 12-col row
+  protocol JSON      168 B (v2): seq, start,             | table + start + host_ok
+                     12-col row k, home_xyz_mm           v
   live plot  <------ UDP 25000, 1 kHz ------------  fsm_expt <-- cop_from_plates <-- IO324 AI
   + .npz record      360 B (v3): state, CoP, echo,       |
                      12 zeroed AI + 4 raw aux AI +   pack_state --> UDP Send
@@ -71,11 +71,14 @@ A protocol is JSON on the host (`experiments/*.json`, format in `rig/uofc_hexa/e
 `uv run hexapod-expt-protocol demo` writes the demo). The host streams it to the target as
 rows of the command packet, so there is no file on the QNX side and no rebuild per protocol:
 
-- The table only changes while Start = 0, so it is frozen for a run.
-- `host_rx.m` re-checks every row against the safe limits (`P.limits_mm`,
-  `P.max_peak_speed_mm_s`); a bad row is not stored, is counted in `n_rejected`, and
-  blocks Start.
-- The checksum echo proves the target holds exactly the host's table before Start.
+- The table and `home_xyz_mm` only change while Start = 0, so they are frozen for a run.
+- `host_rx.m` re-checks `home_xyz_mm` (`P.home_heave_mm` = `[-30, 0]`, `|home_xy| <= 50 mm`) and
+  every row's absolute start and target poses (`home + row`) against the convex kite through
+  `P.limits_mm` (widened to `P.limits_low_mm` when home heave is in `[-30, -15] mm`) and
+  `P.max_peak_speed_mm_s`; a bad row or bad home is counted in `n_rejected` and blocks Start.
+- The checksum echo (`home·[1 2 3] + Σ TT(k,j)·(12k+j)`) proves the target holds exactly the host's
+  table and home before Start.
+- The Speedgoat setpoint `sp` stays relative to `home_xyz_mm`; the host relay sends `home + sp`.
 - The table and every row arrive in the target's file log, so the run is self-describing.
 
 Alternatives considered: scp a file to the target (it accepts SSH) and read it in the model,
@@ -99,7 +102,8 @@ which means a rebuild (minutes) for every protocol change.
 | `expt_tunables.m` | Creates the `CAL_*` Simulink.Parameters for the build |
 | `apply_expt_cal.m` | Pushes `expt_cal.m` onto the loaded or running app |
 | `retare_expt.m` | Re-zeroes the load cells on the running app (plates empty) |
-| `load_trials.m` | Trial CSV → table matrix, for the desktop tests |
+| `load_trials.m` | Trial CSV (8- or 12-column) → 500×12 table matrix, for the desktop tests |
+| `trials_example.csv`, `trials_stationkeep.csv` | Desktop test CSVs (return_always and stationkeep) |
 | `test_host_rx.m`, `test_fsm_expt.m` | Desktop tests (plain MATLAB, no Simulink) |
 
 Python side (`rig/uofc_hexa/expt/`): `command.py` (command packet, `host_rx` mirror),
@@ -110,25 +114,32 @@ with its MATLAB block.
 ## States
 
 ```
-IDLE --Start--> PRE_COP --CoP centred for thresh_seconds_cop_stable (no timeout)--> HOMED (Beep 1)
-  ^               ^                                                                   |
-  |               |                                                random_s elapsed   | (CoP unconstrained)
-  |               |                                                                   v
-  |               '------------- next trial <---- RETURN <--- WAIT_COP <--arrived-- MOVETGT
-  '-- Start = 0 (at once in PRE_COP/HOMED,       '-- last --> DONE   (CoP centred for thresh_seconds_cop_stable,
-      or after returning home)                                        or max_wait_s if > 0)
+IDLE --Start=1--> [optional RETURN glide to row 1 start] --> PRE_COP (CoP centred + min_pre_s) --> HOMED (Beep 1)
+  ^                  ^                                                                                |
+  |                  |                                                             random_s elapsed   | (CoP unconstrained)
+  |                  |                                                                                v
+  |                  +--- stationkeep (return_mode=1, Start=1, k<n; skip RETURN) --- WAIT_COP <-- MOVETGT
+  |                  '--- return_always / last / Stop / Pause ---> RETURN -----------'
+  |                                                                  |
+  '-- Start=0 (Stop) or Start=2 (Pause, after recovery) -------------+--> last trial --> DONE (sp = 0)
 host_ok = 0 in PRE_COP/HOMED/MOVETGT/WAIT_COP/RETURN --> FAULT (setpoint frozen; restart the app)
 ```
 
 Moves are open-loop smoothsteps: duration = 1.875 × distance / peak speed (minimum 0.2 s).
-Heave stays 0. "CoP centred" (`PRE_COP` and `WAIT_COP`) = total Fz at least `min_fz_N`, CoP within
-`cop_radius_mm` of the centre, running SD below `cop_sd_mm`. `PRE_COP` waits indefinitely before
-Beep 1 (passing immediately if plates are empty or `distance_mm == 0` for quiet stance; Stop returns
-to `IDLE`). Once `HOMED` begins (Beep 1), CoP is unconstrained so anticipatory postural adjustments
-are never gated or delayed. **Empty-plate override:** with total Fz below `noise_floor_N` both CoP
-gates pass, so the protocol runs on an empty platform; loads between the noise floor and `min_fz_N`
-(both in `expt_cal.m`; someone stepping on or off) wait. `max_wait_s` lets a loaded trial return
-from `WAIT_COP` if the CoP never settles.
+Heave stays 0 (relative to the protocol's `home_xyz_mm`). "CoP centred" (`PRE_COP` and `WAIT_COP`)
+= total Fz at least `min_fz_N`, CoP within `cop_radius_mm` of the centre, running SD below
+`cop_sd_mm`. `PRE_COP` waits until both `t_state >= min_pre_s` (optional feedback speech window)
+and the CoP gate passes (CoP gate bypassed if plates are empty or `distance_mm == 0` for quiet
+stance). Once `HOMED` begins (Beep 1), CoP is unconstrained so anticipatory postural adjustments
+are never gated or delayed. In `return_stationkeep` (`return_mode = 1`), `WAIT_COP` advances
+directly to the next trial at the current offset (carrying over earned CoP-stability credit unless
+it timed out), skipping `RETURN`; the last trial, Stop (`start = 0`), and Pause (`start = 2`, which
+lets `WAIT_COP` finish cleanly) always glide back to `[0, 0, 0]` via `RETURN` before `IDLE`/`DONE`.
+On mid-block Resume with a non-zero row-1 start pose, the FSM glides there smoothly via `RETURN`
+(without emitting onset bit 1) before `PRE_COP`. **Empty-plate override:** with total Fz below
+`noise_floor_N` both CoP gates pass, so the protocol runs on an empty platform; loads between the
+noise floor and `min_fz_N` (both in `expt_cal.m`; someone stepping on or off) wait. `max_wait_s`
+ends `WAIT_COP` if the CoP never settles.
 
 ## Before a real run
 
