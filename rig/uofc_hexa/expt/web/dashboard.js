@@ -126,6 +126,7 @@
     chkStartDelay: document.getElementById("chk-start-delay"),
     chkWakeMotion: document.getElementById("chk-wake-motion"),
     chkPauseBlocks: document.getElementById("chk-pause-blocks"),
+    chkHoldDelsys: document.getElementById("chk-hold-delsys"),
     chkAudioCues: document.getElementById("chk-audio-cues"),
     chkGradeFeedback: document.getElementById("chk-grade-feedback"),
     chkCompForces: document.getElementById("chk-comp-forces"),
@@ -1812,6 +1813,9 @@
       if (dom.chkPauseBlocks && document.activeElement !== dom.chkPauseBlocks && typeof summary.pause_between_blocks === "boolean") {
         dom.chkPauseBlocks.checked = summary.pause_between_blocks;
       }
+      if (dom.chkHoldDelsys && document.activeElement !== dom.chkHoldDelsys && typeof summary.hold_delsys_on_pause === "boolean") {
+        dom.chkHoldDelsys.checked = summary.hold_delsys_on_pause;
+      }
       if (dom.chkAudioCues && document.activeElement !== dom.chkAudioCues && typeof summary.audio_cues === "boolean") {
         dom.chkAudioCues.checked = summary.audio_cues;
       }
@@ -2086,6 +2090,7 @@
         start_delay_s: (dom.chkStartDelay && dom.chkStartDelay.checked) ? 5.0 : 0.0,
         wake_motion: Boolean(dom.chkWakeMotion && dom.chkWakeMotion.checked),
         pause_between_blocks: Boolean(dom.chkPauseBlocks && dom.chkPauseBlocks.checked),
+        hold_delsys_on_pause: Boolean(dom.chkHoldDelsys && dom.chkHoldDelsys.checked),
         audio_cues: Boolean(dom.chkAudioCues && dom.chkAudioCues.checked),
         grade_feedback: Boolean(dom.chkGradeFeedback && dom.chkGradeFeedback.checked),
         compensate_forces: Boolean(dom.chkCompForces && dom.chkCompForces.checked),
@@ -2103,6 +2108,9 @@
   }
   if (dom.chkPauseBlocks) {
     dom.chkPauseBlocks.addEventListener("change", () => { sendRuntimeOptions(); dom.chkPauseBlocks.blur(); });
+  }
+  if (dom.chkHoldDelsys) {
+    dom.chkHoldDelsys.addEventListener("change", () => { sendRuntimeOptions(); dom.chkHoldDelsys.blur(); });
   }
   if (dom.chkAudioCues) {
     dom.chkAudioCues.addEventListener("change", () => { sendRuntimeOptions(); dom.chkAudioCues.blur(); });

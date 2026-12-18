@@ -7,8 +7,8 @@ live-plots it:
 
 ```
 host (Windows)                                       Speedgoat (expt_rt, 1 kHz)
-hexapod-expt-run --- UDP 25001, 100 Hz ---------->  host_rx: heartbeat, Start (0/1/2), home, 12-col row
-  protocol JSON      168 B (v2): seq, start,             | table + start + host_ok
+hexapod-expt-run --- UDP 25001, 100 Hz ---------->  host_rx: heartbeat, Start (0/1/2/3), home, 12-col row
+  protocol JSON      168 B (v2): seq, start,             | table + start + host_ok + hold_gate
                      12-col row k, home_xyz_mm           v
   live plot  <------ UDP 25000, 1 kHz ------------  fsm_expt <-- cop_from_plates <-- IO324 AI
   + .npz record      360 B (v3): state, CoP, echo,       |
@@ -71,7 +71,7 @@ A protocol is JSON on the host (`experiments/*.json`, format in `rig/uofc_hexa/e
 `uv run hexapod-expt-protocol demo` writes the demo). The host streams it to the target as
 rows of the command packet, so there is no file on the QNX side and no rebuild per protocol:
 
-- The table and `home_xyz_mm` only change while Start = 0, so they are frozen for a run.
+- The table and `home_xyz_mm` only change while Start is 0 (stop) or 3 (paused-hold, which keeps `start = 0` to `fsm_expt` while asserting `hold_gate = 1` so `sync_ttl` holds DAC 1 at `+5 V` across inter-block/mid-run Pauses and Kneels), so they are frozen for a run.
 - `host_rx.m` re-checks `home_xyz_mm` (`P.home_heave_mm` = `[-30, 0]`, `|home_xy| <= 50 mm`) and
   every row's absolute start and target poses (`home + row`) against the convex kite through
   `P.limits_mm` (widened to `P.limits_low_mm` when home heave is in `[-30, -15] mm`) and

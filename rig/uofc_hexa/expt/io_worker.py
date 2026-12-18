@@ -83,20 +83,22 @@ def _commander_loop(
 
     def _send_one(start_code: int) -> None:
         nonlocal seq, row, reset_ticks
-        sc = 2 if int(start_code) == 2 else (1 if int(start_code) else 0)
-        if sc == 0:
+        sc_raw = int(start_code)
+        sc = sc_raw if sc_raw in (0, 2, 3) else (1 if sc_raw else 0)
+        editable = sc in (0, 3)
+        if editable:
             _poll_trial_reload()
         home = bus.home_xyz_mm
-        if sc != 0:
+        if not editable:
             data = command.pack(seq, sc, n_trials, home=home)
         elif reset_ticks > 0:
             reset_ticks -= 1
-            data = command.pack(seq, 0, 0, home=home)
+            data = command.pack(seq, sc, 0, home=home)
         elif n_trials > 0:
-            data = command.pack(seq, 0, n_trials, row + 1, cur_trials[row], home=home)
+            data = command.pack(seq, sc, n_trials, row + 1, cur_trials[row], home=home)
             row = (row + 1) % n_trials
         else:
-            data = command.pack(seq, 0, 0, home=home)
+            data = command.pack(seq, sc, 0, home=home)
         try:
             sock.sendto(data, addr)
             seq += 1

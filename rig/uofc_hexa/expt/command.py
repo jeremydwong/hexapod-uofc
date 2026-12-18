@@ -2,11 +2,13 @@
 
 v2: 21 little-endian doubles (168 bytes), sent at ~100 Hz:
   1 magic ('HOST')  2 version (2)  3 seq (heartbeat)
-  4 start: 0 stop, 1 run, 2 finish the current trial, glide home and idle (Pause)
+  4 start: 0 stop (table editable, hold_gate = 0), 1 run (table frozen),
+           2 pause-finishing (finish current trial, glide home and idle; hold_gate = 1),
+           3 paused-hold (start = 0 to FSM, table editable for next block/resume slice, hold_gate = 1)
   5 n_trials  6 row (1-based, 0 = none)
   7-18 that row, in fsm.COLUMNS order (columns 1-8 at the same offsets as v1)
   19-21 home_sway, home_surge, home_heave (mm): the protocol's home_xyz_mm
-The host cycles through the trial rows while start = 0. The target stores each row that passes
+The host cycles through the trial rows while start is 0 or 3 (paused-hold). The target stores each row that passes
 the safe-limit checks (in the absolute frame, home + row) and echoes n_loaded, n_rejected and
 table_sum in the state packet; the host sends start = 1 only once that echo matches its own table.
 The Speedgoat setpoint stays relative to home: home is only used for these checks and the checksum.
@@ -46,7 +48,7 @@ def _home3(home):
 
 
 def pack(seq, start, n_trials, row_index=0, row=None, home=HOME0):
-    """One command packet. start: False/0 stop, True/1 run, 2 finish trial then idle. Rows may omit cols 9-12."""
+    """One command packet. start: 0/False stop, 1/True run, 2 pause-finish, 3 paused-hold. Rows may omit cols 9-12."""
     values = [float(row.get(c, 0.0)) for c in COLUMNS] if row is not None else [0.0] * NC
     return struct.pack(FORMAT, MAGIC, VERSION, seq, float(start_code(start)), n_trials, row_index, *values,
                        *_home3(home))
@@ -105,7 +107,8 @@ def sums_match(a, b):
 class HostRx:
     """Mirror of host_rx.m for the emulator. step() returns the same outputs, with the table as a list.
 
-    "start" is the start code 0/1/2 (int; 0 unless the table is complete and the host alive).
+    "start" is the FSM start code 0/1/2 (int; 0 unless the table is complete and the host alive;
+    raw start_code == 3 yields start = 0 with table editable and hold_gate = host_ok).
     """
 
     def __init__(self, host_timeout_s=0.5):
@@ -113,12 +116,14 @@ class HostRx:
         self.tbl = [None] * N_MAX
         self.bad = [False] * N_MAX
         self.n, self.last_seq, self.t_seen, self.start = 0, -1.0, -1e9, 0
+        self.raw_start = 0
+        self.hold_l = False
         self.home = HOME0
         self._out = None  # table-derived outputs, recomputed only when the table changes
 
     @property
     def start_flag(self):
-        return bool(self.start)
+        return self.start in (1, 2)
 
     def _clear(self):
         self.tbl, self.bad = [None] * N_MAX, [False] * N_MAX
@@ -128,7 +133,10 @@ class HostRx:
         if cmd is not None:
             if cmd["seq"] != self.last_seq:
                 self.last_seq, self.t_seen = cmd["seq"], t
-            self.start = start_code(cmd["start"])
+            rc = start_code(cmd["start"])
+            self.raw_start = rc
+            self.start = rc if rc in (1, 2) else 0
+            self.hold_l = rc in (2, 3)
             if not self.start:
                 home = tuple(float(v) for v in cmd.get("home", HOME0))
                 if home != self.home:  # home changed: every row is re-validated as the host re-cycles them
@@ -151,4 +159,4 @@ class HostRx:
         host_ok = t - self.t_seen < self.timeout
         loaded = self.n >= 1 and self._out["n_loaded"] == self.n
         return {**self._out, "start": self.start if (loaded and host_ok) else 0, "host_ok": host_ok,
-                "cmd_seq": self.last_seq}
+                "hold_gate": bool(self.hold_l and host_ok), "cmd_seq": self.last_seq}

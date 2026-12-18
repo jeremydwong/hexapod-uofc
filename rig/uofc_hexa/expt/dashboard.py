@@ -355,6 +355,7 @@ def build_payload(
     start_delay_s: float = 0.0,
     start_countdown_s: float = 0.0,
     pause_between_blocks: bool = False,
+    hold_delsys_on_pause: bool = True,
     paused_between_blocks: bool = False,
     paused_mid_run: bool = False,
     pausing: bool = False,
@@ -464,6 +465,7 @@ def build_payload(
                 "start_delay_s": round(max(0.0, float(start_delay_s)), 2),
                 "start_countdown_s": round(max(0.0, float(start_countdown_s)), 2),
                 "pause_between_blocks": bool(pause_between_blocks),
+                "hold_delsys_on_pause": bool(hold_delsys_on_pause),
                 "paused_between_blocks": bool(paused_between_blocks),
                 "paused_mid_run": bool(paused_mid_run),
                 "pausing": bool(pausing),
@@ -562,6 +564,7 @@ def build_payload(
         "start_delay_s": round(max(0.0, float(start_delay_s)), 2),
         "start_countdown_s": round(max(0.0, float(start_countdown_s)), 2),
         "pause_between_blocks": bool(pause_between_blocks),
+        "hold_delsys_on_pause": bool(hold_delsys_on_pause),
         "paused_between_blocks": bool(paused_between_blocks),
         "paused_mid_run": bool(paused_mid_run),
         "pausing": bool(pausing),
@@ -1002,6 +1005,7 @@ class DashboardServer:
             "wake_motion": True,
             "wake_active": False,
             "pause_between_blocks": False,
+            "hold_delsys_on_pause": True,
             "paused_between_blocks": False,
             "paused_mid_run": False,
             "pausing": False,
@@ -1125,6 +1129,7 @@ class DashboardServer:
         start_delay_s: float | None = None,
         start_countdown_s: float | None = None,
         pause_between_blocks: bool | None = None,
+        hold_delsys_on_pause: bool | None = None,
         paused_between_blocks: bool | None = None,
         paused_mid_run: bool | None = None,
         pausing: bool | None = None,
@@ -1194,6 +1199,8 @@ class DashboardServer:
                 self._pushed_state["start_countdown_s"] = max(0.0, float(start_countdown_s))
             if pause_between_blocks is not None:
                 self._pushed_state["pause_between_blocks"] = bool(pause_between_blocks)
+            if hold_delsys_on_pause is not None:
+                self._pushed_state["hold_delsys_on_pause"] = bool(hold_delsys_on_pause)
             if paused_between_blocks is not None:
                 self._pushed_state["paused_between_blocks"] = bool(paused_between_blocks)
             if paused_mid_run is not None:
@@ -1250,7 +1257,7 @@ class DashboardServer:
                     "can_load_protocol", "can_cal_accel", "accel_cal_running", "accel_cal",
                     "protocol_name", "protocol_path", "subject",
                     "wake_motion", "wake_active", "start_delay_s", "start_countdown_s",
-                    "pause_between_blocks", "paused_between_blocks",
+                    "pause_between_blocks", "hold_delsys_on_pause", "paused_between_blocks",
                     "paused_mid_run", "pausing", "next_block_name", "next_trial_num",
                     "total_protocol_trials", "audio_cues", "grade_feedback", "last_grade",
                     "compensate_forces", "active_accel_cal", "aux_baseline_v",
@@ -1294,6 +1301,7 @@ class DashboardServer:
             start_delay_s=float(st.get("start_delay_s", 0.0)),
             start_countdown_s=float(st.get("start_countdown_s", 0.0)),
             pause_between_blocks=bool(st.get("pause_between_blocks", False)),
+            hold_delsys_on_pause=bool(st.get("hold_delsys_on_pause", True)),
             paused_between_blocks=bool(st.get("paused_between_blocks", False)),
             paused_mid_run=bool(st.get("paused_mid_run", False)),
             pausing=bool(st.get("pausing", False)),
@@ -1365,6 +1373,8 @@ class DashboardServer:
                         self._pushed_state["start_delay_s"] = (5.0 if v else 0.0) if isinstance(v, bool) else max(0.0, float(v))
                     if "pause_between_blocks" in opts:
                         self._pushed_state["pause_between_blocks"] = bool(opts["pause_between_blocks"])
+                    if "hold_delsys_on_pause" in opts:
+                        self._pushed_state["hold_delsys_on_pause"] = bool(opts["hold_delsys_on_pause"])
                     if "audio_cues" in opts:
                         self._pushed_state["audio_cues"] = bool(opts["audio_cues"])
                     if "grade_feedback" in opts:

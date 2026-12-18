@@ -319,6 +319,7 @@ class Session:
         wake_motion: bool = True,
         start_delay_s: float = 0.0,
         pause_between_blocks: bool = False,
+        hold_delsys_on_pause: bool = True,
         audio_cues: bool | None = None,
         grade_feedback: bool | None = None,
         no_audio: bool = False,
@@ -364,6 +365,7 @@ class Session:
         self._start_countdown_deadline: float | None = None
         self._start_countdown_last_sec: int | None = None
         self.pause_between_blocks = bool(pause_between_blocks)
+        self.hold_delsys_on_pause = bool(hold_delsys_on_pause)
         self._wake_token: int | None = None
         self._wake_is_cal_heave: bool = False
         self._kneel_token: int | None = None
@@ -463,17 +465,21 @@ class Session:
         flag = bool(getattr(self.cmd, "start_flag", False))
         if hasattr(self.cmd, "start_code"):
             sc = int(self.cmd.start_code)
-            if (sc != 0) == flag:
-                return 2 if sc == 2 else (1 if sc else 0)
+            if (sc in (1, 2)) == flag:
+                return sc if sc in (0, 2, 3) else (1 if sc else 0)
         return 1 if flag else 0
 
     def _set_start_code(self, code: int) -> None:
-        c = 2 if int(code) == 2 else (1 if int(code) else 0)
+        raw = int(code)
+        c = raw if raw in (0, 2, 3) else (1 if raw else 0)
         if hasattr(type(self.cmd), "start_code"):
             self.cmd.start_code = c
         else:
             self.cmd.start_code = c
-            self.cmd.start_flag = (c != 0)
+            self.cmd.start_flag = (c in (1, 2))
+
+    def _paused_start_code(self) -> int:
+        return 3 if (self.hold_delsys_on_pause and (self.paused_between_blocks or self.paused_mid_run)) else 0
 
     def _sync_cmd_home(self) -> None:
         if hasattr(self.cmd, "home_xyz_mm"):
@@ -562,6 +568,11 @@ class Session:
         if "pause_between_blocks" in opts:
             self.pause_between_blocks = bool(opts["pause_between_blocks"])
             print(f"Option updated: Pause between blocks = {'ON' if self.pause_between_blocks else 'OFF'}")
+        if "hold_delsys_on_pause" in opts:
+            self.hold_delsys_on_pause = bool(opts["hold_delsys_on_pause"])
+            print(f"Option updated: Hold Delsys on pause = {'ON' if self.hold_delsys_on_pause else 'OFF'}")
+            if not self.hold_delsys_on_pause and self._get_start_code() == 3:
+                self._set_start_code(0)
         if "audio_cues" in opts:
             self.audio_cues = bool(opts["audio_cues"])
             if self.cue_scheduler is not None and hasattr(self.cue_scheduler, "enabled"):
@@ -596,7 +607,7 @@ class Session:
             return False
         if self.cop_est is not None and self.cop_est.active:
             return False
-        if self._get_start_code() != 0:
+        if self._get_start_code() in (1, 2):
             return False
         s = self.rx.last
         if s is not None and int(s.state) not in (S_IDLE, S_DONE):
@@ -728,6 +739,7 @@ class Session:
     def _restore_full_protocol(self) -> None:
         """Restore the full trial list (from Trial 1) onto Speedgoat after a full Stop/abort."""
         changed = (self.active_start_idx != 0) or (len(self.trials) != len(self.all_trials))
+        self._set_start_code(0)
         self.trials = list(self.all_trials)
         self.active_start_idx = 0
         self.active_block_idx = 0
@@ -1275,7 +1287,7 @@ class Session:
         self._cal_sweep_start_sg_t = None
         self._cal_prev_protocol_path = None
         s = self.rx.last
-        actively_running = bool(self._get_start_code() != 0 or (s is not None and int(s.state) not in _TERMINAL_STATES))
+        actively_running = bool(self._get_start_code() in (1, 2) or (s is not None and int(s.state) not in _TERMINAL_STATES))
         if actively_running:
             self._set_start_code(0)
             self.paused_between_blocks = False
@@ -1284,7 +1296,14 @@ class Session:
             if self.active_start_idx > 0 or len(self.trials) != len(self.all_trials):
                 self._reset_full_on_idle = True
             print("Stop sent (start_code=0): the Speedgoat returns home, then idles")
-        elif self.paused_between_blocks or self.paused_mid_run or self.active_start_idx > 0 or len(self.trials) != len(self.all_trials):
+        elif (
+            self.paused_between_blocks
+            or self.paused_mid_run
+            or self.active_start_idx > 0
+            or len(self.trials) != len(self.all_trials)
+            or self._get_start_code() == 3
+        ):
+            self._set_start_code(0)
             self._restore_full_protocol()
             self.status = "Stopped — reset to full protocol (press Start to begin fresh)"
             print(self.status)
@@ -1292,12 +1311,12 @@ class Session:
     def _enter_block_pause(self, next_block_idx: int) -> None:
         """Load the next block's remaining trials onto Speedgoat and pause for Resume."""
         self._close_segment("block_pause", incomplete=False)
-        self._set_start_code(0)
         prev_name = self.block_spans[next_block_idx - 1]["name"] if next_block_idx > 0 else "block"
         nxt = self.block_spans[next_block_idx]
         remaining = list(self.all_trials[nxt["start"]:])
         bad_rows = [k for k, r in enumerate(remaining, 1) if not command.row_ok(r, self.home_xyz_mm)]
         if bad_rows:
+            self._set_start_code(0)
             self.status = f"Block pause staging failed: invalid rows {bad_rows[:5]} for home {list(self.home_xyz_mm)}"
             print(self.status, file=sys.stderr)
             self.pause_requested = False
@@ -1315,6 +1334,7 @@ class Session:
         self._highest_active_local_trial = 0
         self.started = False
         self.done_at = None
+        self._set_start_code(3 if self.hold_delsys_on_pause else 0)
         if self.trial_queue is not None:
             self.trial_queue.put(list(remaining))
         self.status = (
@@ -1326,13 +1346,13 @@ class Session:
     def _enter_mid_run_pause(self, s) -> None:
         """Stage remaining trials from resume_idx verbatim onto Speedgoat and enter mid-run paused state."""
         self._close_segment("paused", incomplete=False)
-        self._set_start_code(0)
         # Resume index = 1 + highest 0-based local trial seen in MOVETGT/WAIT_COP since Start
         # (equivalently active_start_idx + highest 1-based local trial seen in MOVETGT/WAIT_COP).
         next_global = self.active_start_idx + self._highest_active_local_trial
         self.pause_requested = False
         self._highest_active_local_trial = 0
         if next_global >= len(self.all_trials):
+            self._set_start_code(0)
             self.paused_mid_run = False
             self.paused_between_blocks = False
             self.started = False
@@ -1343,6 +1363,7 @@ class Session:
         remaining = list(self.all_trials[next_global:])
         bad_rows = [k for k, r in enumerate(remaining, 1) if not command.row_ok(r, self.home_xyz_mm)]
         if bad_rows:
+            self._set_start_code(0)
             self.status = f"Resume blocked: staged rows {bad_rows[:5]} failed safety check for home {list(self.home_xyz_mm)}"
             print(self.status, file=sys.stderr)
             self.started = False
@@ -1357,6 +1378,7 @@ class Session:
         self.paused_between_blocks = False
         self.started = False
         self.done_at = None
+        self._set_start_code(3 if self.hold_delsys_on_pause else 0)
         if self.trial_queue is not None:
             self.trial_queue.put(list(remaining))
         self.status = (
@@ -1757,16 +1779,16 @@ class Session:
             self._set_start_code(0 if st in _TERMINAL_STATES else 2)
             self.status = f"{self.relay.blind}: stopped after this trial; close the window to lower and park"
         elif self.relay is not None and pm == "kneeling":
-            self._set_start_code(0)
+            self._set_start_code(self._paused_start_code())
             self.status = "Hexapod kneeling (lowering to park)..."
         elif self.relay is not None and pm == "knelt":
-            self._set_start_code(0)
+            self._set_start_code(self._paused_start_code())
             self.status = "Hexapod parked (knelt) — press Ready Position to lift"
         elif self.relay is not None and pm == "held":
-            self._set_start_code(0)
+            self._set_start_code(self._paused_start_code())
             self.status = "Hexapod held mid-height — press Ready Position or Kneel"
         elif self.relay is not None and pm == "lifting":
-            self._set_start_code(0)
+            self._set_start_code(self._paused_start_code())
             self.status = "Hexapod lifting to ready position..."
         elif self.relay is not None and not self.relay.ready:
             self.status = "hexapod preparing (path check / lifting to home)..."
@@ -1919,6 +1941,7 @@ class Session:
             "start_delay_s": self.start_delay_s,
             "start_countdown_s": round(start_countdown_s, 2),
             "pause_between_blocks": self.pause_between_blocks,
+            "hold_delsys_on_pause": self.hold_delsys_on_pause,
             "paused_between_blocks": self.paused_between_blocks,
             "paused_mid_run": self.paused_mid_run,
             "pausing": pausing,
@@ -2109,6 +2132,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="countdown seconds after clicking Start/Resume before motion begins (default: 5; 0 to disable)")
     parser.add_argument("--pause-between-blocks", action=argparse.BooleanOptionalAction, default=False,
                         help="auto-pause at block boundaries so Start toggles to Resume (default: off)")
+    parser.add_argument("--hold-delsys-on-pause", action=argparse.BooleanOptionalAction, default=True,
+                        help="keep DAC 1 (+5 V) high across inter-block/mid-run Pauses for one continuous Delsys recording (default: on)")
     parser.add_argument("--audio-cues", action=argparse.BooleanOptionalAction, default=None,
                         help="enable/disable per-trial audio cues (default: auto from protocol)")
     parser.add_argument("--grade-feedback", action=argparse.BooleanOptionalAction, default=None,
@@ -2421,6 +2446,7 @@ def main(argv: list[str] | None = None):
                 wake_motion=bool(args.wake_motion),
                 start_delay_s=0.0 if (args.auto_start or headless_mode) else max(0.0, float(args.start_delay)),
                 pause_between_blocks=bool(args.pause_between_blocks),
+                hold_delsys_on_pause=bool(args.hold_delsys_on_pause),
                 audio_cues=args.audio_cues,
                 grade_feedback=args.grade_feedback,
                 no_audio=bool(args.no_audio),
@@ -2441,7 +2467,10 @@ def main(argv: list[str] | None = None):
                 s_now = rx.last
                 if s_now is not None and math.isfinite(float(s_now.t)):
                     t_now = float(s_now.t)
-                    gate_exp = 5.0 if int(s_now.state) in _ACTIVE_TTL_STATES else 0.0
+                    gate_exp = 5.0 if (
+                        int(s_now.state) in _ACTIVE_TTL_STATES
+                        or (int(s_now.state) == S_IDLE and session._get_start_code() in (2, 3))
+                    ) else 0.0
                     scope_reg.push("dac1_expected_v", t_now, gate_exp)
                     pose_now = relay_view.pose if relay_view is not None else None
                     if pose_now is not None:

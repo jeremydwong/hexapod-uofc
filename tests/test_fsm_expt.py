@@ -458,6 +458,70 @@ class TestFsmStationkeepAndCommandV2(unittest.TestCase):
         self.assertNotAlmostEqual(out3["table_sum"], command.table_sum([wide], home=(0.0, 0.0, 0.0)))
         out4 = rx.step(0.04, command.unpack(command.pack(4, 2, 1, 0, None, home=(0.0, 0.0, -20.0))))
         self.assertEqual(out4["start"], 2)
+        self.assertTrue(out4["hold_gate"])
+
+    def test_start_code_3_paused_hold_table_editable_and_gate_safety(self) -> None:
+        active_states = (S_PRE_COP, S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN)
+
+        def _sync_gate_v(state: int, hold_gate: bool) -> float:
+            return 5.0 if (state in active_states or (hold_gate and state == S_IDLE)) else 0.0
+
+        rx = command.HostRx(host_timeout_s=0.5)
+        r1 = _trial(axis=1, distance_mm=80.0)
+        r2 = _trial(axis=2, distance_mm=-60.0)
+
+        # Load row 1 under start_code = 0 -> hold_gate is False
+        out0 = rx.step(0.01, command.unpack(command.pack(1, 0, 1, 1, r1)))
+        self.assertEqual(out0["n_loaded"], 1)
+        self.assertEqual(out0["start"], 0)
+        self.assertFalse(out0["hold_gate"])
+        self.assertEqual(_sync_gate_v(S_IDLE, out0["hold_gate"]), 0.0)
+
+        # start_code = 2 (pause-finishing): start=2, hold_gate=True, table frozen
+        out2 = rx.step(0.02, command.unpack(command.pack(2, 2, 1, 1, r2)))
+        self.assertEqual(out2["start"], 2)
+        self.assertTrue(rx.start_flag)
+        self.assertTrue(out2["hold_gate"])
+        self.assertTrue(command.sums_match(out2["table_sum"], command.table_sum([r1])))  # table stayed frozen
+        self.assertEqual(_sync_gate_v(S_IDLE, out2["hold_gate"]), 5.0)
+
+        # start_code = 3 (paused-hold): wire round-trip, start=0 to FSM, start_flag=False,
+        # table IS editable for next block/resume slice, and hold_gate=True keeps DAC 1 +5 V in IDLE!
+        pkt3 = command.pack(3, 3, 1, 1, r2)
+        self.assertEqual(len(pkt3), 168)
+        u3 = command.unpack(pkt3)
+        self.assertEqual(u3["start"], 3)
+        out3 = rx.step(0.03, u3)
+        self.assertEqual(out3["start"], 0)
+        self.assertFalse(rx.start_flag)
+        self.assertTrue(out3["host_ok"])
+        self.assertTrue(out3["hold_gate"])
+        self.assertEqual(out3["n_loaded"], 1)
+        self.assertTrue(command.sums_match(out3["table_sum"], command.table_sum([r2])))
+        self.assertEqual(_sync_gate_v(S_IDLE, out3["hold_gate"]), 5.0)
+
+        # Safety: DONE and FAULT always drop DAC 1 to 0 V even if hold_gate is True
+        self.assertEqual(_sync_gate_v(S_DONE, out3["hold_gate"]), 0.0)
+        self.assertEqual(_sync_gate_v(S_FAULT, out3["hold_gate"]), 0.0)
+
+        # FSM stays in IDLE when fed start=0 or raw start=3
+        fsm = FsmExpt([r2], tare_s=0.0, cop_center_auto=False)
+        st_fsm = fsm.step(0.03, start=3, host_ok=True, cop_xy=(0.0, 0.0), fz_total=700.0)
+        self.assertEqual(st_fsm["state"], S_IDLE)
+
+        # Safety: host timeout (~host_ok) clears hold_gate -> DAC 1 drops to 0 V
+        out_to = rx.step(0.60, None)
+        self.assertFalse(out_to["host_ok"])
+        self.assertFalse(out_to["hold_gate"])
+        self.assertEqual(_sync_gate_v(S_IDLE, out_to["hold_gate"]), 0.0)
+
+        # Safety: explicit Stop (start_code = 0) clears hold_gate -> DAC 1 drops to 0 V
+        out_hold_again = rx.step(0.65, command.unpack(command.pack(4, 3, 1, 0, None)))
+        self.assertTrue(out_hold_again["hold_gate"])
+        out_stop = rx.step(0.66, command.unpack(command.pack(5, 0, 1, 0, None)))
+        self.assertTrue(out_stop["host_ok"])
+        self.assertFalse(out_stop["hold_gate"])
+        self.assertEqual(_sync_gate_v(S_IDLE, out_stop["hold_gate"]), 0.0)
 
 
 if __name__ == "__main__":
