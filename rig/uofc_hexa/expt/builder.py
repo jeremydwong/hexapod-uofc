@@ -342,10 +342,46 @@ class ScrollableFrame(ttk.Frame):
 ORDER_LABELS = {
     "predictable_blocked": "Predictable (Blocked)",
     "unpredictable_random": "Unpredictable (Random Shuffle)",
-    "unpredictable_pseudo": "Unpredictable (Pseudo-Random)",
     "alternating": "Alternating (Round-Robin)",
 }
 ORDER_FROM_LABEL = {v: k for k, v in ORDER_LABELS.items()}
+
+
+def normalize_order_mode(value: str | None) -> str:
+    """Map legacy 'unpredictable_pseudo' to 'unpredictable_random' for the UI."""
+    mode = str(value or "predictable_blocked").strip()
+    if mode == "unpredictable_pseudo":
+        return "unpredictable_random"
+    return mode if mode in ORDER_LABELS else "predictable_blocked"
+
+
+def _block_is_quiet_only(blk: dict, trial_types: list[dict]) -> bool:
+    """Return True if all positive-count trials in `blk` are quiet stance / 0 mm displacement."""
+    by_id = {str(tt.get("id") or ""): tt for tt in (trial_types or [])}
+    counts = blk.get("counts") or {}
+    active_ids = [str(tid) for tid, cnt in counts.items() if int(cnt or 0) > 0]
+    if not active_ids:
+        return False
+    for tid in active_ids:
+        tt = by_id.get(tid)
+        if tt is None:
+            return False
+        if str(tt.get("trial_kind") or "") == "quiet_stance":
+            continue
+        try:
+            if abs(float(tt.get("distance_mm", 0.0))) < 1e-6:
+                continue
+        except (TypeError, ValueError):
+            pass
+        return False
+    return True
+
+
+def _block_accepts_protocol_stationkeep(blk: dict, trial_types: list[dict]) -> bool:
+    """Protocol-level Stationkeep applies only to randomized (non-quiet-stance) blocks."""
+    return normalize_order_mode(blk.get("order_mode")) == "unpredictable_random" and not _block_is_quiet_only(
+        blk, trial_types
+    )
 
 DELAY_LABELS = {
     "none": "No Delay (0 s)",
@@ -1468,7 +1504,7 @@ class ExperimentBuilderApp:
             order_short = {
                 "predictable_blocked": "Predictable",
                 "unpredictable_random": "Random",
-                "unpredictable_pseudo": "Pseudo-Rand",
+                "unpredictable_pseudo": "Random",
                 "alternating": "Alternating",
             }.get(blk.get("order_mode", ""), blk.get("order_mode", ""))
 
@@ -1968,15 +2004,23 @@ class ExperimentBuilderApp:
         mode = normalize_return_mode(self.var_return_mode.get())
         sk_cfg, _ = self._collect_stationkeep()
         for blk in self.blocks:
-            blk["return_mode"] = mode
             if mode == "return_stationkeep":
-                blk["stationkeep"] = copy.deepcopy(sk_cfg)
+                if _block_accepts_protocol_stationkeep(blk, self.trial_types):
+                    blk["return_mode"] = "return_stationkeep"
+                    blk["stationkeep"] = copy.deepcopy(sk_cfg)
+                elif normalize_order_mode(blk.get("order_mode")) == "predictable_blocked" or _block_is_quiet_only(
+                    blk, self.trial_types
+                ):
+                    blk["return_mode"] = "return_always"
+                    blk.pop("stationkeep", None)
             else:
+                blk["return_mode"] = "return_always"
                 blk.pop("stationkeep", None)
         if self.selected_blk_idx is not None and 0 <= self.selected_blk_idx < len(self.blocks):
             self._suspend = True
             try:
-                self.var_blk_return_mode.set(RETURN_MODE_LABELS[mode])
+                sel_rm = normalize_return_mode(self.blocks[self.selected_blk_idx].get("return_mode"))
+                self.var_blk_return_mode.set(RETURN_MODE_LABELS[sel_rm])
             finally:
                 self._suspend = False
         self.loaded_raw_spec = None
@@ -2180,6 +2224,29 @@ class ExperimentBuilderApp:
             self.trial_types = copy.deepcopy(cfg.get("trial_types", []))
             self.blocks = copy.deepcopy(cfg.get("blocks", []))
 
+            # Normalize legacy order modes (unpredictable_pseudo -> unpredictable_random)
+            # and resolve protocol-level Stationkeep onto randomized blocks only.
+            proto_rm = normalize_return_mode(cfg.get("return_mode")) if cfg.get("return_mode") not in (None, "") else None
+            proto_sk = cfg.get("stationkeep") if isinstance(cfg.get("stationkeep"), dict) else None
+            for blk in self.blocks:
+                blk["order_mode"] = normalize_order_mode(blk.get("order_mode"))
+                raw_b_rm = blk.get("return_mode")
+                if raw_b_rm in (None, "", "default"):
+                    if proto_rm == "return_stationkeep" and _block_accepts_protocol_stationkeep(blk, self.trial_types):
+                        blk["return_mode"] = "return_stationkeep"
+                        blk["stationkeep"] = {**STATIONKEEP_DEFAULTS, **(proto_sk or {}), **(blk.get("stationkeep") or {})}
+                    else:
+                        blk["return_mode"] = "return_always"
+                        blk.pop("stationkeep", None)
+                else:
+                    rm_norm = normalize_return_mode(raw_b_rm)
+                    if rm_norm == "return_stationkeep" and (
+                        blk["order_mode"] == "predictable_blocked" or _block_is_quiet_only(blk, self.trial_types)
+                    ):
+                        rm_norm = "return_always"
+                        blk.pop("stationkeep", None)
+                    blk["return_mode"] = rm_norm
+
             # Infer Return Mode & Stationkeep bounds from blocks
             sk_blk = next(
                 (b for b in self.blocks if normalize_return_mode(b.get("return_mode")) == "return_stationkeep"),
@@ -2187,7 +2254,10 @@ class ExperimentBuilderApp:
             )
             if sk_blk is not None:
                 self.var_return_mode.set("return_stationkeep")
-                sk_cfg = {**STATIONKEEP_DEFAULTS, **(sk_blk.get("stationkeep") or {})}
+                sk_cfg = {**STATIONKEEP_DEFAULTS, **(proto_sk or {}), **(sk_blk.get("stationkeep") or {})}
+            elif proto_rm == "return_stationkeep":
+                self.var_return_mode.set("return_stationkeep")
+                sk_cfg = {**STATIONKEEP_DEFAULTS, **(proto_sk or {})}
             else:
                 self.var_return_mode.set("return_always")
                 sk_cfg = dict(STATIONKEEP_DEFAULTS)
@@ -2630,7 +2700,7 @@ class ExperimentBuilderApp:
                 blk = self.blocks[self.selected_blk_idx]
                 self.var_blk_name.set(str(blk.get("name", "")))
                 self.var_blk_cond.set(str(blk.get("condition", "")))
-                self.var_blk_order.set(ORDER_LABELS.get(blk.get("order_mode", "predictable_blocked"), ORDER_LABELS["predictable_blocked"]))
+                self.var_blk_order.set(ORDER_LABELS.get(normalize_order_mode(blk.get("order_mode")), ORDER_LABELS["predictable_blocked"]))
                 blk_rm = normalize_return_mode(blk.get("return_mode"))
                 self.var_blk_return_mode.set(RETURN_MODE_LABELS[blk_rm])
                 self.var_blk_delay_mode.set(DELAY_LABELS.get(blk.get("delay_mode", "none"), DELAY_LABELS["none"]))
@@ -2774,6 +2844,15 @@ class ExperimentBuilderApp:
         blk["order_mode"] = ORDER_FROM_LABEL.get(self.var_blk_order.get(), "predictable_blocked")
         rm_lbl = self.var_blk_return_mode.get()
         rm_val = next((k for k, v in RETURN_MODE_LABELS.items() if v == rm_lbl), "return_always")
+        if rm_val == "return_stationkeep" and (
+            blk["order_mode"] == "predictable_blocked" or _block_is_quiet_only(blk, self.trial_types)
+        ):
+            rm_val = "return_always"
+            self._suspend = True
+            try:
+                self.var_blk_return_mode.set(RETURN_MODE_LABELS["return_always"])
+            finally:
+                self._suspend = False
         blk["return_mode"] = rm_val
         if rm_val == "return_stationkeep":
             sk_cfg, _ = self._collect_stationkeep()
@@ -2861,8 +2940,8 @@ class ExperimentBuilderApp:
         new_blk: dict = {
             "name": f"Block {len(self.blocks) + 1}",
             "condition": "",
-            "order_mode": "unpredictable_pseudo",
-            "return_mode": rm_mode,
+            "order_mode": "unpredictable_random",
+            "return_mode": "return_always",
             "delay_mode": "random_uniform",
             "delay_s": 0.5,
             "delay_min_s": 0.5,
@@ -2875,7 +2954,8 @@ class ExperimentBuilderApp:
             "grade_feedback": False,
             "counts": default_counts,
         }
-        if rm_mode == "return_stationkeep":
+        if rm_mode == "return_stationkeep" and _block_accepts_protocol_stationkeep(new_blk, self.trial_types):
+            new_blk["return_mode"] = "return_stationkeep"
             sk_cfg, _ = self._collect_stationkeep()
             new_blk["stationkeep"] = copy.deepcopy(sk_cfg)
         self.blocks.append(new_blk)

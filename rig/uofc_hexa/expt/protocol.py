@@ -1987,7 +1987,7 @@ def preset_predictability_2x2(seed: int = 0) -> dict:
     """2x2 Predictability (Direction x Timing) balance perturbation preset.
 
     Inspired by Michael Messier's balance study: 60 mm AP surges at 200 mm/s,
-    comparing blocked vs. pseudo-randomized direction and fixed 0.5 s vs.
+    comparing blocked vs. randomized direction and fixed 0.5 s vs.
     random uniform 0.5-4.0 s pre-perturbation delays across 4 blocks
     (PD-PT, PD-UT, UD-PT, UD-UT).
     """
@@ -1996,7 +1996,7 @@ def preset_predictability_2x2(seed: int = 0) -> dict:
         "description": (
             "2x2 Predictability balance perturbation study (PD-PT, PD-UT, UD-PT, UD-UT): "
             "+/-60 mm AP surges at 200 mm/s peak, fixed 0.5 s vs. random 0.5-4.0 s delays, "
-            "blocked vs. pseudo-randomized direction order."
+            "blocked vs. randomized direction order."
         ),
         "seed": int(seed),
         "defaults": {
@@ -2060,7 +2060,7 @@ def preset_predictability_2x2(seed: int = 0) -> dict:
             {
                 "name": "UD-PT",
                 "condition": "Unpredictable Direction / Predictable Timing",
-                "order_mode": "unpredictable_pseudo",
+                "order_mode": "unpredictable_random",
                 "delay_mode": "fixed",
                 "delay_s": 0.5,
                 "delay_min_s": 0.5,
@@ -2074,7 +2074,7 @@ def preset_predictability_2x2(seed: int = 0) -> dict:
             {
                 "name": "UD-UT",
                 "condition": "Unpredictable Direction / Unpredictable Timing",
-                "order_mode": "unpredictable_pseudo",
+                "order_mode": "unpredictable_random",
                 "delay_mode": "random_uniform",
                 "delay_s": 0.5,
                 "delay_min_s": 0.5,
@@ -2162,7 +2162,7 @@ def preset_quick_pilot(seed: int = 0) -> dict:
         "name": "quick_pilot",
         "description": (
             "Quick 8-trial pilot: 4 Anterior (+50 mm) and 4 Posterior (-50 mm) surges "
-            "at 150 mm/s peak, pseudo-randomized with 1.0-3.0 s random delays."
+            "at 150 mm/s peak, randomized with 1.0-3.0 s random delays."
         ),
         "seed": int(seed),
         "defaults": {
@@ -2192,8 +2192,8 @@ def preset_quick_pilot(seed: int = 0) -> dict:
         "blocks": [
             {
                 "name": "Pilot",
-                "condition": "Pseudo-random AP surges",
-                "order_mode": "unpredictable_pseudo",
+                "condition": "Randomized AP surges",
+                "order_mode": "unpredictable_random",
                 "delay_mode": "random_uniform",
                 "delay_s": 1.0,
                 "delay_min_s": 1.0,

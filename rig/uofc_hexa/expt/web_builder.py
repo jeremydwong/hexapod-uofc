@@ -92,7 +92,7 @@ def preset_stationkeep_demo(seed: int = 0) -> dict:
         "name": "stationkeep_demo",
         "description": (
             "Stationkeep (no-return wander) demo at lowered home [0, 0, -20] mm (+4.1 cm reach): "
-            "20 pseudo-random +/-60 mm AP and ML perturbations at 200 mm/s without returning "
+            "20 randomized +/-60 mm AP and ML perturbations at 200 mm/s without returning "
             "to center between trials, using a truncated exponential foreperiod (0.5-3.5 s)."
         ),
         "seed": int(seed),
@@ -144,7 +144,7 @@ def preset_stationkeep_demo(seed: int = 0) -> dict:
             {
                 "name": "Stationkeep Wander",
                 "condition": "No-return 4-way AP+ML wander (-20 mm home)",
-                "order_mode": "unpredictable_pseudo",
+                "order_mode": "unpredictable_random",
                 "return_mode": "return_stationkeep",
                 "delay_mode": "random_exponential",
                 "delay_s": 0.5,
@@ -173,7 +173,45 @@ def preset_stationkeep_demo(seed: int = 0) -> dict:
     }
 
 
-def _normalize_builder_config(cfg: dict) -> dict:
+def _is_quiet_only_block(blk: dict, by_id: dict[str, dict]) -> bool:
+    """Return True if all positive-count trials in `blk` are quiet stance / 0 mm displacement."""
+    raw_counts = blk.get("counts") or {}
+    pairs: list[tuple[str, int]] = []
+    if isinstance(raw_counts, dict):
+        for k, v in raw_counts.items():
+            try:
+                cnt = int(v)
+            except (TypeError, ValueError):
+                cnt = 0
+            if cnt > 0:
+                pairs.append((str(k), cnt))
+    elif isinstance(raw_counts, list):
+        for item in raw_counts:
+            if isinstance(item, dict):
+                try:
+                    cnt = int(item.get("count", 0))
+                except (TypeError, ValueError):
+                    cnt = 0
+                if cnt > 0:
+                    pairs.append((str(item.get("type", "")), cnt))
+    if not pairs:
+        return False
+    for tid, _cnt in pairs:
+        tt = by_id.get(tid)
+        if tt is None:
+            return False
+        if str(tt.get("trial_kind") or "") == "quiet_stance":
+            continue
+        try:
+            if abs(float(tt.get("distance_mm", 0.0))) < 1e-6:
+                continue
+        except (TypeError, ValueError):
+            pass
+        return False
+    return True
+
+
+def _normalize_builder_config(cfg: dict, *, resolve_default_return_mode: bool = True) -> dict:
     """Normalize a builder config dict so all expected fields exist with clean types."""
     out = copy.deepcopy(cfg)
     out["name"] = str(out.get("name") or "experiment").strip() or "experiment"
@@ -198,17 +236,52 @@ def _normalize_builder_config(cfg: dict) -> dict:
 
     tts = out.get("trial_types")
     out["trial_types"] = list(tts) if isinstance(tts, list) else []
+    _, tt_by_id = protocol._index_trial_types(out["trial_types"])
+
+    raw_proto_rm = out.get("return_mode")
+    has_proto_rm = raw_proto_rm is not None and str(raw_proto_rm).strip() != ""
+    proto_rm = protocol.return_mode_name(raw_proto_rm) if has_proto_rm else "return_always"
+    proto_sk = out.get("stationkeep") if isinstance(out.get("stationkeep"), dict) else None
 
     blocks = out.get("blocks")
     norm_blocks: list[dict] = []
+    any_block_sk = False
     if isinstance(blocks, list):
         for blk in blocks:
             b = copy.deepcopy(blk)
-            rm = protocol.return_mode_name(b.get("return_mode", "return_always"))
-            b["return_mode"] = rm
-            if rm == "return_stationkeep":
-                b["stationkeep"] = protocol.normalize_stationkeep_cfg(b.get("stationkeep"))
             b.setdefault("order_mode", "predictable_blocked")
+            order_mode = str(b.get("order_mode") or "predictable_blocked")
+            is_randomized = order_mode in ("unpredictable_random", "unpredictable_pseudo")
+            is_blocked = order_mode == "predictable_blocked"
+            is_quiet_only = _is_quiet_only_block(b, tt_by_id)
+
+            raw_rm = b.get("return_mode")
+            raw_rm_str = str(raw_rm).strip().lower() if raw_rm is not None else ""
+            is_unset_or_default = (raw_rm is None) or (raw_rm_str in ("", "default"))
+
+            if is_unset_or_default:
+                if proto_rm == "return_stationkeep" and is_randomized and not is_quiet_only:
+                    rm = "return_stationkeep"
+                else:
+                    rm = "return_always"
+                if resolve_default_return_mode:
+                    b["return_mode"] = rm
+                else:
+                    b.pop("return_mode", None)
+            else:
+                rm = protocol.return_mode_name(raw_rm)
+                # Blocked and quiet-stance-only blocks always return home in the builder
+                if rm == "return_stationkeep" and (is_blocked or is_quiet_only):
+                    rm = "return_always"
+                b["return_mode"] = rm
+
+            if rm == "return_stationkeep":
+                any_block_sk = True
+                merged_sk = {**(proto_sk or {}), **(b.get("stationkeep") if isinstance(b.get("stationkeep"), dict) else {})}
+                b["stationkeep"] = protocol.normalize_stationkeep_cfg(merged_sk)
+            else:
+                b.pop("stationkeep", None)
+
             b.setdefault("delay_mode", "none")
             b.setdefault("delay_s", 0.5)
             b.setdefault("delay_min_s", 0.5)
@@ -220,6 +293,16 @@ def _normalize_builder_config(cfg: dict) -> dict:
             b.setdefault("counts", {})
             norm_blocks.append(b)
     out["blocks"] = norm_blocks
+
+    if has_proto_rm:
+        out["return_mode"] = proto_rm
+    elif any_block_sk:
+        out["return_mode"] = "return_stationkeep"
+    else:
+        out["return_mode"] = "return_always"
+    if proto_sk is not None:
+        out["stationkeep"] = protocol.normalize_stationkeep_cfg(proto_sk)
+
     return out
 
 
@@ -227,7 +310,7 @@ _PRESET_REGISTRY: list[dict] = [
     {
         "id": "quick_pilot",
         "label": "Quick Pilot (8 trials)",
-        "description": "8-trial pseudo-random +/-50 mm AP pilot at 150 mm/s",
+        "description": "8-trial randomized +/-50 mm AP pilot at 150 mm/s",
         "fn": protocol.preset_quick_pilot,
     },
     {
@@ -270,11 +353,13 @@ def get_preset_config(name: str, seed: int = 0) -> tuple[str, str, dict]:
     key = str(name or "").strip().lower()
     for p in _PRESET_REGISTRY:
         if key in (p["id"].lower(), p["label"].lower()):
-            return p["id"], p["label"], _normalize_builder_config(p["fn"](seed=int(seed)))
+            return p["id"], p["label"], _normalize_builder_config(
+                p["fn"](seed=int(seed)), resolve_default_return_mode=False
+            )
     # Also allow matching legacy protocol.PRESETS labels (e.g. from --preset CLI flag)
     for legacy_label, fn in protocol.PRESETS.items():
         if key == legacy_label.lower():
-            cfg = _normalize_builder_config(fn(seed=int(seed)))
+            cfg = _normalize_builder_config(fn(seed=int(seed)), resolve_default_return_mode=False)
             return cfg["name"], legacy_label, cfg
     valid = ", ".join(p["id"] for p in _PRESET_REGISTRY)
     raise ValueError(f"Unknown preset {name!r}. Available presets: {valid}")
