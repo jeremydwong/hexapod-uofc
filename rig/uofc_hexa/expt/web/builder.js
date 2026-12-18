@@ -482,14 +482,14 @@
       this.dpr = window.devicePixelRatio || 1;
       this._onResize = onResize;
       this._parent = canvasEl.parentElement;
-      this.syncSize();
+      this.syncSize(true);
       if (typeof ResizeObserver !== "undefined" && this._parent) {
-        this._ro = new ResizeObserver(() => this.syncSize());
+        this._ro = new ResizeObserver(() => this.syncSize(false));
         this._ro.observe(this._parent);
       }
     }
 
-    syncSize() {
+    syncSize(suppressCallback) {
       if (!this._parent) return;
       const rect = this._parent.getBoundingClientRect();
       const w = Math.max(1, Math.floor(rect.width));
@@ -503,7 +503,7 @@
         this.w = w;
         this.h = h;
         this.dpr = dpr;
-        if (this._onResize) this._onResize();
+        if (!suppressCallback && this._onResize) this._onResize();
       }
     }
 
@@ -581,16 +581,29 @@
       this.camera = new THREE.PerspectiveCamera(42, w / h, 0.05, 40);
       this.camera.up.set(0, 0, 1);
 
-      this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+      try {
+        this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+      } catch (err) {
+        console.error("WebGL init failed:", err);
+        const msg = document.createElement("div");
+        msg.style.cssText = "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#fca5a5;font-size:12px;padding:16px;text-align:center;";
+        msg.textContent = "3D WebGL viewport unavailable in this browser session (" + err.message + "). All protocol editing & kinematics still work.";
+        this.container.insertBefore(msg, this.container.firstChild);
+        return;
+      }
       this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
       this.renderer.setSize(w, h, false);
+      this.renderer.domElement.style.width = "100%";
+      this.renderer.domElement.style.height = "100%";
       this.container.insertBefore(this.renderer.domElement, this.container.firstChild);
 
-      this.controls = new THREE.OrbitControls(this.camera, this.renderer.domElement);
-      this.controls.enableDamping = false;
-      this.controls.minDistance = 0.7;
-      this.controls.maxDistance = 8.0;
-      this.controls.addEventListener("change", () => this.markDirty());
+      if (typeof THREE.OrbitControls !== "undefined") {
+        this.controls = new THREE.OrbitControls(this.camera, this.renderer.domElement);
+        this.controls.enableDamping = false;
+        this.controls.minDistance = 0.7;
+        this.controls.maxDistance = 8.0;
+        this.controls.addEventListener("change", () => this.markDirty());
+      }
 
       // Lights
       this.scene.add(new THREE.HemisphereLight(0xf1f5f9, 0x334155, 0.95));
@@ -1064,6 +1077,7 @@
     btnBuild: document.getElementById("btn-build"),
     inpSeed: document.getElementById("inp-seed"),
     btnRandSeed: document.getElementById("btn-rand-seed"),
+    validationBox: document.getElementById("validation-box"),
     buildErrorBox: document.getElementById("build-error-box"),
     metTrials: document.getElementById("met-trials"),
     metDuration: document.getElementById("met-duration"),
@@ -1412,6 +1426,201 @@
     updateStatusUI();
   }
 
+  function switchToTab(key) {
+    dom.tabBtns.forEach((b) => {
+      const active = b.dataset.tab === key;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    Object.entries(dom.panes).forEach(([k, pane]) => {
+      pane.classList.toggle("active", k === key);
+    });
+  }
+
+  function validateConfigAndHighlight() {
+    const c = state.config;
+    const issues = []; // { tab, severity: "error"|"warn", msg, el, ttIdx, blkIdx }
+
+    // Clear previous inline highlights
+    const allFields = [
+      dom.inpProtoName, dom.inpHomeSway, dom.inpHomeSurge, dom.inpHomeHeave,
+      dom.inpDefSpeed, dom.inpDefStable, dom.inpDefMaxwait, dom.inpDefRadius, dom.inpDefSd,
+      dom.inpTtLabel, dom.inpTtId, dom.kinDist, dom.kinSpeed,
+      dom.inpBlkName, dom.inpBlkUMin, dom.inpBlkUMax, dom.inpBlkEMin, dom.inpBlkEMax,
+      dom.inpBlkEMed, dom.inpBlkELam, dom.inpBlkNMin, dom.inpBlkNMax, dom.inpBlkNSd,
+      dom.inpBlkVoiceCustom, dom.blkCountsGrid,
+    ];
+    for (const el of allFields) {
+      if (el) el.classList.remove("field-invalid", "field-warn");
+    }
+
+    const markEl = (el, sev) => {
+      if (!el) return;
+      el.classList.add(sev === "error" ? "field-invalid" : "field-warn");
+    };
+
+    // --- Setup Tab ---
+    if (!String(c.name || "").trim()) {
+      issues.push({ tab: "setup", severity: "error", msg: "Setup: Protocol Name is empty", el: dom.inpProtoName });
+      markEl(dom.inpProtoName, "error");
+    }
+    if (!homeOk(c.home_xyz_mm)) {
+      issues.push({ tab: "setup", severity: "error", msg: "Setup: Home XYZ outside safe bounds (|X|,|Y| ≤ 50, Z ∈ −30..0 mm)", el: dom.inpHomeHeave });
+      markEl(dom.inpHomeSway, "error");
+      markEl(dom.inpHomeSurge, "error");
+      markEl(dom.inpHomeHeave, "error");
+    }
+    const defSpd = Number(c.defaults.peak_speed_mm_s);
+    if (!isFiniteNum(defSpd) || defSpd <= 0 || defSpd > MAX_SPEED_MM_S) {
+      issues.push({ tab: "setup", severity: "error", msg: "Setup: Default Peak Speed must be 1–" + MAX_SPEED_MM_S + " mm/s", el: dom.inpDefSpeed });
+      markEl(dom.inpDefSpeed, "error");
+    }
+    if (!(Number(c.defaults.cop_radius_mm) > 0)) {
+      issues.push({ tab: "setup", severity: "error", msg: "Setup: CoP Radius must be > 0 mm", el: dom.inpDefRadius });
+      markEl(dom.inpDefRadius, "error");
+    }
+    if (!(Number(c.defaults.cop_sd_mm) > 0)) {
+      issues.push({ tab: "setup", severity: "error", msg: "Setup: CoP SD must be > 0 mm", el: dom.inpDefSd });
+      markEl(dom.inpDefSd, "error");
+    }
+    if (!(Number(c.defaults.max_wait_s) > 0)) {
+      issues.push({ tab: "setup", severity: "error", msg: "Setup: Max Wait must be > 0 s", el: dom.inpDefMaxwait });
+      markEl(dom.inpDefMaxwait, "error");
+    }
+
+    // --- Trial Types Tab ---
+    if (!c.trial_types || c.trial_types.length === 0) {
+      issues.push({ tab: "types", severity: "error", msg: "Trial Types: Add at least 1 trial type" });
+    } else {
+      const lim = limitsForHome(c.home_xyz_mm[2]);
+      c.trial_types.forEach((tt, idx) => {
+        const isSel = idx === state.selectedTtIdx;
+        const nameLbl = tt.label || tt.id || ("Type #" + (idx + 1));
+        if (!String(tt.label || "").trim()) {
+          issues.push({ tab: "types", severity: "warn", msg: "Trial Type #" + (idx + 1) + ": Label is blank", el: dom.inpTtLabel, ttIdx: idx });
+          if (isSel) markEl(dom.inpTtLabel, "warn");
+        }
+        if (!String(tt.id || "").trim()) {
+          issues.push({ tab: "types", severity: "error", msg: "Trial Type #" + (idx + 1) + ": ID is required", el: dom.inpTtId, ttIdx: idx });
+          if (isSel) markEl(dom.inpTtId, "error");
+        }
+        const isQuiet = tt.trial_kind === "quiet_stance" || Math.abs(Number(tt.distance_mm) || 0) < 1e-6;
+        if (!isQuiet) {
+          const spd = Number(tt.peak_speed_mm_s);
+          if (!isFiniteNum(spd) || spd <= 0 || spd > MAX_SPEED_MM_S) {
+            issues.push({ tab: "types", severity: "error", msg: "Trial Type '" + nameLbl + "': Peak speed must be 1–" + MAX_SPEED_MM_S + " mm/s", el: dom.kinSpeed, ttIdx: idx });
+            if (isSel) markEl(dom.kinSpeed, "error");
+          } else {
+            const kin = computeSmoothstepKinematics(tt.distance_mm, spd);
+            if (kin.peakAccelG > MAX_ACCEL_G + 1e-4) {
+              issues.push({ tab: "types", severity: "warn", msg: "Trial Type '" + nameLbl + "': Peak accel " + kin.peakAccelG.toFixed(2) + " g exceeds 0.66 g limit", el: dom.kinSpeed, ttIdx: idx });
+              if (isSel) markEl(dom.kinSpeed, "warn");
+            }
+          }
+          const targetSw = c.home_xyz_mm[0] + (tt.axis === "sway" ? Number(tt.distance_mm) : 0);
+          const targetSu = c.home_xyz_mm[1] + (tt.axis === "surge" ? Number(tt.distance_mm) : 0);
+          if (!inKite(targetSw, targetSu, lim)) {
+            issues.push({ tab: "types", severity: "error", msg: "Trial Type '" + nameLbl + "': Target exceeds workspace reach from Home", el: dom.kinDist, ttIdx: idx });
+            if (isSel) markEl(dom.kinDist, "error");
+          }
+        }
+      });
+    }
+
+    // --- Blocks Tab ---
+    if (!c.blocks || c.blocks.length === 0) {
+      issues.push({ tab: "blocks", severity: "error", msg: "Blocks: Add at least 1 block" });
+    } else {
+      c.blocks.forEach((blk, idx) => {
+        const isSel = idx === state.selectedBlkIdx;
+        const bName = (blk.name || "").trim() || ("Block #" + (idx + 1));
+        if (!String(blk.name || "").trim()) {
+          issues.push({ tab: "blocks", severity: "warn", msg: "Block #" + (idx + 1) + ": Name is blank", el: dom.inpBlkName, blkIdx: idx });
+          if (isSel) markEl(dom.inpBlkName, "warn");
+        }
+        if (blockTrialTotal(blk) <= 0) {
+          issues.push({ tab: "blocks", severity: "error", msg: "Block '" + bName + "': Set at least 1 trial repetition", el: dom.blkCountsGrid, blkIdx: idx });
+          if (isSel) markEl(dom.blkCountsGrid, "error");
+        }
+        const dm = blk.delay_mode || "none";
+        if (dm === "random_uniform" && Number(blk.delay_min_s) > Number(blk.delay_max_s)) {
+          issues.push({ tab: "blocks", severity: "error", msg: "Block '" + bName + "': Delay Min > Max", el: dom.inpBlkUMax, blkIdx: idx });
+          if (isSel) { markEl(dom.inpBlkUMin, "error"); markEl(dom.inpBlkUMax, "error"); }
+        } else if (dm === "random_exponential") {
+          const lo = Number(blk.delay_min_s), hi = Number(blk.delay_max_s);
+          if (!(hi > lo)) {
+            issues.push({ tab: "blocks", severity: "error", msg: "Block '" + bName + "': Exp Delay Max must exceed Min", el: dom.inpBlkEMax, blkIdx: idx });
+            if (isSel) markEl(dom.inpBlkEMax, "error");
+          }
+        } else if (dm === "random_normal") {
+          const lo = Number(blk.delay_min_s), hi = Number(blk.delay_max_s);
+          if (!(hi > lo) || !(Number(blk.delay_sd_s) > 0)) {
+            issues.push({ tab: "blocks", severity: "error", msg: "Block '" + bName + "': Normal Delay requires Max > Min and SD > 0", el: dom.inpBlkNSd, blkIdx: idx });
+            if (isSel) markEl(dom.inpBlkNSd, "error");
+          }
+        }
+        if (isSel && dom.selBlkVoice.value === "custom" && !String(blk.voice_cue || "").trim()) {
+          issues.push({ tab: "blocks", severity: "warn", msg: "Block '" + bName + "': Enter custom spoken voice phrase", el: dom.inpBlkVoiceCustom, blkIdx: idx });
+          markEl(dom.inpBlkVoiceCustom, "warn");
+        }
+      });
+    }
+
+    // Update tab '!' badges
+    const tabSev = { setup: null, types: null, blocks: null };
+    for (const iss of issues) {
+      if (tabSev[iss.tab] !== "error") tabSev[iss.tab] = iss.severity;
+    }
+    dom.tabBtns.forEach((btn) => {
+      const s = tabSev[btn.dataset.tab];
+      btn.classList.toggle("has-err", s === "error");
+      btn.classList.toggle("has-warn", s === "warn");
+    });
+
+    // Update checklist banner above Build button
+    const box = dom.validationBox;
+    if (!box) return issues;
+    if (issues.length === 0) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+    } else {
+      const hasErr = issues.some((i) => i.severity === "error");
+      box.classList.remove("hidden");
+      box.classList.toggle("has-errors", hasErr);
+      box.innerHTML = "";
+      const hdr = document.createElement("div");
+      hdr.className = "val-hdr";
+      hdr.textContent = (hasErr ? "Fields needing attention (" : "Heads up (") + issues.length + ") — click to jump:";
+      box.appendChild(hdr);
+      issues.slice(0, 4).forEach((iss) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "val-item";
+        btn.textContent = (iss.severity === "error" ? "• " : "△ ") + iss.msg;
+        btn.addEventListener("click", () => {
+          switchToTab(iss.tab);
+          if (iss.ttIdx != null && iss.ttIdx !== state.selectedTtIdx) {
+            state.selectedTtIdx = iss.ttIdx;
+            renderTrialTypesList();
+            syncSelectedTrialTypeUI();
+            syncKinematicsFromSelectedTT(true);
+          }
+          if (iss.blkIdx != null && iss.blkIdx !== state.selectedBlkIdx) {
+            state.selectedBlkIdx = iss.blkIdx;
+            renderBlocksList();
+            syncSelectedBlockUI();
+          }
+          if (iss.el && typeof iss.el.focus === "function") {
+            iss.el.focus();
+            if (typeof iss.el.scrollIntoView === "function") iss.el.scrollIntoView({ block: "nearest" });
+          }
+        });
+        box.appendChild(btn);
+      });
+    }
+    return issues;
+  }
+
   function updateStatusUI() {
     const pill = dom.statusPill;
     pill.classList.remove("status-valid", "status-edited", "status-error");
@@ -1435,6 +1644,7 @@
     }
 
     dom.tlStalePill.classList.toggle("hidden", !(state.builtTimeline && state.timelineStale));
+    validateConfigAndHighlight();
   }
 
   function showToast(msg, isError) {
@@ -3024,17 +3234,7 @@
 
     // Editor Tabs
     dom.tabBtns.forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.dataset.tab;
-        dom.tabBtns.forEach((b) => {
-          const active = b.dataset.tab === key;
-          b.classList.toggle("active", active);
-          b.setAttribute("aria-selected", active ? "true" : "false");
-        });
-        Object.entries(dom.panes).forEach(([k, pane]) => {
-          pane.classList.toggle("active", k === key);
-        });
-      });
+      btn.addEventListener("click", () => switchToTab(btn.dataset.tab));
     });
 
     // Setup Tab bindings
@@ -3837,6 +4037,8 @@
   // ==================== Boot ====================
 
   bindEvents();
+  drawTimelineCanvas();
+  scheduleKinRedraw();
   initFromBackend();
   scheduleFrame();
 })();
