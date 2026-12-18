@@ -3411,7 +3411,21 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("protocol", nargs="?", help="optional protocol JSON to open on launch")
     parser.add_argument("--preset", help="optional starter preset name to load on launch")
+    parser.add_argument("--ui", choices=("web", "tk"), default="web", help="builder UI backend (default: web)")
+    parser.add_argument("--port", type=int, default=7075, help="HTTP port for web UI (default: 7075)")
+    parser.add_argument("--no-browser", action="store_true", help="do not auto-open browser window (web UI)")
     args = parser.parse_args(argv)
+
+    if args.ui == "web":
+        from uofc_hexa.expt import web_builder
+
+        web_builder.run_web_builder(
+            protocol_path=args.protocol,
+            port=args.port,
+            open_browser=not args.no_browser,
+            preset_name=args.preset,
+        )
+        return
 
     _enable_windows_dpi_awareness()
 
