@@ -1398,18 +1398,33 @@ def run_web_builder(
         srv.close()
 
 
-if __name__ == "__main__":
+def cli_main(argv: list[str] | None = None) -> None:
+    """Fast CLI entry point for `hexapod-expt-builder` (skips importing Tkinter/Matplotlib for web UI)."""
     import argparse
 
     parser = argparse.ArgumentParser(description="Launch the 3D HTML Hexapod Experiment Builder.")
     parser.add_argument("protocol", nargs="?", help="optional protocol JSON to open on launch")
     parser.add_argument("--preset", help="optional starter preset name to load on launch")
+    parser.add_argument("--ui", choices=("web", "tk"), default="web", help="builder UI backend (default: web)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"HTTP port (default {DEFAULT_PORT})")
     parser.add_argument("--no-browser", action="store_true", help="do not auto-launch browser window")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.ui == "tk":
+        from uofc_hexa.expt import builder as tk_builder
+        tk_args = ["--ui", "tk"]
+        if args.protocol:
+            tk_args.insert(0, args.protocol)
+        if args.preset:
+            tk_args += ["--preset", args.preset]
+        tk_builder.main(tk_args)
+        return
     run_web_builder(
         protocol_path=args.protocol,
         port=args.port,
         open_browser=not args.no_browser,
         preset_name=args.preset,
     )
+
+
+if __name__ == "__main__":
+    cli_main()

@@ -331,7 +331,7 @@
     const T = enforceMinMove ? Math.max(MIN_MOVE_S, rawT) : Math.max(0.05, rawT);
     const tReact = 0.120; // 120 ms reactive neural delay
     const tauCop = 0.050; // 50 ms torque rise time
-    const dt = 0.002;
+    const dt = 0.004; // 250 Hz RK4 (<0.05 mm accuracy, 2x faster than 500 Hz)
     const tEnd = Math.min(T + 0.32, 3.0);
 
     let x = 0.0; // CoM position relative to quiet-standing feet origin (m), fall is negative
@@ -380,9 +380,15 @@
     return minMos;
   }
 
+  const _bioCache = new Map();
+
   function evaluateBiomechanics(axis, distSignedMm, peakSpeedMmS, legLengthCm, bodyMassKg) {
     const L_m = clamp(Number(legLengthCm) || 90, 50, 130) / 100.0;
     const M_kg = clamp(Number(bodyMassKg) || 75, 30, 180);
+    const cacheKey = `${axis}|${Number(distSignedMm) || 0}|${Number(peakSpeedMmS) || 0}|${L_m.toFixed(4)}|${M_kg.toFixed(2)}`;
+    const cached = _bioCache.get(cacheKey);
+    if (cached) return cached;
+
     const lEff = 1.24 * L_m; // Hof et al. (2005) effective pendulum length
     const omega0 = Math.sqrt(GRAVITY / lEff);
     const kin = computeSmoothstepKinematics(distSignedMm, peakSpeedMmS);
@@ -391,7 +397,7 @@
     const shearN = M_kg * kin.peakAccelMS2;
 
     if (D_m <= 1e-6) {
-      return {
+      const res0 = {
         kin,
         mosMm: bosInfo.bosM * 1000.0,
         vStepMmS: null,
@@ -402,6 +408,8 @@
         omega0,
         bosMm: bosInfo.bosM * 1000.0,
       };
+      _bioCache.set(cacheKey, res0);
+      return res0;
     }
 
     const mosM = simulateLIPMMinMoS(D_m, kin.effSpeedMmS / 1000.0, bosInfo.bosM, omega0, true);
@@ -418,7 +426,7 @@
     const mosAtMax = simulateLIPMMinMoS(D_m, vMaxAtMinT / 1000.0, bosInfo.bosM, omega0, true);
     if (mosAtMax <= 0.0) {
       vHi = Math.max(vLo + 1.0, vMaxAtMinT);
-      for (let it = 0; it < 20; it++) {
+      for (let it = 0; it < 14; it++) {
         const vm = 0.5 * (vLo + vHi);
         const m = simulateLIPMMinMoS(D_m, vm / 1000.0, bosInfo.bosM, omega0, true);
         if (m > 0.0) vLo = vm;
@@ -431,7 +439,7 @@
       // Unconstrained LIPM theoretical threshold (faster than 200 ms min move)
       const mosHigh = simulateLIPMMinMoS(D_m, vHi / 1000.0, bosInfo.bosM, omega0, false);
       if (mosHigh <= 0.0) {
-        for (let it = 0; it < 20; it++) {
+        for (let it = 0; it < 14; it++) {
           const vm = 0.5 * (vLo + vHi);
           const m = simulateLIPMMinMoS(D_m, vm / 1000.0, bosInfo.bosM, omega0, false);
           if (m > 0.0) vLo = vm;
@@ -447,7 +455,7 @@
     if (mosMm < 0) status = "likely";
     else if (mosMm < 15) status = "warn";
 
-    return {
+    const result = {
       kin,
       mosMm,
       vStepMmS,
@@ -458,6 +466,9 @@
       omega0,
       bosMm: bosInfo.bosM * 1000.0,
     };
+    if (_bioCache.size >= 128) _bioCache.clear();
+    _bioCache.set(cacheKey, result);
+    return result;
   }
 
   // ==================== HiDPI 2D Canvas Helper ====================
@@ -535,8 +546,15 @@
       this._v1 = new THREE.Vector3();
       this._mT = new THREE.Matrix4();
       this._curPose = [0, 0, 0];
+      this._dirty = true;
+      this._onDirty = null;
 
       this.init(this.G);
+    }
+
+    markDirty() {
+      this._dirty = true;
+      if (this._onDirty) this._onDirty();
     }
 
     init(geomScene) {
@@ -546,9 +564,11 @@
       }
       const G = this.G;
 
-      // Clear previous renderer if re-initializing
-      if (this.renderer && this.renderer.domElement && this.renderer.domElement.parentElement === this.container) {
-        this.container.removeChild(this.renderer.domElement);
+      // Avoid leaking a second WebGL context when /api/init returns matching scene geometry
+      if (this.ready && this.renderer) {
+        this.setPose(this._curPose[0], this._curPose[1], this._curPose[2]);
+        this.markDirty();
+        return;
       }
 
       const rect = this.container.getBoundingClientRect();
@@ -562,15 +582,15 @@
       this.camera.up.set(0, 0, 1);
 
       this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
       this.renderer.setSize(w, h, false);
       this.container.insertBefore(this.renderer.domElement, this.container.firstChild);
 
       this.controls = new THREE.OrbitControls(this.camera, this.renderer.domElement);
-      this.controls.enableDamping = true;
-      this.controls.dampingFactor = 0.08;
+      this.controls.enableDamping = false;
       this.controls.minDistance = 0.7;
       this.controls.maxDistance = 8.0;
+      this.controls.addEventListener("change", () => this.markDirty());
 
       // Lights
       this.scene.add(new THREE.HemisphereLight(0xf1f5f9, 0x334155, 0.95));
@@ -701,6 +721,7 @@
         this.controls.target.set(G.cam_target[0], G.cam_target[1], G.cam_target[2]);
       }
       this.controls.update();
+      this.markDirty();
     }
 
     resize() {
@@ -710,8 +731,9 @@
       const h = Math.max(10, Math.floor(rect.height));
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
       this.renderer.setSize(w, h, false);
+      this.markDirty();
     }
 
     setPose(swayMm, surgeMm, heaveMm) {
@@ -736,6 +758,7 @@
         leg.scale.set(1, 1, L);
         leg.lookAt(this._v1);
       }
+      this.markDirty();
     }
 
     _clearGroup(grp) {
@@ -832,18 +855,23 @@
       const kiteLine = new THREE.LineLoop(kiteGeo, new THREE.LineBasicMaterial({ color: 0xfacc15 }));
       this.kiteGroup.add(kiteLine);
       this.kiteGroup.visible = this.showKite;
+      this.markDirty();
     }
 
     updateWalkOverlay(steps, homeXyzMm, activeTrialIdx) {
       if (!this.ready) return;
       this._clearGroup(this.walkGroup);
       this.activeSegMesh = null;
-      if (!Array.isArray(steps) || steps.length === 0) return;
+      if (!Array.isArray(steps) || steps.length === 0) {
+        this.markDirty();
+        return;
+      }
 
       const hx = (Number(homeXyzMm[0]) || 0) / 1000.0;
       const hy = (Number(homeXyzMm[1]) || 0) / 1000.0;
       const hzMm = Number(homeXyzMm[2]) || 0;
       const zWalk = this.G.top_z0 + hzMm / 1000.0 + this.G.plate_t + 0.019;
+      this._walkMeta = { steps, hx, hy, zWalk };
 
       // Group line segments by block color
       const byBlock = new Map();
@@ -863,15 +891,6 @@
         if (s.boundaryForced) {
           forcedCoords.push([x0, y0]);
         }
-
-        // Highlight active trial segment if scrubbing
-        if (activeTrialIdx === i) {
-          const pts = [new THREE.Vector3(x0, y0, zWalk + 0.005), new THREE.Vector3(x1, y1, zWalk + 0.005)];
-          const hiGeo = new THREE.BufferGeometry().setFromPoints(pts);
-          const hiMat = new THREE.LineBasicMaterial({ color: 0xffffff });
-          this.activeSegMesh = new THREE.Line(hiGeo, hiMat);
-          this.walkGroup.add(this.activeSegMesh);
-        }
       }
 
       for (const [bi, pts] of byBlock.entries()) {
@@ -880,6 +899,13 @@
         const segMat = new THREE.LineBasicMaterial({ color: colHex });
         this.walkGroup.add(new THREE.LineSegments(segGeo, segMat));
       }
+
+      // Reusable 2-vertex highlight line for scrubbing (updated in-place without rebuilding geometry!)
+      const hiGeo = new THREE.BufferGeometry();
+      hiGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6), 3));
+      this.activeSegMesh = new THREE.Line(hiGeo, new THREE.LineBasicMaterial({ color: 0xffffff }));
+      this.activeSegMesh.visible = false;
+      this.walkGroup.add(this.activeSegMesh);
 
       // Red '✕' markers on boundary-forced steps
       if (forcedCoords.length > 0) {
@@ -899,11 +925,32 @@
       }
 
       this.walkGroup.visible = this.showWalk;
+      this.setActiveWalkTrial(activeTrialIdx);
+      this.markDirty();
+    }
+
+    setActiveWalkTrial(activeTrialIdx) {
+      if (!this.activeSegMesh || !this._walkMeta) return;
+      const { steps, hx, hy, zWalk } = this._walkMeta;
+      if (activeTrialIdx == null || activeTrialIdx < 0 || activeTrialIdx >= steps.length) {
+        if (this.activeSegMesh.visible) {
+          this.activeSegMesh.visible = false;
+          this.markDirty();
+        }
+        return;
+      }
+      const s = steps[activeTrialIdx];
+      const attr = this.activeSegMesh.geometry.getAttribute("position");
+      attr.setXYZ(0, hx + s.start[0] / 1000.0, hy + s.start[1] / 1000.0, zWalk + 0.005);
+      attr.setXYZ(1, hx + s.end[0] / 1000.0, hy + s.end[1] / 1000.0, zWalk + 0.005);
+      attr.needsUpdate = true;
+      this.activeSegMesh.visible = true;
+      this.markDirty();
     }
 
     render() {
-      if (!this.ready) return;
-      if (this.controls) this.controls.update();
+      if (!this.ready || !this._dirty) return;
+      this._dirty = false;
       this.renderer.render(this.scene, this.camera);
     }
   }
@@ -1144,10 +1191,19 @@
   // ==================== Instantiate Visualizers ====================
 
   const scene3d = new BuilderScene3D(dom.sceneWrap);
+  let _kinRedrawPending = false;
+  function scheduleKinRedraw() {
+    if (_kinRedrawPending) return;
+    _kinRedrawPending = true;
+    requestAnimationFrame(() => {
+      _kinRedrawPending = false;
+      drawKinematicsPlots();
+    });
+  }
   const kinSurfaces = {
-    pos: new HiDPICanvas(dom.cvKinPos, () => drawKinematicsPlots()),
-    vel: new HiDPICanvas(dom.cvKinVel, () => drawKinematicsPlots()),
-    acc: new HiDPICanvas(dom.cvKinAcc, () => drawKinematicsPlots()),
+    pos: new HiDPICanvas(dom.cvKinPos, scheduleKinRedraw),
+    vel: new HiDPICanvas(dom.cvKinVel, scheduleKinRedraw),
+    acc: new HiDPICanvas(dom.cvKinAcc, scheduleKinRedraw),
   };
   const tlSurface = new HiDPICanvas(dom.cvTimeline, () => drawTimelineCanvas());
 
@@ -2355,10 +2411,10 @@
 
     updateSceneHud(ev.xyz, infoStr, margin);
 
-    // Highlight active segment in 3D walk overlay only when trial index changes
+    // Highlight active segment in 3D walk overlay only when trial index changes (in-place update!)
     if (ev.seg.trialIdx !== state.activeScrubTrialIdx) {
       state.activeScrubTrialIdx = ev.seg.trialIdx;
-      scene3d.updateWalkOverlay(state.builtWalkSteps, tl.home_xyz_mm, state.activeScrubTrialIdx);
+      scene3d.setActiveWalkTrial(state.activeScrubTrialIdx);
     }
 
     // Update kinematics scrub cursor if inside a movetgt matching selected TT
@@ -2670,14 +2726,14 @@
     return { ok: resp.ok, status: resp.status, data };
   }
 
-  function populatePresetsDropdown(presetsList) {
+  function populatePresetsDropdown(presetsList, protocolsList) {
     dom.selPreset.innerHTML = "";
-    const items = [];
+    const presets = [];
     if (Array.isArray(presetsList)) {
       for (const p of presetsList) {
-        if (typeof p === "string") items.push({ value: p, label: p, description: "" });
+        if (typeof p === "string") presets.push({ value: p, label: p, description: "" });
         else if (p && typeof p === "object") {
-          items.push({
+          presets.push({
             value: p.id || p.name || p.key || p.label,
             label: p.label || p.title || p.name || p.id,
             description: p.description || "",
@@ -2686,25 +2742,46 @@
       }
     } else if (presetsList && typeof presetsList === "object") {
       for (const [k, v] of Object.entries(presetsList)) {
-        items.push({ value: k, label: typeof v === "string" ? v : k, description: "" });
+        presets.push({ value: k, label: typeof v === "string" ? v : k, description: "" });
       }
     }
-    if (items.length === 0) {
-      items.push(
+    if (presets.length === 0) {
+      presets.push(
         { value: "quick_pilot", label: "Quick Pilot", description: "" },
         { value: "predictability_2x2", label: "Predictability 2×2", description: "" },
         { value: "demo_surge", label: "Demo Surge", description: "" },
         { value: "stationkeep_demo", label: "Stationkeep Demo (−20 mm)", description: "" }
       );
     }
-    state.presets = items;
-    for (const it of items) {
+    state.presets = presets;
+    state.protocols = Array.isArray(protocolsList) ? protocolsList : (state.protocols || []);
+
+    // Group 1: Existing saved protocol JSON files from Documents/hexapod & experiments/
+    if (state.protocols.length > 0) {
+      const grpSaved = document.createElement("optgroup");
+      grpSaved.label = "Saved Protocols (1-click load)";
+      for (const pr of state.protocols) {
+        if (!pr || !pr.path) continue;
+        const opt = document.createElement("option");
+        opt.value = "file:" + pr.path;
+        opt.textContent = pr.label || pr.filename || pr.name || pr.path;
+        opt.title = pr.path;
+        grpSaved.appendChild(opt);
+      }
+      if (grpSaved.children.length > 0) dom.selPreset.appendChild(grpSaved);
+    }
+
+    // Group 2: Built-in starter presets
+    const grpPresets = document.createElement("optgroup");
+    grpPresets.label = "Starter Presets";
+    for (const it of presets) {
       const opt = document.createElement("option");
-      opt.value = it.value;
+      opt.value = "preset:" + it.value;
       opt.textContent = it.label;
       if (it.description) opt.title = it.description;
-      dom.selPreset.appendChild(opt);
+      grpPresets.appendChild(opt);
     }
+    dom.selPreset.appendChild(grpPresets);
   }
 
   async function initFromBackend() {
@@ -2720,30 +2797,37 @@
           scene3d.init(sceneGeom);
         }
       }
-      populatePresetsDropdown(d.presets);
+      populatePresetsDropdown(d.presets, d.protocols);
       state.defaultDir = d.default_dir || "";
 
       if (d.initial_path) {
         state.activePath = d.initial_path;
         dom.activeFileLabel.textContent = d.initial_path.split(/[\\/]/).pop();
         dom.activeFileLabel.title = d.initial_path;
+        dom.selPreset.value = "file:" + d.initial_path;
       }
 
       if (d.initial_config) {
         state.config = normalizeConfig(d.initial_config);
         syncAllUIFromConfig();
-        // Match preset dropdown if name matches
-        const matched = state.presets.find((p) =>
-          p.value.toLowerCase() === state.config.name.toLowerCase() ||
-          p.label.toLowerCase().includes(state.config.name.toLowerCase())
-        );
-        if (matched) dom.selPreset.value = matched.value;
+        if (!d.initial_path) {
+          const matched = state.presets.find((p) =>
+            p.value.toLowerCase() === state.config.name.toLowerCase() ||
+            p.label.toLowerCase().includes(state.config.name.toLowerCase())
+          );
+          if (matched) dom.selPreset.value = "preset:" + matched.value;
+          dom.activeFileLabel.textContent = "Preset: " + (matched ? matched.label : state.config.name);
+          dom.activeFileLabel.title = "Starter preset (unsaved)";
+        }
       }
 
-      // Start unbuilt so user sees the clean "Click Build" scrubber prompt unless backend pre-built
-      setTimelineEnabled(false);
-      state.buildStatus = "edited";
-      updateStatusUI();
+      if (d.initial_spec && d.initial_timeline) {
+        applyBuildResult(d.initial_spec, d.initial_timeline, null);
+      } else {
+        setTimelineEnabled(false);
+        state.buildStatus = "edited";
+        updateStatusUI();
+      }
     } catch (err) {
       state.buildStatus = "error";
       state.buildError = "Could not connect to builder backend: " + err.message;
@@ -2751,18 +2835,69 @@
     }
   }
 
-  async function loadSelectedPreset() {
-    const name = dom.selPreset.value;
-    if (!name) return;
+  async function openProtocolByPath(pathStr) {
     try {
+      dom.btnLoadPreset.disabled = true;
+      dom.btnOpen.disabled = true;
+      const res = await apiJson("/api/open", "POST", pathStr ? { path: pathStr } : {});
+      const d = res.data || {};
+      if (d.cancelled) return;
+      if (!d.ok) {
+        if (d.error) showToast(d.error, true);
+        return;
+      }
+      state.config = normalizeConfig(d.config);
+      state.activePath = d.path || null;
+      if (Array.isArray(d.protocols)) {
+        populatePresetsDropdown(state.presets, d.protocols);
+      }
+      if (state.activePath) {
+        dom.activeFileLabel.textContent = state.activePath.split(/[\\/]/).pop();
+        dom.activeFileLabel.title = state.activePath;
+        dom.selPreset.value = "file:" + state.activePath;
+      }
+      state.selectedTtIdx = 0;
+      state.selectedBlkIdx = 0;
+      syncAllUIFromConfig();
+
+      if (d.spec && d.timeline) {
+        applyBuildResult(d.spec, d.timeline, d.stationkeep_stats || null);
+      } else {
+        state.builtSpec = null;
+        state.builtTimeline = null;
+        state.builtWalkSteps = [];
+        state.builtStats = null;
+        scene3d.updateWalkOverlay([], state.config.home_xyz_mm, -1);
+        setTimelineEnabled(false);
+        markEdited();
+      }
+      showToast("Loaded " + (state.activePath ? state.activePath.split(/[\\/]/).pop() : "protocol") + " — timeline ready to scrub!", false);
+    } catch (err) {
+      showToast("Open failed: " + err.message, true);
+    } finally {
+      dom.btnLoadPreset.disabled = false;
+      dom.btnOpen.disabled = false;
+    }
+  }
+
+  async function loadSelectedPreset() {
+    const raw = dom.selPreset.value;
+    if (!raw) return;
+    if (raw.startsWith("file:")) {
+      await openProtocolByPath(raw.slice(5));
+      return;
+    }
+    const name = raw.startsWith("preset:") ? raw.slice(7) : raw;
+    try {
+      dom.btnLoadPreset.disabled = true;
       const res = await apiJson("/api/preset", "POST", { name });
       if (!res.data || !res.data.ok) {
         throw new Error((res.data && res.data.error) || "Failed to load preset");
       }
       state.config = normalizeConfig(res.data.config);
       state.activePath = null;
-      dom.activeFileLabel.textContent = "Unsaved (" + state.config.name + ")";
-      dom.activeFileLabel.title = "Unsaved protocol";
+      dom.activeFileLabel.textContent = "Preset: " + (res.data.label || state.config.name);
+      dom.activeFileLabel.title = "Starter preset (unsaved)";
       state.builtSpec = null;
       state.builtTimeline = null;
       state.builtWalkSteps = [];
@@ -2776,48 +2911,19 @@
       state.buildStatus = "edited";
       state.buildError = "";
       updateStatusUI();
-      showToast("Loaded preset: " + (res.data.label || res.data.name || name), false);
+      showToast("Loaded preset: " + (res.data.label || res.data.name || name) + " — click ▶ Build Experiment", false);
     } catch (err) {
       state.buildStatus = "error";
       state.buildError = err.message;
       updateStatusUI();
+      showToast("Preset load failed: " + err.message, true);
+    } finally {
+      dom.btnLoadPreset.disabled = false;
     }
   }
 
   async function openProtocolFile() {
-    try {
-      dom.btnOpen.disabled = true;
-      const res = await apiJson("/api/open", "POST", {});
-      const d = res.data || {};
-      if (d.cancelled) return;
-      if (!d.ok) {
-        if (d.error) showToast(d.error, true);
-        return;
-      }
-      state.config = normalizeConfig(d.config);
-      state.activePath = d.path || null;
-      if (state.activePath) {
-        dom.activeFileLabel.textContent = state.activePath.split(/[\\/]/).pop();
-        dom.activeFileLabel.title = state.activePath;
-      }
-      state.selectedTtIdx = 0;
-      state.selectedBlkIdx = 0;
-      syncAllUIFromConfig();
-
-      if (d.spec && d.timeline) {
-        applyBuildResult(d.spec, d.timeline, d.stationkeep_stats || null);
-      } else {
-        state.builtSpec = null;
-        state.builtTimeline = null;
-        setTimelineEnabled(false);
-        markEdited();
-      }
-      showToast("Opened " + (state.activePath ? state.activePath.split(/[\\/]/).pop() : "protocol"), false);
-    } catch (err) {
-      showToast("Open failed: " + err.message, true);
-    } finally {
-      dom.btnOpen.disabled = false;
-    }
+    await openProtocolByPath("");
   }
 
   function applyBuildResult(spec, rawTimeline, stationkeepStats) {
@@ -2883,11 +2989,15 @@
       if (!res.ok || !d.ok) {
         throw new Error(d.error || "Save failed");
       }
+      if (Array.isArray(d.protocols)) {
+        populatePresetsDropdown(state.presets, d.protocols);
+      }
       const paths = Array.isArray(d.paths) ? d.paths : (d.path ? [d.path] : []);
       if (!perBlock && paths.length > 0) {
         state.activePath = paths[0];
         dom.activeFileLabel.textContent = paths[0].split(/[\\/]/).pop();
         dom.activeFileLabel.title = paths[0];
+        dom.selPreset.value = "file:" + paths[0];
       }
       const msg = perBlock
         ? ("Exported " + paths.length + " block file" + (paths.length === 1 ? "" : "s"))
@@ -2907,6 +3017,7 @@
 
   function bindEvents() {
     // Topbar
+    dom.selPreset.addEventListener("change", loadSelectedPreset);
     dom.btnLoadPreset.addEventListener("click", loadSelectedPreset);
     dom.btnOpen.addEventListener("click", openProtocolFile);
     dom.btnInspect.addEventListener("click", openInspectModal);
@@ -3439,16 +3550,19 @@
       scene3d.showReach = !scene3d.showReach;
       if (scene3d.reachGroup) scene3d.reachGroup.visible = scene3d.showReach;
       dom.btnOvReach.classList.toggle("active", scene3d.showReach);
+      scene3d.markDirty();
     });
     dom.btnOvKite.addEventListener("click", () => {
       scene3d.showKite = !scene3d.showKite;
       if (scene3d.kiteGroup) scene3d.kiteGroup.visible = scene3d.showKite;
       dom.btnOvKite.classList.toggle("active", scene3d.showKite);
+      scene3d.markDirty();
     });
     dom.btnOvWalk.addEventListener("click", () => {
       scene3d.showWalk = !scene3d.showWalk;
       if (scene3d.walkGroup) scene3d.walkGroup.visible = scene3d.showWalk;
       dom.btnOvWalk.classList.toggle("active", scene3d.showWalk);
+      scene3d.markDirty();
     });
 
     const camBtns = [
@@ -3534,6 +3648,7 @@
       state.playing = !state.playing;
       state.lastFrameMs = performance.now();
       updatePlayBtn();
+      if (state.playing) scheduleFrame();
     });
 
     dom.btnTlPrev.addEventListener("click", () => {
@@ -3686,10 +3801,19 @@
     });
   }
 
-  // ==================== 60 fps Main Animation Loop ====================
+  // ==================== On-Demand Animation Loop (0% CPU when idle!) ====================
+
+  let _rafId = 0;
+
+  function scheduleFrame() {
+    if (_rafId) return;
+    _rafId = requestAnimationFrame(tick);
+  }
+
+  scene3d._onDirty = scheduleFrame;
 
   function tick(nowMs) {
-    requestAnimationFrame(tick);
+    _rafId = 0;
     if (state.playing && state.builtTimeline) {
       const dt = Math.min(0.1, Math.max(0, (nowMs - state.lastFrameMs) / 1000.0));
       state.lastFrameMs = nowMs;
@@ -3705,11 +3829,14 @@
       state.lastFrameMs = nowMs;
     }
     scene3d.render();
+    if (state.playing || scene3d._dirty) {
+      scheduleFrame();
+    }
   }
 
   // ==================== Boot ====================
 
   bindEvents();
   initFromBackend();
-  requestAnimationFrame(tick);
+  scheduleFrame();
 })();
