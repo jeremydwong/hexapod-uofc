@@ -16,7 +16,7 @@ function build_expt_rt()
 %     CAL_C1, CAL_C2, CAL_ORIGIN_MM, CAL_DZ_MM, CAL_TARE_SEQ --> cop_from_plates
 %     CAL_MIN_FZ_N, CAL_NOISE_FLOOR_N --> fsm_expt
 %     Digital Clock --t--> host_rx, fsm_expt, pack_state
-%     fsm_expt (state, events) --> sync_ttl --> IO324 Analog output (DAC 1: run gate 0/5 V, DAC 2: 50 ms onset pulse)
+%     fsm_expt (state, events) + host_rx (hold_gate) --> sync_ttl --> IO324 Analog output (DAC 1: run gate 0/5 V, DAC 2: 50 ms onset pulse)
 %     fsm_expt + host_rx echo + zeroed/raw volts + sync_ttl --> pack_state --360 bytes--> UDP Send (net.host_ip:net.state_port)
 %   Logged to the target's file log: raw and zeroed volts, CoP, Fz, setpoint, state, trial, events, start, host_ok,
 %   sync_gate_v, sync_pulse_v.
@@ -159,6 +159,7 @@ end
 % --- Hardware TTL sync outputs: sync_ttl -> IO324 Analog output (0 V / +5 V) ---
 add_line(mdl, 'fsm_expt/2', 'sync_ttl/1', 'autorouting', 'on');   % state
 add_line(mdl, 'fsm_expt/8', 'sync_ttl/2', 'autorouting', 'on');   % events
+add_line(mdl, 'host_rx/9', 'sync_ttl/3', 'autorouting', 'on');    % hold_gate
 if P.ttl_enable
     ao = [mdl '/AnalogOut'];
     add_block(io324_ao_block(), ao, 'Position', [1250 675 1410 785]);

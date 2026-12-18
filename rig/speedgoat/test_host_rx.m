@@ -1,13 +1,14 @@
 function test_host_rx(cmd_file, state_file)
 %TEST_HOST_RX Desktop test of host_rx -> cop_from_plates -> fsm_expt -> pack_state (no Simulink).
 %   test_host_rx()                       builds its own v2 command packets from trials_example.csv
-%                                        and runs v2 kite, home_xyz_mm and start_code=2 checks
+%                                        and runs v2 kite, home_xyz_mm and start_code=2/3 checks
 %   test_host_rx(cmd_file, state_file)   replays command bytes (168 per packet, one packet per
 %                                        10 ms, e.g. written by Python) and writes every state
 %                                        packet's bytes to state_file, to check both byte layouts
 %   Checks: rows load, bad on-axis & off-axis kite rows are rejected, bad home rejects all rows,
 %   home change clears table & widens limits for lowered home [-30 -15], table_sum includes home,
-%   start_code 2 passes through, every trial runs, the state packet is 360 bytes with the right
+%   start_code 2 passes through, start_code 3 holds DAC 1 gate in IDLE while keeping table editable,
+%   every trial runs, the state packet is 360 bytes with the right
 %   magic, and cop_from_plates tares, re-tares on CAL_TARE_SEQ and puts a one-plate load at centre.
 
 here = fileparts(mfilename('fullpath'));
@@ -50,14 +51,14 @@ for i = 1:n_steps
     else
         data = zeros(CMD_BYTES, 1, 'uint8'); len = 0;
     end
-    [start, host_ok, TTt, n_trials, n_loaded, table_sum, cmd_seq, n_rejected] = host_rx(t, data, len, P);
+    [start, host_ok, TTt, n_trials, n_loaded, table_sum, cmd_seq, n_rejected, hold_gate] = host_rx(t, data, len, P);
     rejected_seen = rejected_seen || n_rejected > 0;
     volts = [zeros(12, 1); 0.9; 0.9; 1.3; 0.0];
     [~, ~, volts_z] = cop_from_plates(volts, cal.C1, cal.C2, cal.origin_mm, cal.dz_mm, 0, P);   % unloaded: no CoP,
     cop_xy = [0 20]; fz = 700;             % use a synthetic, steady participant instead
     [sp, state, trial, t_state, stable_s, cop_sd, center, events, radius, sd_thr, stable_need] = ...
         fsm_expt(t, start, host_ok, cop_xy, fz, TTt, n_trials, cal.min_fz_N, cal.noise_floor_N, P);
-    [sync_gate_v, sync_pulse_v] = sync_ttl(state, events, P);
+    [sync_gate_v, sync_pulse_v] = sync_ttl(state, events, hold_gate, P);
     out(:, i) = pack_state(t, state, trial, sp, cop_xy, cop_sd, stable_s, fz, events, t_state, center, ...
         radius, sd_thr, stable_need, n_trials, n_loaded, table_sum, host_ok, cmd_seq, n_rejected, ...
         volts_z, volts, sync_gate_v, sync_pulse_v, P);
@@ -136,11 +137,40 @@ assert(nl_w == 1, 'surge +265 mm should be accepted at home heave -20 mm');
 expected_sum = 0 + 0 + 3 * (-20) + sum(wide_row .* (12 * 1 + (1:12)));
 assert(abs(tsum_w - expected_sum) < 1e-9 && tsum_w ~= tsum0, 'table_sum must include home');
 
-% 4. start_code = 2 passes through when table is complete & host_ok
-[st2, ok2] = host_rx(0.06, pack_cmd(6, 2, 1, 0, zeros(1, 12), [0 0 -20], P), 168, P);
-assert(ok2 == 1 && st2 == 2, 'start_code = 2 must pass through host_rx');
-clear host_rx
-disp('host_rx v2 safety checks OK: kite, bad home, home-change reset, low-home limits, table_sum, start=2.');
+% 4. start_code = 2 passes through when table is complete & host_ok, with hold_gate = 1
+[st2, ok2, ~, ~, ~, ~, ~, ~, hg2] = host_rx(0.06, pack_cmd(6, 2, 1, 0, zeros(1, 12), [0 0 -20], P), 168, P);
+assert(ok2 == 1 && st2 == 2 && hg2 == 1, 'start_code = 2 must pass through host_rx with hold_gate = 1');
+
+% 5. start_code = 3 (PAUSED-HOLD): start == 0, table IS editable, hold_gate == 1 -> sync_ttl holds +5 V in IDLE,
+%    but drops to 0 V in DONE/FAULT, on start_code = 0 (Stop), or on host timeout (~host_ok).
+clear sync_ttl
+next_row = [1.0, 2, -120, 200, 1.0, 20, 5, 5.0, 0, 0, 0, 0];
+[st3, ok3, ~, ~, nl3, tsum3, ~, ~, hg3] = host_rx(0.07, pack_cmd(7, 3, 1, 1, next_row, [0 0 -20], P), 168, P);
+assert(ok3 == 1 && st3 == 0 && hg3 == 1 && nl3 == 1, 'start_code = 3 must emit start=0, hold_gate=1, and edit table');
+expected_next = 0 + 0 + 3 * (-20) + sum(next_row .* (12 * 1 + (1:12)));
+assert(abs(tsum3 - expected_next) < 1e-9, 'table_sum must update while start_code = 3');
+[g_idle, ~] = sync_ttl(0, 0, hg3, P);
+assert(g_idle == P.ttl_high_V, 'sync_ttl must hold +5 V in IDLE when hold_gate == 1');
+[g_done, ~] = sync_ttl(5, 0, hg3, P);
+assert(g_done == 0, 'sync_ttl must drop to 0 V in DONE even if hold_gate == 1');
+[g_fault, ~] = sync_ttl(9, 0, hg3, P);
+assert(g_fault == 0, 'sync_ttl must drop to 0 V in FAULT even if hold_gate == 1');
+
+% Host timeout drops hold_gate -> 0 V in IDLE
+[~, ok_to, ~, ~, ~, ~, ~, ~, hg_to] = host_rx(0.07 + P.host_timeout_s + 0.1, zeros(168, 1, 'uint8'), 0, P);
+assert(ok_to == 0 && hg_to == 0, 'host timeout must clear hold_gate');
+[g_to, ~] = sync_ttl(0, 0, hg_to, P);
+assert(g_to == 0, 'sync_ttl must drop to 0 V on host timeout');
+
+% Explicit Stop (start_code = 0) drops hold_gate (1 -> 0) -> 0 V in IDLE
+[~, ok_re, ~, ~, ~, ~, ~, ~, hg_re] = host_rx(1.0, pack_cmd(8, 3, 1, 0, zeros(1, 12), [0 0 -20], P), 168, P);
+assert(ok_re == 1 && hg_re == 1, 're-asserting start_code = 3 must restore hold_gate = 1');
+[st0, ok0, ~, ~, ~, ~, ~, ~, hg0] = host_rx(1.01, pack_cmd(9, 0, 1, 0, zeros(1, 12), [0 0 -20], P), 168, P);
+assert(ok0 == 1 && st0 == 0 && hg0 == 0, 'start_code = 0 must clear hold_gate');
+[g_stop, ~] = sync_ttl(0, 0, hg0, P);
+assert(g_stop == 0, 'sync_ttl must drop to 0 V on start_code = 0');
+clear host_rx sync_ttl
+disp('host_rx v2 safety checks OK: kite, bad home, home-change reset, low-home limits, table_sum, start=2/3 + hold_gate.');
 end
 
 function check_cop(cal, P)

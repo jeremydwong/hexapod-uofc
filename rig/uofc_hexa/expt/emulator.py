@@ -23,7 +23,7 @@ import time
 import numpy as np
 
 from uofc_hexa.expt import command, packet
-from uofc_hexa.expt.fsm import FsmExpt, S_HOMED, S_MOVETGT, S_PRE_COP, S_RETURN, S_WAIT_COP, load_trials
+from uofc_hexa.expt.fsm import FsmExpt, S_HOMED, S_IDLE, S_MOVETGT, S_PRE_COP, S_RETURN, S_WAIT_COP, load_trials
 
 DT = 0.001
 TTL_HIGH_V = 5.0
@@ -73,18 +73,19 @@ def main():
                 except BlockingIOError:
                     pass
                 if standalone:
-                    h = {"start": 1 if t >= args.start_after else 0, "host_ok": True, "trials": None,
+                    h = {"start": 1 if t >= args.start_after else 0, "host_ok": True, "hold_gate": False, "trials": None,
                          "n_trials": len(standalone), "n_loaded": len(standalone),
                          "table_sum": command.table_sum(standalone), "cmd_seq": 0, "n_rejected": 0,
                          "home": (0.0, 0.0, 0.0)}
                 else:
                     h = rx.step(t, cmd)
-                    key = (h["host_ok"], h["n_loaded"], h["start"], h["home"])
+                    key = (h["host_ok"], h["n_loaded"], h["start"], h["hold_gate"], h["home"])
                     if key != last_host:
                         last_host = key
                         home_tag = f", home {list(h['home'])}" if any(abs(v) > 1e-9 for v in h["home"]) else ""
+                        hold_tag = ", hold_gate 1" if h["hold_gate"] else ""
                         print(f"t={t:7.2f}s host_ok {int(h['host_ok'])}, table {h['n_loaded']}/{h['n_trials']} "
-                              f"(rejected {h['n_rejected']}), start {int(h['start'])}{home_tag}")
+                              f"(rejected {h['n_rejected']}), start {int(h['start'])}{hold_tag}{home_tag}")
                 # quiet stance sway (OU process), then the response to platform displacement
                 sway += -sway * DT / tau_sway + args.sway_sd * np.sqrt(2 * DT / tau_sway) * rng.standard_normal(2)
                 platform = fsm.sp_last[:2]  # [sway, surge]
@@ -109,7 +110,8 @@ def main():
                 out["ai16"] = 0.001 * float(rng.standard_normal())
                 # Hardware TTL DAC outputs (mirrors rig/speedgoat/sync_ttl.m)
                 st_code = int(out["state"])
-                out["ao1"] = TTL_HIGH_V if st_code in (S_PRE_COP, S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN) else 0.0
+                active_gate = st_code in (S_PRE_COP, S_HOMED, S_MOVETGT, S_WAIT_COP, S_RETURN)
+                out["ao1"] = TTL_HIGH_V if (active_gate or (h["hold_gate"] and st_code == S_IDLE)) else 0.0
                 if int(out["events"]) & 1:
                     pulse_rem = TTL_PULSE_STEPS
                 if pulse_rem > 0:

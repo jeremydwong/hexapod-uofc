@@ -305,7 +305,7 @@ class TestDashboardServerRoutesAndWS(unittest.TestCase):
         html = body.decode("utf-8")
         for marker in (
             "cv-cop", "scene3d-wrap", "kneel-banner", "btn-start", "btn-pause",
-            "btn-kneel", "btn-kneel-park", "chk-audio-cues", "chk-grade-feedback",
+            "btn-kneel", "btn-kneel-park", "chk-hold-delsys", "chk-audio-cues", "chk-grade-feedback",
             "badge-grade", "/web/dashboard.js", "/web/three.min.js",
         ):
             self.assertIn(marker, html)
@@ -817,10 +817,10 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         self.assertEqual(cmd.start_code, 2)
         self.assertTrue(cmd.start_flag)
 
-        # Speedgoat returns home -> S_IDLE -> Session drops start_code = 0, loads BlockB & sets paused_between_blocks
+        # Speedgoat returns home -> S_IDLE -> Session sets start_code = 3 (Hold Delsys default ON), loads BlockB & sets paused_between_blocks
         rx.last = _make_state(S_IDLE, 2, trials)
         session.poll()
-        self.assertEqual(cmd.start_code, 0)
+        self.assertEqual(cmd.start_code, 3)
         self.assertFalse(cmd.start_flag)
         self.assertTrue(session.paused_between_blocks)
         self.assertEqual(len(session.trials), 2)
@@ -1220,10 +1220,10 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         session.poll()
         self.assertEqual(cmd.start_code, 2)
 
-        # Speedgoat finishes RETURN, increments tr -> 2, enters S_IDLE -> Session drops start_code=0, stages trials[1:]
+        # Speedgoat finishes RETURN, increments tr -> 2, enters S_IDLE -> Session sets start_code=3 (Hold Delsys default ON), stages trials[1:]
         rx.last = _make_state(S_IDLE, 2, trials, 6.0)
         session.poll()
-        self.assertEqual(cmd.start_code, 0)
+        self.assertEqual(cmd.start_code, 3)
         self.assertFalse(cmd.start_flag)
         self.assertTrue(session.paused_mid_run)
         self.assertEqual(session.active_start_idx, 1)
@@ -1250,14 +1250,17 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         self.assertEqual(cmd.start_code, 2)
         rx.last = _make_state(S_IDLE, 2, pushed, 10.1)
         session.poll()
-        self.assertEqual(cmd.start_code, 0)
+        self.assertEqual(cmd.start_code, 3)
+        self.assertFalse(cmd.start_flag)
         self.assertTrue(session.paused_mid_run)
         self.assertEqual(session.active_start_idx, 2)  # global Trial 3 (0-based index 2)!
         pushed2 = tq.get_nowait()
         self.assertEqual(len(pushed2), 2)
 
-        # Full Stop while paused -> restores full 4-trial protocol ready to start fresh
+        # Full Stop while paused -> drops start_code = 0 and restores full 4-trial protocol ready to start fresh
         session.stop()
+        self.assertEqual(cmd.start_code, 0)
+        self.assertFalse(cmd.start_flag)
         self.assertFalse(session.paused_mid_run)
         self.assertEqual(session.active_start_idx, 0)
         self.assertEqual(len(session.trials), 4)
@@ -1594,7 +1597,8 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         self.assertEqual(cmd.start_code, 2)
         rx.last = _make_state(S_IDLE, 2, trials, 5.0)
         session.poll()
-        self.assertEqual(cmd.start_code, 0)
+        self.assertEqual(cmd.start_code, 3)
+        self.assertFalse(cmd.start_flag)
         self.assertTrue(session.paused_mid_run)
         self.assertEqual(session.active_start_idx, 1)
         staged = tq.get_nowait()
@@ -1680,6 +1684,168 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         self.assertEqual(payload["summary"]["home_xyz_mm"], [10.0, -5.0, -20.0])
         self.assertEqual(payload["summary"]["return_mode"], 1)
         self.assertEqual(payload["scene"]["home"], [10.0, -5.0, -20.0])
+
+    def test_hold_delsys_on_pause_toggle_kneel_stop_done_and_shm(self):
+        from uofc_hexa.expt.fsm import S_RETURN, S_WAIT_COP
+        from uofc_hexa.expt.shm_bus import ShmCommanderView
+
+        # 1. CLI default ON and --no-hold-delsys-on-pause OFF
+        self.assertTrue(run_expt.parse_args([]).hold_delsys_on_pause)
+        self.assertFalse(run_expt.parse_args(["--no-hold-delsys-on-pause"]).hold_delsys_on_pause)
+
+        # 2. ShmBus + ShmCommanderView support start_code = 3 with start_flag == False
+        bus = ShmBus.create(window_s=2.0, ring_capacity=500)
+        try:
+            shm_cmd = ShmCommanderView(bus)
+            shm_cmd.start_code = 3
+            self.assertEqual(bus.start_code, 3)
+            self.assertEqual(shm_cmd.start_code, 3)
+            self.assertFalse(bus.start_flag)
+            self.assertFalse(shm_cmd.start_flag)
+            shm_cmd.start_code = 2
+            self.assertTrue(shm_cmd.start_flag)
+            shm_cmd.start_code = 0
+            self.assertFalse(shm_cmd.start_flag)
+        finally:
+            bus.close()
+            bus.unlink()
+
+        # 3. Session Pause -> start_code=3 (Hold ON) across Kneel, drops to 0 on untick / Hold OFF / Stop / DONE
+        spec = {
+            "name": "delsys_hold_test",
+            "defaults": {"random_s": 0.5, "peak_speed_mm_s": 150, "thresh_seconds_cop_stable": 1.0,
+                         "cop_radius_mm": 30, "cop_sd_mm": 10, "max_wait_s": 3.0},
+            "trials": [
+                {"axis": "surge", "distance_mm": 40, "block": "B1"},
+                {"axis": "surge", "distance_mm": -40, "block": "B2"},
+                {"axis": "sway", "distance_mm": 30, "block": "B2"},
+            ],
+        }
+        _, trials = run_expt.protocol.validate_spec(spec)
+
+        def _make_state(state_code, tr_num, cur_trials, sg_t=1.0):
+            vals = {f: 0.0 for f in packet.FIELDS}
+            vals.update({
+                "magic": packet.MAGIC, "version": packet.VERSION, "t": float(sg_t),
+                "state": float(state_code), "trial": float(tr_num),
+                "n_trials": float(len(cur_trials)), "n_loaded": float(len(cur_trials)),
+                "n_rejected": 0.0, "table_sum": command.table_sum(cur_trials), "host_ok": 1.0,
+            })
+            return packet.State(*[vals[f] for f in packet.FIELDS])
+
+        class _FakeRelay:
+            ready = True
+            fault = None
+            blind = None
+            platform_mode = "ready"
+            pose = (np.zeros(3), np.zeros(3), lm.STATE_REF_RUN_DONE)
+
+            def request_kneel(self):
+                self.platform_mode = "kneeling"
+                self.ready = False
+                return 1
+
+            def request_ready_position(self):
+                self.platform_mode = "lifting"
+                self.ready = False
+                return 1
+
+        rx = SimpleNamespace(
+            last=_make_state(S_IDLE, 1, trials, 1.0),
+            bad=0,
+            sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)),
+        )
+        cmd = SimpleNamespace(start_flag=False)
+        relay_stub = _FakeRelay()
+        tq: queue.SimpleQueue = queue.SimpleQueue()
+        session = run_expt.Session(
+            rx, cmd, trials, False, False,
+            relay=relay_stub,
+            protocol_name="delsys_hold_test",
+            protocol_spec=spec,
+            trial_queue=tq,
+            wake_motion=False,
+            pause_between_blocks=True,
+            no_audio=True,
+        )
+        self.assertTrue(session.hold_delsys_on_pause)
+        self.assertTrue(session.ui_state()["hold_delsys_on_pause"])
+
+        # Start -> Block B1 last trial -> start_code=2 -> S_IDLE -> start_code=3 (Hold Delsys ON)
+        session.start()
+        self.assertEqual(cmd.start_code, 1)
+        rx.last = _make_state(S_RETURN, 1, trials, 2.0)
+        session.poll()
+        self.assertEqual(cmd.start_code, 2)
+        rx.last = _make_state(S_IDLE, 2, trials, 3.0)
+        session.poll()
+        self.assertEqual(cmd.start_code, 3)
+        self.assertFalse(cmd.start_flag)
+        self.assertTrue(session.paused_between_blocks)
+        b2 = tq.get_nowait()
+
+        # Kneel while paused -> start_code STAYS 3 across kneeling/knelt/lifting/ready!
+        rx.last = _make_state(S_IDLE, 1, b2, 3.5)
+        session.poll()
+        self.assertTrue(session.can_kneel())
+        self.assertTrue(session.kneel())
+        session.poll()
+        self.assertEqual(cmd.start_code, 3)
+        relay_stub.platform_mode = "knelt"
+        session.poll()
+        self.assertEqual(cmd.start_code, 3)
+        relay_stub.platform_mode = "lifting"
+        session.poll()
+        self.assertEqual(cmd.start_code, 3)
+        relay_stub.platform_mode = "ready"
+        relay_stub.ready = True
+        session.poll()
+        self.assertEqual(cmd.start_code, 3)
+
+        # Unticking Hold Delsys while paused immediately drops start_code -> 0!
+        session.set_options({"hold_delsys_on_pause": False})
+        self.assertFalse(session.hold_delsys_on_pause)
+        self.assertEqual(cmd.start_code, 0)
+        self.assertFalse(cmd.start_flag)
+
+        # Resume B2 -> mid-run Pause with hold_delsys_on_pause=False -> drops to start_code = 0
+        session.start()
+        self.assertEqual(cmd.start_code, 1)
+        rx.last = _make_state(S_WAIT_COP, 1, b2, 5.0)
+        session.poll()
+        self.assertTrue(session.pause())
+        self.assertEqual(cmd.start_code, 2)
+        rx.last = _make_state(S_IDLE, 2, b2, 6.0)
+        session.poll()
+        self.assertEqual(cmd.start_code, 0)
+        self.assertTrue(session.paused_mid_run)
+        b2_rem = tq.get_nowait()
+        self.assertEqual(len(b2_rem), 1)
+
+        # Re-enable Hold Delsys, Resume, Pause again -> start_code = 3, then Stop -> 0!
+        session.set_options({"hold_delsys_on_pause": True})
+        rx.last = _make_state(S_IDLE, 1, b2_rem, 6.5)
+        session.poll()
+        session.start()
+        self.assertEqual(cmd.start_code, 1)
+        # Finish final trial -> S_DONE -> drops start_code = 0!
+        rx.last = _make_state(S_DONE, 1, b2_rem, 8.0)
+        session.poll()
+        self.assertEqual(cmd.start_code, 0)
+        self.assertFalse(cmd.start_flag)
+
+        # DashboardServer set_options + payload routing for hold_delsys_on_pause
+        opts_seen: list[dict] = []
+        srv = dashboard.DashboardServer(
+            rx,
+            on_options=opts_seen.append,
+            open_window=False,
+            bind=False,
+        )
+        self.assertTrue(srv.build_current_payload(include_history=False)["summary"]["hold_delsys_on_pause"])
+        self.assertTrue(srv.handle_message({"cmd": "set_options", "options": {"hold_delsys_on_pause": False}}))
+        self.assertEqual(opts_seen[-1], {"hold_delsys_on_pause": False})
+        self.assertFalse(srv.build_current_payload(include_history=False)["summary"]["hold_delsys_on_pause"])
 
 
 if __name__ == "__main__":

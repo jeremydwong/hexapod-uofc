@@ -267,16 +267,16 @@ class ShmBus:
     @property
     def start_code(self) -> int:
         v = int(self._shm.buf[START_FLAG_OFF])
-        return 2 if v == 2 else (1 if v else 0)
+        return v if v in (0, 2, 3) else (1 if v else 0)
 
     @start_code.setter
     def start_code(self, value: int) -> None:
         v = int(value)
-        self._shm.buf[START_FLAG_OFF] = 2 if v == 2 else (1 if v else 0)
+        self._shm.buf[START_FLAG_OFF] = v if v in (0, 2, 3) else (1 if v else 0)
 
     @property
     def start_flag(self) -> bool:
-        return self.start_code != 0
+        return self.start_code in (1, 2)
 
     @start_flag.setter
     def start_flag(self, value: bool) -> None:

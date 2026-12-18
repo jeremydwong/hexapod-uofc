@@ -93,16 +93,21 @@ def smoothstep(u):
 
 
 def start_code(start):
-    """Host start value -> 0 stop, 1 run, 2 finish the current trial then glide home and idle."""
+    """Host start value -> 0 stop, 1 run, 2 pause-finish, 3 paused-hold (table editable, hold DAC 1)."""
     if start is None:
         return 0
+    if isinstance(start, bool):
+        return 1 if start else 0
     try:
         v = float(start)
     except (TypeError, ValueError):
         return 1 if start else 0
     if not math.isfinite(v) or v == 0:
         return 0
-    return 2 if round(v) == 2 else 1
+    r = int(round(v))
+    if r in (0, 2, 3):
+        return r
+    return 1
 
 
 class FsmExpt:
@@ -157,7 +162,8 @@ class FsmExpt:
         """
         if trials is not None:
             self.trials = trials
-        code = start_code(start)
+        raw_code = start_code(start)
+        code = 0 if raw_code == 3 else raw_code
         if self.t_enter is None:
             self.t_enter = self.last_t = t
         dt = max(t - self.last_t, 0.0)
