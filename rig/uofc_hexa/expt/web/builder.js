@@ -1029,8 +1029,11 @@
     btnSweepApply: document.getElementById("btn-sweep-apply"),
     ttList: document.getElementById("tt-list"),
     ttEditor: document.getElementById("tt-editor"),
+    selTtSelect: document.getElementById("sel-tt-select"),
     inpTtLabel: document.getElementById("inp-tt-label"),
     inpTtId: document.getElementById("inp-tt-id"),
+    ttParamsBox: document.getElementById("tt-params-box"),
+    ttRangeDist: document.getElementById("tt-range-dist"),
     ttQuietRow: document.getElementById("tt-quiet-row"),
     inpTtQuietDur: document.getElementById("inp-tt-quiet-dur"),
 
@@ -1102,7 +1105,7 @@
     hudTrial: document.getElementById("hud-trial"),
     hudMargin: document.getElementById("hud-margin"),
 
-    // Kinematics Panel
+    // Kinematics Panel (Visualization-Only + Subject Mechanics + Citations)
     kinTtPill: document.getElementById("kin-tt-pill"),
     inpSubjL: document.getElementById("inp-subj-L"),
     inpSubjM: document.getElementById("inp-subj-M"),
@@ -1115,6 +1118,13 @@
     kinAccel: document.getElementById("kin-accel"),
     kinDur: document.getElementById("kin-dur"),
     kinLimitWarn: document.getElementById("kin-limit-warn"),
+    kinRoAxis: document.getElementById("kin-ro-axis"),
+    kinRoDist: document.getElementById("kin-ro-dist"),
+    kinRoSpeed: document.getElementById("kin-ro-speed"),
+    kinRoAccel: document.getElementById("kin-ro-accel"),
+    kinRoDur: document.getElementById("kin-ro-dur"),
+    kinRoWarn: document.getElementById("kin-ro-warn"),
+    btnEditInTt: document.getElementById("btn-edit-in-tt"),
     kinMetaPos: document.getElementById("kin-meta-pos"),
     kinMetaVel: document.getElementById("kin-meta-vel"),
     kinMetaAcc: document.getElementById("kin-meta-acc"),
@@ -1123,6 +1133,7 @@
     cvKinAcc: document.getElementById("cv-kin-acc"),
     btnLitDetails: document.getElementById("btn-lit-details"),
     litPopover: document.getElementById("lit-popover"),
+    litMechLive: document.getElementById("lit-mech-live"),
     btnLitClose: document.getElementById("btn-lit-close"),
 
     // Bottom Timeline Scrubber
@@ -1796,6 +1807,18 @@
 
     dom.btnTtDup.disabled = list.length === 0;
     dom.btnTtDel.disabled = list.length <= 1;
+
+    // Keep Type ID selector dropdown synced with list
+    if (dom.selTtSelect) {
+      dom.selTtSelect.innerHTML = "";
+      list.forEach((tt, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = (tt.id || ("type_" + (idx + 1))) + (tt.label ? (" — " + tt.label) : "");
+        dom.selTtSelect.appendChild(opt);
+      });
+      if (list.length > 0) dom.selTtSelect.value = String(state.selectedTtIdx);
+    }
   }
 
   function syncSelectedTrialTypeUI() {
@@ -1805,9 +1828,11 @@
       return;
     }
     dom.ttEditor.classList.remove("hidden");
+    if (dom.selTtSelect) dom.selTtSelect.value = String(state.selectedTtIdx);
     dom.inpTtLabel.value = tt.label || "";
     dom.inpTtId.value = tt.id || "";
     const isQuiet = tt.trial_kind === "quiet_stance";
+    if (dom.ttParamsBox) dom.ttParamsBox.classList.toggle("hidden", isQuiet);
     dom.ttQuietRow.classList.toggle("hidden", !isQuiet);
     if (isQuiet) {
       dom.inpTtQuietDur.value = String(tt.duration_s || tt.thresh_seconds_cop_stable || 30);
@@ -2050,12 +2075,17 @@
     dom.kinAccel.disabled = isQuiet;
     dom.kinDur.disabled = isQuiet;
 
-    // Rig safety warnings
+    // Safe-range hint & rig safety warnings
     const lim = limitsForHome(state.config.home_xyz_mm[2]);
     const axisId = axis === "surge" ? 1 : 2;
     const [lo, hi] = lim[axisId];
+    const homeAxis = axis === "surge" ? Number(state.config.home_xyz_mm[1] || 0) : Number(state.config.home_xyz_mm[0] || 0);
+    const maxSafeMag = Math.max(0, Math.floor(dir >= 0 ? (hi - homeAxis) : (homeAxis - lo)));
+    if (dom.ttRangeDist) dom.ttRangeDist.textContent = "0–" + maxSafeMag;
+    if (dom.kinDist) dom.kinDist.max = String(Math.max(10, maxSafeMag));
+
     const warns = [];
-    if (tt.distance_mm < lo || tt.distance_mm > hi) {
+    if (homeAxis + tt.distance_mm < lo || homeAxis + tt.distance_mm > hi) {
       warns.push("Exceeds " + axis + " limit [" + lo + ", " + hi + "] mm");
     }
     if (kin.peakAccelG > MAX_ACCEL_G + 1e-4) {
@@ -2067,8 +2097,28 @@
     if (warns.length > 0) {
       dom.kinLimitWarn.textContent = "⚠ " + warns[0];
       dom.kinLimitWarn.classList.remove("hidden");
+      if (dom.kinRoWarn) {
+        dom.kinRoWarn.textContent = "⚠ " + warns[0];
+        dom.kinRoWarn.classList.remove("hidden");
+      }
     } else {
       dom.kinLimitWarn.classList.add("hidden");
+      if (dom.kinRoWarn) dom.kinRoWarn.classList.add("hidden");
+    }
+
+    // Update Bottom-Right Read-Only Visualization Summary Bar
+    if (dom.kinRoAxis) {
+      dom.kinRoAxis.textContent = isQuiet
+        ? "QUIET STANCE"
+        : (axis.toUpperCase() + (dir >= 0 ? " +" : " −"));
+    }
+    if (dom.kinRoDist) dom.kinRoDist.textContent = isQuiet ? "0 mm" : (fmtSigned(tt.distance_mm, 1) + " mm");
+    if (dom.kinRoSpeed) dom.kinRoSpeed.textContent = isQuiet ? "0 mm/s" : (Math.round(kin.effSpeedMmS) + " mm/s");
+    if (dom.kinRoAccel) dom.kinRoAccel.textContent = isQuiet ? "0.000 g" : (kin.peakAccelG.toFixed(3) + " g");
+    if (dom.kinRoDur) {
+      dom.kinRoDur.textContent = isQuiet
+        ? ((tt.duration_s || tt.thresh_seconds_cop_stable || 30) + " s")
+        : (Math.round(kin.durationMs) + " ms");
     }
 
     // Update Biomechanical Stepping Threshold badge & shear readout
@@ -2081,16 +2131,32 @@
       badge.textContent = "Quiet / Stationary";
       badge.classList.add("step-ok");
     } else if (bio.mosMm < 0) {
-      badge.textContent = "Likely Step Required (MoS " + fmtSigned(bio.mosMm, 0) + " mm)";
+      badge.textContent = "Step Likely [1] (MoS " + fmtSigned(bio.mosMm, 0) + " mm)";
       badge.classList.add("step-likely");
     } else if (bio.mosMm < 15) {
-      badge.textContent = "Near Threshold (MoS " + fmtSigned(bio.mosMm, 0) + " mm)";
+      badge.textContent = "Near Step [1] (MoS " + fmtSigned(bio.mosMm, 0) + " mm)";
       badge.classList.add("step-warn");
     } else {
-      badge.textContent = "Feet-in-place (MoS " + fmtSigned(bio.mosMm, 0) + " mm)";
+      badge.textContent = "Feet-in-place [1] (MoS " + fmtSigned(bio.mosMm, 0) + " mm)";
       badge.classList.add("step-ok");
     }
-    badge.title = bio.fallLabel + " · BoS " + Math.round(bio.bosMm) + " mm · ω₀=" + bio.omega0.toFixed(2) + " rad/s · 120 ms delay";
+    badge.title = "Stepping estimate based on [1] Hof et al. (2005) · " + bio.fallLabel +
+      " · BoS " + Math.round(bio.bosMm) + " mm · ω₀=" + bio.omega0.toFixed(2) + " rad/s · 120 ms delay";
+
+    // Update live subject-mechanics readout inside Details popover
+    if (dom.litMechLive) {
+      const lM = state.subjLegCm / 100.0;
+      const lEffM = 1.24 * lM;
+      const footCm = 0.28 * state.subjLegCm;
+      const vTxt = bio.vStepMmS != null ? (Math.round(bio.vStepMmS) + " mm/s") : "n/a";
+      const aTxt = bio.aStepG != null ? (bio.aStepG.toFixed(2) + " g") : "n/a";
+      dom.litMechLive.textContent =
+        "Current subject: L = " + state.subjLegCm.toFixed(0) + " cm (l_eff = " + lEffM.toFixed(2) +
+        " m, ω₀ = " + bio.omega0.toFixed(2) + " rad/s, est. foot ≈ " + footCm.toFixed(1) + " cm), M = " +
+        state.subjMassKg.toFixed(0) + " kg (peak shear ≈ " + Math.round(bio.shearN) + " N) · " +
+        bio.fallLabel + " active BoS = " + Math.round(bio.bosMm) + " mm → est. stepping threshold v_step ≈ " +
+        vTxt + " (" + aTxt + "), Min MoS = " + fmtSigned(bio.mosMm, 0) + " mm.";
+    }
 
     drawKinematicsPlots(bio);
   }
@@ -2105,7 +2171,12 @@
       const raw = Number(dom.kinDist.value);
       if (!Number.isFinite(raw)) return;
       const sign = raw < 0 ? -1 : oldSign;
-      const mag = Math.min(350, Math.abs(raw));
+      const lim = limitsForHome(state.config.home_xyz_mm[2]);
+      const axisId = tt.axis === "sway" ? 2 : 1;
+      const [lo, hi] = lim[axisId];
+      const homeAxis = tt.axis === "sway" ? Number(state.config.home_xyz_mm[0] || 0) : Number(state.config.home_xyz_mm[1] || 0);
+      const maxSafe = Math.max(0, sign >= 0 ? (hi - homeAxis) : (homeAxis - lo));
+      const mag = clamp(Math.abs(raw), 0, maxSafe);
       tt.distance_mm = Math.round(sign * mag * 10) / 10;
     } else if (source === "speed") {
       const v = Number(dom.kinSpeed.value);
@@ -2115,7 +2186,8 @@
       const aG = Number(dom.kinAccel.value);
       const D = Math.abs(tt.distance_mm);
       if (!Number.isFinite(aG) || aG <= 0 || D <= 1e-6) return;
-      const aMmS2 = aG * 1000.0 * GRAVITY;
+      const safeAG = clamp(aG, 0.005, MAX_ACCEL_G);
+      const aMmS2 = safeAG * 1000.0 * GRAVITY;
       const T = Math.max(MIN_MOVE_S, Math.sqrt(SMOOTH_KA * D / aMmS2));
       const v = clamp(SMOOTH_KV * D / T, 1.0, MAX_SPEED_MM_S);
       tt.peak_speed_mm_s = Math.round(v * 10) / 10;
@@ -2123,7 +2195,7 @@
       const durMs = Number(dom.kinDur.value);
       const D = Math.abs(tt.distance_mm);
       if (!Number.isFinite(durMs) || durMs <= 0 || D <= 1e-6) return;
-      const T = Math.max(MIN_MOVE_S, durMs / 1000.0);
+      const T = clamp(durMs / 1000.0, MIN_MOVE_S, 15.0);
       const v = clamp(SMOOTH_KV * D / T, 1.0, MAX_SPEED_MM_S);
       tt.peak_speed_mm_s = Math.round(v * 10) / 10;
     }
@@ -2185,7 +2257,7 @@
       color: "#22c55e",
       fillColor: "rgba(34, 197, 94, 0.14)",
       threshold: vThr,
-      thresholdLabel: bio.vStepMmS != null ? ("STEP " + Math.round(bio.vStepMmS) + " mm/s") : null,
+      thresholdLabel: bio.vStepMmS != null ? ("STEP [1] " + Math.round(bio.vStepMmS) + " mm/s") : null,
       thresholdExceeded: bio.mosMm < 0,
       scrubU: state.activeScrubMoveU,
       dec: 0,
@@ -2197,7 +2269,7 @@
       fillColor: "rgba(168, 85, 247, 0.14)",
       threshold: aThr,
       thresholdSym: true,
-      thresholdLabel: bio.aStepG != null ? ("STEP " + bio.aStepG.toFixed(2) + " g") : null,
+      thresholdLabel: bio.aStepG != null ? ("STEP [1] " + bio.aStepG.toFixed(2) + " g") : null,
       thresholdExceeded: bio.mosMm < 0,
       rigCap: MAX_ACCEL_G,
       scrubU: state.activeScrubMoveU,
@@ -2994,6 +3066,75 @@
     dom.selPreset.appendChild(grpPresets);
   }
 
+  let _persistTimer = null;
+  let _camPreset = "3d";
+
+  function persistBuilderState(extraPatch) {
+    clearTimeout(_persistTimer);
+    _persistTimer = setTimeout(() => {
+      const c = state.config;
+      const patch = Object.assign({
+        home_xyz_mm: c.home_xyz_mm.map((v) => Number(v) || 0),
+        return_mode: c.return_mode || "return_always",
+        stationkeep: Object.assign({}, c.stationkeep || {}),
+        defaults: Object.assign({}, c.defaults || {}),
+        cues: c.cues && c.cues.enabled ? Object.assign({}, c.cues) : { enabled: false },
+        seed: Math.round(Number(c.seed) || 0),
+        subject: {
+          leg_length_cm: Number(state.subjLegCm) || 90,
+          body_mass_kg: Number(state.subjMassKg) || 75,
+        },
+        view: {
+          show_reach: Boolean(scene3d.showReach),
+          show_kite: Boolean(scene3d.showKite),
+          show_walk: Boolean(scene3d.showWalk),
+          camera_preset: _camPreset,
+        },
+      }, extraPatch || {});
+      apiJson("/api/state", "POST", patch).catch(() => {});
+    }, 350);
+  }
+
+  function applyPersistedViewAndSubject(bs) {
+    if (!bs || typeof bs !== "object") return;
+    if (bs.subject && typeof bs.subject === "object") {
+      if (isFiniteNum(Number(bs.subject.leg_length_cm))) {
+        state.subjLegCm = clamp(Number(bs.subject.leg_length_cm), 50, 130);
+        dom.inpSubjL.value = String(Math.round(state.subjLegCm));
+      }
+      if (isFiniteNum(Number(bs.subject.body_mass_kg))) {
+        state.subjMassKg = clamp(Number(bs.subject.body_mass_kg), 30, 180);
+        dom.inpSubjM.value = String(Math.round(state.subjMassKg));
+      }
+    }
+    if (bs.view && typeof bs.view === "object") {
+      if (typeof bs.view.show_reach === "boolean") {
+        scene3d.showReach = bs.view.show_reach;
+        if (scene3d.reachGroup) scene3d.reachGroup.visible = scene3d.showReach;
+        dom.btnOvReach.classList.toggle("active", scene3d.showReach);
+      }
+      if (typeof bs.view.show_kite === "boolean") {
+        scene3d.showKite = bs.view.show_kite;
+        if (scene3d.kiteGroup) scene3d.kiteGroup.visible = scene3d.showKite;
+        dom.btnOvKite.classList.toggle("active", scene3d.showKite);
+      }
+      if (typeof bs.view.show_walk === "boolean") {
+        scene3d.showWalk = bs.view.show_walk;
+        if (scene3d.walkGroup) scene3d.walkGroup.visible = scene3d.showWalk;
+        dom.btnOvWalk.classList.toggle("active", scene3d.showWalk);
+      }
+      const cp = bs.view.camera_preset;
+      if (cp === "3d" || cp === "top" || cp === "side") {
+        _camPreset = cp;
+        scene3d.setCameraPreset(cp);
+        dom.btnCam3d.classList.toggle("active", cp === "3d");
+        dom.btnCamTop.classList.toggle("active", cp === "top");
+        dom.btnCamSide.classList.toggle("active", cp === "side");
+      }
+      scene3d.markDirty();
+    }
+  }
+
   async function initFromBackend() {
     try {
       const res = await apiJson("/api/init", "GET");
@@ -3006,6 +3147,9 @@
         if (sceneGeom && sceneGeom.base_j) {
           scene3d.init(sceneGeom);
         }
+      }
+      if (d.builder_state) {
+        applyPersistedViewAndSubject(d.builder_state);
       }
       populatePresetsDropdown(d.presets, d.protocols);
       state.defaultDir = d.default_dir || "";
@@ -3256,6 +3400,7 @@
       updateHomeReadoutAndOverlay();
       syncKinematicsFromSelectedTT(false);
       markEdited();
+      persistBuilderState();
     };
     dom.inpHomeSway.addEventListener("input", onHomeInput);
     dom.inpHomeSurge.addEventListener("input", onHomeInput);
@@ -3269,6 +3414,7 @@
       updateHomeReadoutAndOverlay();
       syncKinematicsFromSelectedTT(false);
       markEdited();
+      persistBuilderState();
     });
     dom.btnHomeLow.addEventListener("click", () => {
       state.config.home_xyz_mm = [0, 0, -20];
@@ -3278,6 +3424,7 @@
       updateHomeReadoutAndOverlay();
       syncKinematicsFromSelectedTT(false);
       markEdited();
+      persistBuilderState();
     });
 
     // Return mode segmented control
@@ -3291,6 +3438,7 @@
         updateHomeReadoutAndOverlay();
         renderBlocksList();
         markEdited();
+        persistBuilderState();
       });
     });
 
@@ -3298,20 +3446,24 @@
       state.config.stationkeep.margin_mm = Math.max(0, Number(dom.inpSkMargin.value) || 0);
       updateHomeReadoutAndOverlay();
       markEdited();
+      persistBuilderState();
     });
     dom.inpSkMaxConsec.addEventListener("input", () => {
       state.config.stationkeep.max_consecutive_dir = Math.max(0, Math.round(Number(dom.inpSkMaxConsec.value) || 0));
       markEdited();
+      persistBuilderState();
     });
     dom.inpSkBias.addEventListener("input", () => {
       const v = clamp(Number(dom.inpSkBias.value) || 0, 0, 1);
       state.config.stationkeep.center_bias = v;
       dom.valSkBias.textContent = v.toFixed(2);
       markEdited();
+      persistBuilderState();
     });
     dom.inpSkFbWin.addEventListener("input", () => {
       state.config.stationkeep.feedback_window_s = clamp(Number(dom.inpSkFbWin.value) || 0, 0, 10);
       markEdited();
+      persistBuilderState();
     });
 
     // Defaults
@@ -3319,6 +3471,7 @@
       el.addEventListener("input", () => {
         state.config.defaults[key] = Number(el.value) || 0;
         markEdited();
+        persistBuilderState();
       });
     };
     bindDef(dom.inpDefSpeed, "peak_speed_mm_s");
@@ -3341,6 +3494,7 @@
       }
       dom.cuesFieldsBox.classList.toggle("hidden", !dom.chkCuesEnabled.checked);
       markEdited();
+      persistBuilderState();
     };
     dom.chkCuesEnabled.addEventListener("change", syncCuesFromUI);
     dom.selCuesBeeps.addEventListener("change", syncCuesFromUI);
@@ -3348,6 +3502,23 @@
     dom.chkCuesWn.addEventListener("change", syncCuesFromUI);
 
     // Trial Types Tab actions
+    if (dom.selTtSelect) {
+      dom.selTtSelect.addEventListener("change", () => {
+        const idx = Number(dom.selTtSelect.value);
+        if (Number.isInteger(idx) && idx >= 0 && idx < state.config.trial_types.length) {
+          state.selectedTtIdx = idx;
+          renderTrialTypesList();
+          syncSelectedTrialTypeUI();
+          syncKinematicsFromSelectedTT(true);
+        }
+      });
+    }
+    if (dom.btnEditInTt) {
+      dom.btnEditInTt.addEventListener("click", () => {
+        switchToTab("types");
+        if (dom.selTtSelect) dom.selTtSelect.focus();
+      });
+    }
     dom.btnTtAdd.addEventListener("click", () => {
       const spd = Number(state.config.defaults.peak_speed_mm_s) || 150;
       const id = uniqueTrialTypeId("surge_pos_60");
@@ -3735,12 +3906,14 @@
     dom.inpSeed.addEventListener("input", () => {
       state.config.seed = Math.max(0, Math.round(Number(dom.inpSeed.value) || 0));
       markEdited();
+      persistBuilderState();
     });
     dom.btnRandSeed.addEventListener("click", () => {
       const s = Math.floor(Math.random() * 100000);
       state.config.seed = s;
       dom.inpSeed.value = String(s);
       markEdited();
+      persistBuilderState();
     });
     dom.btnSaveJson.addEventListener("click", () => saveProtocol(false));
     dom.btnExportBlocks.addEventListener("click", () => saveProtocol(true));
@@ -3751,18 +3924,21 @@
       if (scene3d.reachGroup) scene3d.reachGroup.visible = scene3d.showReach;
       dom.btnOvReach.classList.toggle("active", scene3d.showReach);
       scene3d.markDirty();
+      persistBuilderState();
     });
     dom.btnOvKite.addEventListener("click", () => {
       scene3d.showKite = !scene3d.showKite;
       if (scene3d.kiteGroup) scene3d.kiteGroup.visible = scene3d.showKite;
       dom.btnOvKite.classList.toggle("active", scene3d.showKite);
       scene3d.markDirty();
+      persistBuilderState();
     });
     dom.btnOvWalk.addEventListener("click", () => {
       scene3d.showWalk = !scene3d.showWalk;
       if (scene3d.walkGroup) scene3d.walkGroup.visible = scene3d.showWalk;
       dom.btnOvWalk.classList.toggle("active", scene3d.showWalk);
       scene3d.markDirty();
+      persistBuilderState();
     });
 
     const camBtns = [
@@ -3772,23 +3948,29 @@
     ];
     camBtns.forEach(([btn, mode]) => {
       btn.addEventListener("click", () => {
+        _camPreset = mode;
         scene3d.setCameraPreset(mode);
         camBtns.forEach(([b, m]) => b.classList.toggle("active", m === mode));
+        persistBuilderState();
       });
     });
     dom.btnCamReset.addEventListener("click", () => {
+      _camPreset = "3d";
       scene3d.setCameraPreset("3d");
       camBtns.forEach(([b, m]) => b.classList.toggle("active", m === "3d"));
+      persistBuilderState();
     });
 
-    // Kinematics Panel: Subject Anthropometrics & Coupled Controls
+    // Kinematics Panel: Subject Anthropometrics & Coupled Trial-Type Controls
     dom.inpSubjL.addEventListener("input", () => {
       state.subjLegCm = clamp(Number(dom.inpSubjL.value) || 90, 50, 130);
       syncKinematicsFromSelectedTT(false);
+      persistBuilderState();
     });
     dom.inpSubjM.addEventListener("input", () => {
       state.subjMassKg = clamp(Number(dom.inpSubjM.value) || 75, 30, 180);
       syncKinematicsFromSelectedTT(false);
+      persistBuilderState();
     });
 
     dom.kinAxisSeg.querySelectorAll(".mini-seg-btn").forEach((btn) => {

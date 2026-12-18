@@ -236,11 +236,17 @@
             <!-- Trial Type Cards List -->
             <div id="tt-list" class="item-list" role="listbox" aria-label="Trial Types"></div>
 
-            <!-- Selected Trial Type Quick Metadata Editor -->
+            <!-- Selected Trial Type Parameter Editor (Safe Ranges) -->
             <div id="tt-editor" class="sec-card hidden">
               <div class="sec-hdr-row">
-                <span class="sec-hdr">Selected Trial Type</span>
-                <span class="hint-inline">Kinematics synced in Bottom-Right ↘</span>
+                <span class="sec-hdr">Edit Trial Type Parameters</span>
+                <span class="hint-inline">Live preview in Bottom-Right ↘</span>
+              </div>
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span class="field-lbl">Select Type ID</span>
+                  <select id="sel-tt-select" class="ctrl-select mono" aria-label="Select Trial Type ID"></select>
+                </label>
               </div>
               <div class="form-grid-2">
                 <label class="field">
@@ -248,13 +254,70 @@
                   <input id="inp-tt-label" class="ctrl-input" type="text" autocomplete="off">
                 </label>
                 <label class="field">
-                  <span class="field-lbl">Type ID</span>
+                  <span class="field-lbl">Type ID (rename)</span>
                   <input id="inp-tt-id" class="ctrl-input mono" type="text" autocomplete="off">
                 </label>
               </div>
+
+              <div id="tt-params-box" class="sub-card">
+                <div class="sec-hdr-row">
+                  <span class="sub-hdr">Perturbation Parameters</span>
+                  <span id="tt-safe-hint" class="mono-dim">Safe: ≤ 500 mm/s · ≤ 0.66 g · ≥ 200 ms</span>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field">
+                    <span class="field-lbl">Axis</span>
+                    <div class="mini-seg tt-seg-full" id="kin-axis-seg">
+                      <button type="button" class="mini-seg-btn active" data-val="surge">Surge (AP)</button>
+                      <button type="button" class="mini-seg-btn" data-val="sway">Sway (ML)</button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <span class="field-lbl">Direction</span>
+                    <div class="mini-seg tt-seg-full" id="kin-dir-seg">
+                      <button type="button" class="mini-seg-btn active" data-val="1" title="+Surge (Anterior / backward fall) or +Sway (Right)">+ Fwd / Right</button>
+                      <button type="button" class="mini-seg-btn" data-val="-1" title="−Surge (Posterior / forward fall) or −Sway (Left)">− Bwd / Left</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <label class="field" title="Perturbation amplitude |D| (mm) — clamped to safe workspace envelope">
+                    <div class="field-lbl-row">
+                      <span class="field-lbl">Distance (mm)</span>
+                      <span id="tt-range-dist" class="range-hint mono">0–248</span>
+                    </div>
+                    <input id="kin-dist" class="ctrl-input mono" type="number" step="5" min="0" max="302" value="60">
+                  </label>
+                  <label class="field" title="Peak smoothstep velocity v_peak (mm/s, safe range 1–500)">
+                    <div class="field-lbl-row">
+                      <span class="field-lbl">Peak Speed (mm/s)</span>
+                      <span class="range-hint mono">1–500</span>
+                    </div>
+                    <input id="kin-speed" class="ctrl-input mono" type="number" step="5" min="1" max="500" value="200">
+                  </label>
+                </div>
+                <div class="form-grid-2">
+                  <label class="field" title="Peak smoothstep acceleration a_peak = (10/√3)|D|/T² (g, rig spec ≤ 0.66 g)">
+                    <div class="field-lbl-row">
+                      <span class="field-lbl">Peak Accel (g)</span>
+                      <span class="range-hint mono">0.01–0.66</span>
+                    </div>
+                    <input id="kin-accel" class="ctrl-input mono" type="number" step="0.01" min="0.005" max="0.66" value="0.112">
+                  </label>
+                  <label class="field" title="Move duration T = max(200 ms, 1.875|D|/v) (ms, Speedgoat floor ≥ 200 ms)">
+                    <div class="field-lbl-row">
+                      <span class="field-lbl">Duration (ms)</span>
+                      <span class="range-hint mono">≥ 200</span>
+                    </div>
+                    <input id="kin-dur" class="ctrl-input mono" type="number" step="10" min="200" max="15000" value="563">
+                  </label>
+                </div>
+                <div id="kin-limit-warn" class="kin-limit-warn tt-limit-warn hidden"></div>
+              </div>
+
               <div id="tt-quiet-row" class="form-row hidden">
                 <label class="field flex-1">
-                  <span class="field-lbl">Quiet Stance Recording Duration (s)</span>
+                  <span class="field-lbl">Quiet Stance Recording Duration (s, safe 1–300)</span>
                   <input id="inp-tt-quiet-dur" class="ctrl-input mono" type="number" step="5" min="1" max="300" value="30">
                 </label>
               </div>
@@ -527,70 +590,38 @@
         </div>
       </div>
 
-      <!-- BOTTOM-RIGHT: Intuitive Kinematics & Biomechanical Stepping-Threshold Panel -->
+      <!-- BOTTOM-RIGHT: Visualization-Only Kinematics & Stepping Estimate Panel -->
       <div class="panel" id="panel-kinematics">
         <div class="panel-hdr kin-hdr">
           <div class="kin-hdr-left">
-            <span class="panel-title">Perturbation Kinematics &amp; Stepping Threshold</span>
+            <span class="panel-title">Perturbation Kinematics (Preview)</span>
             <span id="kin-tt-pill" class="badge-mini">--</span>
           </div>
           <div class="kin-hdr-right">
-            <label class="anthro-field" title="Subject leg / trochanteric length (cm) for LIPM ω₀ = √(g / 1.24·L)">
+            <label class="anthro-field" title="Subject leg / trochanteric length (cm) — drives pendulum ω₀ = √(g / 1.24·L) & estimated foot BoS">
               <span class="anthro-lbl">Leg L</span>
               <input id="inp-subj-L" class="anthro-inp mono" type="number" step="1" min="50" max="130" value="90">
               <span class="anthro-unit">cm</span>
             </label>
-            <label class="anthro-field" title="Subject body mass (kg) for estimated peak horizontal shear F ≈ M·a">
+            <label class="anthro-field" title="Subject body mass (kg) — drives peak horizontal inertial shear force F ≈ M·a">
               <span class="anthro-lbl">Mass M</span>
               <input id="inp-subj-M" class="anthro-inp mono" type="number" step="1" min="30" max="180" value="75">
               <span class="anthro-unit">kg</span>
             </label>
             <span id="kin-shear-badge" class="badge-mini mono" title="Estimated peak horizontal inertial shear force F ≈ M·a">F ≈ -- N</span>
-            <span id="kin-step-badge" class="step-badge step-ok" title="1D LIPM + Hof XcoM stepping prediction (120 ms reactive delay)">Feet-in-place (MoS --)</span>
+            <span id="kin-step-badge" class="step-badge step-ok" title="Stepping estimate based on [1] Hof et al. (2005) LIPM XcoM with 120 ms reactive delay">Feet-in-place (MoS --)</span>
           </div>
         </div>
 
-        <!-- Coupled Profile Controls Strip -->
-        <div class="kin-controls">
-          <div class="kin-toggle-group">
-            <span class="kin-lbl">Axis</span>
-            <div class="mini-seg" id="kin-axis-seg">
-              <button type="button" class="mini-seg-btn active" data-val="surge">Surge</button>
-              <button type="button" class="mini-seg-btn" data-val="sway">Sway</button>
-            </div>
-          </div>
-          <div class="kin-toggle-group">
-            <span class="kin-lbl">Dir</span>
-            <div class="mini-seg" id="kin-dir-seg">
-              <button type="button" class="mini-seg-btn active" data-val="1" title="+Surge (Anterior / backward fall) or +Sway (Right)">+</button>
-              <button type="button" class="mini-seg-btn" data-val="-1" title="−Surge (Posterior / forward fall) or −Sway (Left)">−</button>
-            </div>
-          </div>
-
-          <div class="kin-coupled-sep" aria-hidden="true"></div>
-
-          <label class="kin-num-field" title="Perturbation amplitude |D| (mm) — coupled with speed, accel & duration">
-            <span class="kin-lbl">Distance</span>
-            <input id="kin-dist" class="kin-inp mono" type="number" step="5" min="0" max="302" value="60">
-            <span class="kin-unit">mm</span>
-          </label>
-          <label class="kin-num-field" title="Peak smoothstep velocity v_peak (mm/s, max 500)">
-            <span class="kin-lbl">Peak Speed</span>
-            <input id="kin-speed" class="kin-inp mono" type="number" step="5" min="1" max="500" value="200">
-            <span class="kin-unit">mm/s</span>
-          </label>
-          <label class="kin-num-field" title="Peak smoothstep acceleration a_peak = (10/√3)|D|/T² (g, rig max 0.66 g)">
-            <span class="kin-lbl">Peak Accel</span>
-            <input id="kin-accel" class="kin-inp mono" type="number" step="0.01" min="0.001" max="2.0" value="0.112">
-            <span class="kin-unit">g</span>
-          </label>
-          <label class="kin-num-field" title="Move duration T = max(200 ms, 1.875|D|/v) (ms)">
-            <span class="kin-lbl">Duration</span>
-            <input id="kin-dur" class="kin-inp mono" type="number" step="10" min="200" max="15000" value="563">
-            <span class="kin-unit">ms</span>
-          </label>
-
-          <span id="kin-limit-warn" class="kin-limit-warn hidden"></span>
+        <!-- Read-Only Visualization Summary Bar (edit parameters in Trial Types tab) -->
+        <div class="kin-viz-bar">
+          <span class="kin-ro-chip" id="kin-ro-axis">SURGE +</span>
+          <span class="kin-ro-chip mono">Dist <strong id="kin-ro-dist">+60 mm</strong></span>
+          <span class="kin-ro-chip mono">Peak Speed <strong id="kin-ro-speed">200 mm/s</strong></span>
+          <span class="kin-ro-chip mono">Peak Accel <strong id="kin-ro-accel">0.112 g</strong></span>
+          <span class="kin-ro-chip mono">Duration <strong id="kin-ro-dur">563 ms</strong></span>
+          <span id="kin-ro-warn" class="kin-limit-warn hidden"></span>
+          <button id="btn-edit-in-tt" class="btn-link ml-auto" type="button" title="Switch to Trial Types tab to adjust these parameters">Edit in Trial Types ↗</button>
         </div>
 
         <!-- 3 Synced Side-by-Side Smoothstep Subplots -->
@@ -618,39 +649,52 @@
           </div>
         </div>
 
-        <!-- Compact Expandable Literature Reference Bar -->
+        <!-- Compact Interpretable Stepping Citation Bar -->
         <div class="lit-bar">
           <span class="lit-summary">
-            <strong>LIPM + Hof XcoM (120 ms delay):</strong>
-            Hof, Gazendam &amp; Sinke (2005) · Pai &amp; Patton (1997) · Maki &amp; McIlroy (1997) · Wang &amp; Srinivasan (2014) · Joshi &amp; Srinivasan (2019)
+            <strong>Stepping estimate based on [1]</strong> (supported by [2–4]) · depends on individual subject mechanics (L, M, BoS, reactive delay)
           </span>
-          <button id="btn-lit-details" class="btn-link" type="button">References &amp; Model ▴</button>
+          <button id="btn-lit-details" class="btn-link" type="button">Details [1–4] ▴</button>
         </div>
 
-        <!-- Expandable Literature Popover -->
-        <div id="lit-popover" class="lit-popover hidden" role="dialog" aria-label="Biomechanical Model References">
+        <!-- Expandable Stepping Rationale, Individual Mechanics & Literature Popover -->
+        <div id="lit-popover" class="lit-popover hidden" role="dialog" aria-label="Stepping Estimate Rationale and References">
           <div class="lit-pop-hdr">
-            <span>Biomechanical Stepping-Threshold Model &amp; Literature</span>
+            <span>Stepping Estimate — Individual Mechanics, Reasoning &amp; Test Perturbations [1–4]</span>
             <button id="btn-lit-close" class="btn-mini" type="button">✕</button>
           </div>
           <div class="lit-pop-body">
+            <div class="lit-mech-box">
+              <strong>Individual Subject Mechanics:</strong>
+              Stepping responses depend substantially on the mechanics of the individual — leg length <code>L</code> (pendulum eigenfrequency <code>ω₀</code>), foot length / stance base-of-support (<code>BoS</code>), body mass <code>M</code>, ankle torque capacity, neuromuscular reaction latency (<code>~120 ms</code>), and instruction/fear-of-falling.
+              <div id="lit-mech-live" class="lit-mech-live mono"></div>
+            </div>
             <p class="lit-eq">
-              1D Linear Inverted Pendulum under support-surface translation <code>p(t)</code>:
-              <code>ẍ<sub>rel</sub> = ω₀²(x<sub>rel</sub> − u<sub>CoP</sub>) − p̈(t)</code>,
-              <code>ω₀ = √(g / l<sub>eff</sub>)</code> with <code>l<sub>eff</sub> = 1.24·L</code>,
-              open-loop reactive delay <code>t<sub>react</sub> = 120 ms</code>, Extrapolated CoM
-              <code>XcoM = x<sub>rel</sub> + v<sub>rel</sub>/ω₀</code>, Margin of Stability
-              <code>MoS = b<sub>BoS</sub> − |XcoM|</code> (heel BoS for <code>+surge</code> backward fall,
-              toe BoS for <code>−surge</code> forward fall, lateral BoS for <code>±sway</code>).
-              Dashed threshold lines mark the exact <code>v<sub>peak</sub></code> and <code>a<sub>peak</sub></code> where <code>min MoS = 0</code>.
+              <strong>Model reasoning ([1] LIPM + XcoM):</strong>
+              Under platform translation <code>p(t)</code>, relative CoM motion follows
+              <code>ẍ<sub>rel</sub> = ω₀²(x<sub>rel</sub> − u<sub>CoP</sub>) − p̈(t)</code> with
+              <code>l<sub>eff</sub> = 1.24·L</code> and <code>ω₀ = √(g / l<sub>eff</sub>)</code>.
+              After a <code>120 ms</code> open-loop delay, CoP shifts up to the BoS edge (heel for <code>+Surge</code> backward fall, forefoot for <code>−Surge</code> forward fall, lateral foot border for <code>±Sway</code>).
+              A protective step is predicted when Extrapolated CoM <code>XcoM = x<sub>rel</sub> + v<sub>rel</sub>/ω₀</code> exits BoS (<code>min MoS = BoS − |XcoM| &lt; 0</code>). Dashed lines on the Velocity &amp; Accel plots show the exact threshold where <code>min MoS = 0</code>.
             </p>
-            <ul class="lit-list">
-              <li><strong>Hof, A. L., Gazendam, M. G. J., &amp; Sinke, W. E. (2005).</strong> The condition for dynamic stability. <em>Journal of Biomechanics</em>, 38(1), 1–8.</li>
-              <li><strong>Pai, Y.-C., &amp; Patton, J. (1997).</strong> Center of mass velocity-position predictions for balance control. <em>Journal of Biomechanics</em>, 30(4), 347–354.</li>
-              <li><strong>Maki, B. E., &amp; McIlroy, W. E. (1997).</strong> The role of limb movements in maintaining upright stance: the "change-in-support" strategy. <em>Physical Therapy</em>, 77(5), 488–507.</li>
-              <li><strong>Wang, Y., &amp; Srinivasan, M. (2014).</strong> Stepping in the direction of the fall: the next foot placement can be predicted from current upper body state in steady-state walking. <em>Biology Letters</em>, 10(9), 20140405.</li>
-              <li><strong>Joshi, V., &amp; Srinivasan, M. (2019).</strong> A controller for walking derived from how humans recover from perturbations. <em>Journal of the Royal Society Interface</em>, 16(157), 20190027.</li>
-            </ul>
+            <ol class="lit-list">
+              <li>
+                <strong>[1] Hof, Gazendam &amp; Sinke (2005)</strong> — <em>The condition for dynamic stability</em>, J. Biomech. 38(1):1–8.
+                <br><span class="lit-note"><strong>Why used:</strong> Primary analytical model behind this estimate (<code>XcoM</code> &amp; Margin of Stability <code>MoS</code>). Shows mathematically that once CoM state crosses the BoS boundary, feet-in-place ankle torque cannot stop a fall and a step is required. Validated on standing and walking stability boundaries.</span>
+              </li>
+              <li>
+                <strong>[2] Pai &amp; Patton (1997)</strong> — <em>Center of mass velocity-position predictions for balance control</em>, J. Biomech. 30(4):347–354.
+                <br><span class="lit-note"><strong>Reasoning &amp; test perturbations:</strong> Computes the feasible CoM position–velocity boundary for feet-in-place recovery under finite ankle torque and foot–floor friction limits. Tested on sagittal-plane standing perturbations (forward/backward waist pulls &amp; horizontal translations, ~50–150 mm, ~150–450 mm/s), confirming steps occur when CoM state exits the feasible region.</span>
+              </li>
+              <li>
+                <strong>[3] Maki &amp; McIlroy (1997)</strong> — <em>The role of limb movements in maintaining upright stance ("change-in-support")</em>, Phys. Ther. 77(5):488–507 (with McIlroy &amp; Maki 1993).
+                <br><span class="lit-note"><strong>Reasoning &amp; test perturbations:</strong> Classic human stepping experiments on translating force-plate platforms using sudden AP &amp; ML translations of <strong>60–150 mm</strong>, peak velocities <strong>150–400 mm/s</strong>, and peak accelerations <strong>0.15–0.40 g</strong> (~300–600 ms). Showed backward falls (<code>+Surge</code>, shorter heel BoS) trigger steps at lower speeds than forward falls (<code>−Surge</code>, longer forefoot BoS), and unconstrained subjects often step earlier than the strict mechanical limit.</span>
+              </li>
+              <li>
+                <strong>[4] Wang &amp; Srinivasan (2014)</strong> (<em>Biol. Lett.</em> 10:20140405) &amp; <strong>Joshi &amp; Srinivasan (2019)</strong> (<em>J. R. Soc. Interface</em> 16:20190027).
+                <br><span class="lit-note"><strong>Reasoning &amp; test perturbations:</strong> Human pelvis-impulse and treadmill belt-velocity perturbation experiments demonstrating that corrective foot placement scales linearly with CoM position and velocity (<code>XcoM</code>-like state feedback, <code>R² ≈ 0.8</code>), directly scaled by individual leg length <code>L</code> and body mechanics.</span>
+              </li>
+            </ol>
           </div>
         </div>
       </div>

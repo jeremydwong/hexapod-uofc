@@ -319,6 +319,7 @@ class TestBuilderHttpEndpoints(unittest.TestCase):
             picked_holder = {"path": None}
             srv = web_builder.BuilderWebServer(
                 bind=False,
+                state_path=tmp / "builder_state.json",
                 open_dialog_fn=lambda _init_dir: picked_holder["path"],
             )
             app = srv.app
@@ -470,6 +471,38 @@ class TestBuilderHttpEndpoints(unittest.TestCase):
                 raise
         finally:
             srv.close()
+
+    def test_builder_state_stub_persistence_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            st_path = tmp / "expt_builder_state.json"
+
+            srv1 = web_builder.BuilderWebServer(bind=False, state_path=st_path)
+            code, _hdrs, raw = _dispatch(srv1.app, "/api/state", "POST", {
+                "preset": "predictability_2x2",
+                "home_xyz_mm": [0.0, 0.0, -20.0],
+                "defaults": {"peak_speed_mm_s": 225.0, "cop_radius_mm": 35.0},
+                "seed": 42,
+                "subject": {"leg_length_cm": 96.0, "body_mass_kg": 82.0},
+                "view": {"show_kite": False, "camera_preset": "top"},
+            })
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(raw.decode("utf-8"))["ok"])
+            self.assertTrue(st_path.is_file())
+
+            # Fresh server restores remembered defaults, subject mechanics, and view
+            srv2 = web_builder.BuilderWebServer(bind=False, state_path=st_path)
+            code, _hdrs, raw = _dispatch(srv2.app, "/api/init", "GET")
+            self.assertEqual(code, 200)
+            init2 = json.loads(raw.decode("utf-8"))
+            self.assertEqual(init2["initial_config"]["home_xyz_mm"], [0.0, 0.0, -20.0])
+            self.assertEqual(init2["initial_config"]["defaults"]["peak_speed_mm_s"], 225.0)
+            self.assertEqual(init2["initial_config"]["defaults"]["cop_radius_mm"], 35.0)
+            self.assertEqual(init2["initial_config"]["seed"], 42)
+            self.assertEqual(init2["builder_state"]["subject"]["leg_length_cm"], 96.0)
+            self.assertEqual(init2["builder_state"]["subject"]["body_mass_kg"], 82.0)
+            self.assertFalse(init2["builder_state"]["view"]["show_kite"])
+            self.assertEqual(init2["builder_state"]["view"]["camera_preset"], "top")
 
     def test_builder_cli_defaults_to_web_ui(self):
         with mock.patch("uofc_hexa.expt.web_builder.run_web_builder") as mock_run:

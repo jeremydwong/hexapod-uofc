@@ -20,6 +20,44 @@ from uofc_hexa.expt import protocol
 ADXL354_DEFAULT_V_PER_G = 0.400
 
 GUI_STATE_FILENAME = "expt_gui_state.json"
+BUILDER_STATE_FILENAME = "expt_builder_state.json"
+
+DEFAULT_BUILDER_STATE: dict[str, Any] = {
+    "protocol_path": "",
+    "preset": "predictability_2x2",
+    "home_xyz_mm": [0.0, 0.0, 0.0],
+    "return_mode": "return_always",
+    "stationkeep": {
+        "margin_mm": 25.0,
+        "center_bias": 0.0,
+        "max_consecutive_dir": 3,
+        "feedback_window_s": 0.0,
+    },
+    "defaults": {
+        "peak_speed_mm_s": 150.0,
+        "thresh_seconds_cop_stable": 1.0,
+        "cop_radius_mm": 30.0,
+        "cop_sd_mm": 5.0,
+        "max_wait_s": 6.0,
+    },
+    "cues": {
+        "enabled": False,
+        "beeps": 2,
+        "interval_s": 0.5,
+        "white_noise": True,
+    },
+    "seed": 0,
+    "subject": {
+        "leg_length_cm": 90.0,
+        "body_mass_kg": 75.0,
+    },
+    "view": {
+        "show_reach": True,
+        "show_kite": True,
+        "show_walk": True,
+        "camera_preset": "3d",
+    },
+}
 
 DEFAULT_GUI_STATE: dict[str, Any] = {
     "protocol_path": "",
@@ -119,6 +157,48 @@ def save_gui_state(patch: dict[str, Any], path: str | Path | None = None) -> dic
     p = Path(path) if path is not None else default_gui_state_path(create=True)
     with _IO_LOCK:
         current = load_gui_state(p)
+        merged = deep_merge(current, patch if isinstance(patch, dict) else {})
+        clean = _sanitize_json_value(merged)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.name}.tmp")
+        payload = json.dumps(clean, indent=2, allow_nan=False) + "\n"
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
+        return copy.deepcopy(clean)
+
+
+def default_builder_state_path(create: bool = False) -> Path:
+    """Return `<Documents>/hexapod/expt_builder_state.json`, creating the folder if requested."""
+    return protocol.default_protocol_dir(create=create) / BUILDER_STATE_FILENAME
+
+
+def load_builder_state(path: str | Path | None = None) -> dict[str, Any]:
+    """Safely load Experiment Builder state JSON and deep-merge into `DEFAULT_BUILDER_STATE`."""
+    p = Path(path) if path is not None else default_builder_state_path(create=False)
+    if not p.is_file():
+        return copy.deepcopy(DEFAULT_BUILDER_STATE)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return copy.deepcopy(DEFAULT_BUILDER_STATE)
+    if not isinstance(raw, dict):
+        return copy.deepcopy(DEFAULT_BUILDER_STATE)
+    return deep_merge(DEFAULT_BUILDER_STATE, raw)
+
+
+def save_builder_state(patch: dict[str, Any], path: str | Path | None = None) -> dict[str, Any]:
+    """Deep-merge `patch` into existing Experiment Builder state on disk and atomically write JSON."""
+    p = Path(path) if path is not None else default_builder_state_path(create=True)
+    with _IO_LOCK:
+        current = load_builder_state(p)
         merged = deep_merge(current, patch if isinstance(patch, dict) else {})
         clean = _sanitize_json_value(merged)
         p.parent.mkdir(parents=True, exist_ok=True)

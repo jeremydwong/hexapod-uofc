@@ -36,7 +36,7 @@ import time
 
 import numpy as np
 
-from uofc_hexa.expt import command, dashboard, fsm, protocol, scene3d
+from uofc_hexa.expt import command, dashboard, fsm, gui_state as gui_state_mod, protocol, scene3d
 from uofc_hexa.hexapod.reachability import Reachability
 
 DEFAULT_PORT = 7075
@@ -894,17 +894,29 @@ class BuilderWebServer:
         preset_name: str | None = None,
         port: int = DEFAULT_PORT,
         web_dir: Path | None = None,
+        state_path: str | Path | None = None,
         open_dialog_fn=None,
         save_file_dialog_fn=None,
         save_dir_dialog_fn=None,
         bind: bool = True,
     ):
         self.web_dir = Path(web_dir) if web_dir is not None else WEB_DIR
+        self._state_path: Path | None = Path(state_path) if state_path is not None else None
         self._open_dialog_fn = open_dialog_fn if callable(open_dialog_fn) else dashboard.open_protocol_file_dialog
         self._save_file_dialog_fn = save_file_dialog_fn if callable(save_file_dialog_fn) else open_save_file_dialog
         self._save_dir_dialog_fn = save_dir_dialog_fn if callable(save_dir_dialog_fn) else open_save_dir_dialog
         self._dialog_lock = threading.Lock()
         self._extra_dirs: list[Path] = []
+
+        self.builder_state: dict = copy.deepcopy(gui_state_mod.DEFAULT_BUILDER_STATE)
+        state_file_exists = False
+        try:
+            sp = self._state_path or gui_state_mod.default_builder_state_path(create=False)
+            state_file_exists = sp.is_file()
+            if state_file_exists:
+                self.builder_state = gui_state_mod.load_builder_state(sp)
+        except OSError:
+            state_file_exists = False
 
         self.initial_path: str | None = None
         self.initial_config: dict | None = None
@@ -923,8 +935,31 @@ class BuilderWebServer:
             _pid, _lbl, cfg = get_preset_config(preset_name)
             self.initial_config = cfg
         else:
-            _pid, _lbl, cfg = get_preset_config("predictability_2x2")
-            self.initial_config = cfg
+            loaded_saved = False
+            if state_file_exists:
+                saved_proto = str(self.builder_state.get("protocol_path") or "").strip()
+                if saved_proto:
+                    try:
+                        cand = Path(saved_proto).expanduser()
+                        if cand.is_file():
+                            _name, _trials, spec = protocol.load_full(cand)
+                            self.initial_path = str(cand.resolve())
+                            self.initial_config = _normalize_builder_config(protocol.infer_builder_config(spec))
+                            self.initial_spec = spec
+                            self.initial_timeline = build_experiment_timeline(spec)
+                            self._remember_dir(cand.parent)
+                            loaded_saved = True
+                    except Exception:
+                        loaded_saved = False
+            if not loaded_saved:
+                saved_preset = str(self.builder_state.get("preset") or "predictability_2x2").strip() or "predictability_2x2"
+                try:
+                    _pid, _lbl, cfg = get_preset_config(saved_preset)
+                except ValueError:
+                    _pid, _lbl, cfg = get_preset_config("predictability_2x2")
+                if state_file_exists:
+                    cfg = self._apply_saved_defaults(cfg)
+                self.initial_config = cfg
 
         self.close_requested = threading.Event()
         self._closed = False
@@ -938,6 +973,38 @@ class BuilderWebServer:
         self.app = self.make_app()
         if bind:
             self._start_http_server(int(port))
+
+    def _apply_saved_defaults(self, cfg: dict) -> dict:
+        """Overlay remembered Setup defaults from `expt_builder_state.json` onto a starter preset."""
+        out = copy.deepcopy(cfg)
+        st = self.builder_state if isinstance(self.builder_state, dict) else {}
+        if isinstance(st.get("defaults"), dict):
+            out["defaults"] = {**(out.get("defaults") or {}), **st["defaults"]}
+        if isinstance(st.get("home_xyz_mm"), (list, tuple)) and len(st["home_xyz_mm"]) == 3:
+            try:
+                home_cand = [float(v) for v in st["home_xyz_mm"]]
+                protocol.validate_home(home_cand)
+                out["home_xyz_mm"] = home_cand
+            except Exception:
+                pass
+        if isinstance(st.get("stationkeep"), dict):
+            out["stationkeep"] = {**(out.get("stationkeep") or {}), **st["stationkeep"]}
+        if st.get("seed") is not None:
+            try:
+                out["seed"] = int(st["seed"])
+            except (TypeError, ValueError):
+                pass
+        return out
+
+    def _save_state_patch(self, patch: dict) -> dict:
+        """Persist a partial update to `<Documents>/hexapod/expt_builder_state.json` (best-effort)."""
+        if not isinstance(patch, dict):
+            return self.builder_state
+        try:
+            self.builder_state = gui_state_mod.save_builder_state(patch, path=self._state_path)
+        except OSError:
+            self.builder_state = gui_state_mod.deep_merge(self.builder_state, patch)
+        return self.builder_state
 
     def _remember_dir(self, path_or_dir: Path | str) -> None:
         try:
@@ -1020,6 +1087,10 @@ class BuilderWebServer:
 
         class InitHandler(tornado.web.RequestHandler):
             def get(self):
+                try:
+                    st_path = str((srv._state_path or gui_state_mod.default_builder_state_path(create=False)))
+                except OSError:
+                    st_path = ""
                 _write_json(self, {
                     "geometry": geometry_and_reach_payload(),
                     "presets": list_presets(),
@@ -1029,7 +1100,19 @@ class BuilderWebServer:
                     "initial_path": srv.initial_path,
                     "initial_spec": copy.deepcopy(srv.initial_spec),
                     "initial_timeline": copy.deepcopy(srv.initial_timeline),
+                    "builder_state": copy.deepcopy(srv.builder_state),
+                    "builder_state_path": st_path,
                 })
+
+        class StateHandler(tornado.web.RequestHandler):
+            def post(self):
+                try:
+                    body = _parse_json_body(self)
+                except Exception as exc:
+                    _write_json(self, {"ok": False, "error": f"Invalid JSON: {exc}"}, status=400)
+                    return
+                saved = srv._save_state_patch(body)
+                _write_json(self, {"ok": True, "builder_state": saved})
 
         class PresetHandler(tornado.web.RequestHandler):
             def post(self):
@@ -1041,6 +1124,7 @@ class BuilderWebServer:
                 except Exception as exc:
                     _write_json(self, {"ok": False, "name": "", "label": "", "config": None, "error": str(exc)}, status=400)
                     return
+                srv._save_state_patch({"protocol_path": "", "preset": pid})
                 _write_json(self, {"ok": True, "name": pid, "label": label, "config": cfg, "error": None})
 
         class OpenHandler(tornado.web.RequestHandler):
@@ -1095,6 +1179,11 @@ class BuilderWebServer:
                     checksum = float(command.table_sum(validated, home=home))
                     sk_stats = _compute_stationkeep_stats(spec, validated, home)
                     srv._remember_dir(resolved.parent)
+                    srv._save_state_patch({
+                        "protocol_path": str(resolved.resolve()),
+                        "home_xyz_mm": [round(float(v), 3) + 0.0 for v in home],
+                        "defaults": cfg.get("defaults") or {},
+                    })
                 except Exception as exc:
                     _write_json(self, {
                         "ok": False, "cancelled": False, "path": raw_path, "config": None,
@@ -1269,6 +1358,14 @@ class BuilderWebServer:
 
                     written = protocol.save_protocol(spec, out_path)
                     srv._remember_dir(written.parent)
+                    srv._save_state_patch({
+                        "protocol_path": str(written.resolve()),
+                        "home_xyz_mm": [round(float(v), 3) + 0.0 for v in home],
+                        "defaults": cfg.get("defaults") or {},
+                        "return_mode": cfg.get("return_mode") or "return_always",
+                        "stationkeep": cfg.get("stationkeep") or {},
+                        "seed": int(cfg.get("seed") or 0),
+                    })
                     _write_json(self, {
                         "ok": True,
                         "cancelled": False,
@@ -1295,6 +1392,7 @@ class BuilderWebServer:
         return tornado.web.Application([
             (r"/", IndexHandler),
             (r"/api/init", InitHandler),
+            (r"/api/state", StateHandler),
             (r"/api/preset", PresetHandler),
             (r"/api/open", OpenHandler),
             (r"/api/build", BuildHandler),

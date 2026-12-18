@@ -1369,18 +1369,60 @@ body {
   color: #fca5a5;
 }
 
-/* Coupled Profile Controls Bar */
-.kin-controls {
-  flex: 0 0 32px;
-  height: 32px;
+/* Read-Only Visualization Summary Bar */
+.kin-viz-bar {
+  flex: 0 0 26px;
+  height: 26px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 0 8px;
   background: #111923;
   border-bottom: 1px solid var(--border-subtle);
   overflow-x: auto;
   overflow-y: hidden;
+}
+
+.kin-ro-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(15, 23, 34, 0.85);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.kin-ro-chip strong {
+  color: #e2e8f0;
+  font-weight: 700;
+}
+
+.tt-seg-full {
+  display: flex;
+  width: 100%;
+}
+.tt-seg-full .mini-seg-btn {
+  flex: 1 1 0;
+  height: 24px;
+}
+
+.range-hint {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.tt-limit-warn {
+  margin-left: 0;
+  margin-top: 4px;
+  display: block;
+  text-align: left;
+  white-space: normal;
 }
 
 .kin-toggle-group,
@@ -1569,10 +1611,32 @@ body {
 
 .lit-pop-body {
   padding: 8px 10px;
-  max-height: 185px;
+  max-height: 265px;
   overflow-y: auto;
   font-size: 11px;
   color: #cbd5e1;
+}
+
+.lit-mech-box {
+  margin: 0 0 7px 0;
+  line-height: 1.45;
+  background: rgba(14, 165, 233, 0.10);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+.lit-mech-box code {
+  font-family: var(--font-mono);
+  color: #7dd3fc;
+  font-size: 10.5px;
+}
+.lit-mech-live {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(56, 189, 248, 0.25);
+  color: #bae6fd;
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 .lit-eq {
@@ -1591,13 +1655,25 @@ body {
 
 .lit-list {
   margin: 0;
-  padding-left: 16px;
+  padding-left: 18px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 .lit-list li {
-  line-height: 1.35;
+  line-height: 1.38;
+}
+.lit-note {
+  color: #94a3b8;
+  font-size: 10.5px;
+}
+.lit-note strong {
+  color: #cbd5e1;
+}
+.lit-note code {
+  font-family: var(--font-mono);
+  color: #7dd3fc;
+  font-size: 10px;
 }
 
 /* ==================== FULL-WIDTH BOTTOM SCRUBBER & TIMELINE BAR (~106px) ==================== */
