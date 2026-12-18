@@ -568,6 +568,188 @@ class TestProtocolAndBuilder(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_stationkeep_order_walk_and_home_xyz_roundtrip(self):
+        from uofc_hexa.hexapod.reachability import Reachability
+
+        trial_types = [
+            {"id": "ant", "label": "Ant +80", "axis": "surge", "distance_mm": 80.0, "peak_speed_mm_s": 200.0},
+            {"id": "post", "label": "Post -80", "axis": "surge", "distance_mm": -80.0, "peak_speed_mm_s": 200.0},
+            {"id": "right", "label": "Right +70", "axis": "sway", "distance_mm": 70.0, "peak_speed_mm_s": 180.0},
+            {"id": "left", "label": "Left -70", "axis": "sway", "distance_mm": -70.0, "peak_speed_mm_s": 180.0},
+        ]
+        blocks = [
+            {
+                "name": "WanderBlock",
+                "condition": "Stationkeep 2D",
+                "order_mode": "unpredictable_pseudo",
+                "delay_mode": "fixed",
+                "delay_s": 0.5,
+                "return_mode": "return_stationkeep",
+                "grade_feedback": True,
+                "stationkeep": {
+                    "margin_mm": 25.0,
+                    "center_bias": 0.3,
+                    "max_consecutive_dir": 2,
+                    "feedback_window_s": 1.2,
+                },
+                "counts": {"ant": 8, "post": 8, "right": 6, "left": 6},
+            },
+        ]
+        home = (0.0, 0.0, -20.0)
+        spec1 = protocol.build_protocol_spec(
+            "sk_study", "Stationkeep test", protocol.DEFAULT_DEFAULTS, trial_types, blocks,
+            seed=11, home_xyz_mm=home,
+        )
+        spec2 = protocol.build_protocol_spec(
+            "sk_study", "Stationkeep test", protocol.DEFAULT_DEFAULTS, trial_types, blocks,
+            seed=11, home_xyz_mm=home,
+        )
+        # Seeded determinism
+        self.assertEqual(spec1["trials"], spec2["trials"])
+        self.assertEqual(spec1["home_xyz_mm"], [0.0, 0.0, -20.0])
+
+        _, trials = protocol.validate_spec(spec1)
+        self.assertEqual(len(trials), 28)
+
+        # Counts & signs preserved exactly
+        from collections import Counter
+        cnts = Counter(t["trial_type"] for t in spec1["trials"])
+        self.assertEqual(cnts, {"ant": 8, "post": 8, "right": 6, "left": 6})
+
+        # Last trial forced to return_mode=0; earlier trials are stationkeep (1)
+        self.assertTrue(all(int(t["return_mode"]) == 1 for t in trials[:-1]))
+        self.assertEqual(int(trials[-1]["return_mode"]), 0)
+
+        # Feedback window min_pre_s applied after every graded trial (trials 2..28), 0 on trial 1
+        self.assertEqual(trials[0]["min_pre_s"], 0.0)
+        self.assertTrue(all(abs(t["min_pre_s"] - 1.2) < 1e-6 for t in trials[1:]))
+
+        # Verify every step is reachable at home [0, 0, -20], passes kite, and respects max_consecutive_dir=2
+        reach = Reachability.load()
+        pos = [0.0, 0.0]
+        last_dk = None
+        run = 0
+        for t in trials:
+            self.assertAlmostEqual(t["start_sway_mm"], pos[0], places=3)
+            self.assertAlmostEqual(t["start_surge_mm"], pos[1], places=3)
+            self.assertTrue(command.row_ok(t, home))
+            nxt = list(pos)
+            ax = int(t["axis"])
+            nxt[1 if ax == 1 else 0] += t["distance_mm"]
+            ok_step, bad = reach.path_reachable([home[0] + pos[0], home[1] + pos[1], home[2]],
+                                                [home[0] + nxt[0], home[1] + nxt[1], home[2]], margin_mm=25.0)
+            self.assertTrue(ok_step, f"step unreachable at {bad}")
+            ok_ret, bad_r = reach.path_reachable([home[0] + nxt[0], home[1] + nxt[1], home[2]],
+                                                 list(home), margin_mm=25.0)
+            self.assertTrue(ok_ret, f"return home unreachable at {bad_r}")
+            dk = (ax, 1 if t["distance_mm"] > 0 else -1)
+            run = run + 1 if dk == last_dk else 1
+            last_dk = dk
+            self.assertLessEqual(run, 2)
+            pos = nxt
+
+        # Diagnostics present in builder metadata
+        stats = spec1["builder"]["stationkeep_stats"]["WanderBlock"]
+        self.assertEqual(stats["n"], 28)
+        self.assertGreaterEqual(stats["min_margin_mm"], 25.0 - 1e-6)
+        self.assertIn("boundary_forced_pct", stats)
+        self.assertIn("boundary_forced_indices", stats)
+        self.assertEqual(len(stats["boundary_forced_indices"]), stats["boundary_forced_n"])
+
+        # Save, reload, infer_builder_config, and per-block roundtrip
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "sk_study.json"
+            protocol.save_protocol(spec1, out)
+            _, loaded_trials, loaded_spec = protocol.load_full(out)
+            self.assertEqual(len(loaded_trials), 28)
+            inferred = protocol.infer_builder_config(loaded_spec)
+            self.assertEqual(inferred["home_xyz_mm"], [0.0, 0.0, -20.0])
+            # Also infer from a stripped (builder-less) hand-edited spec
+            stripped = {k: v for k, v in loaded_spec.items() if k != "builder"}
+            inferred2 = protocol.infer_builder_config(stripped)
+            self.assertEqual(inferred2["home_xyz_mm"], [0.0, 0.0, -20.0])
+            self.assertEqual(inferred2["blocks"][0]["return_mode"], "return_stationkeep")
+            self.assertAlmostEqual(inferred2["blocks"][0]["stationkeep"]["feedback_window_s"], 1.2, places=3)
+
+        per_blk = protocol.build_per_block_specs(
+            "sk_study", "Stationkeep test", protocol.DEFAULT_DEFAULTS, trial_types, blocks,
+            seed=11, home_xyz_mm=home,
+        )
+        self.assertEqual(len(per_blk), 1)
+        self.assertEqual(per_blk[0][1]["home_xyz_mm"], [0.0, 0.0, -20.0])
+        self.assertIn("WanderBlock", per_blk[0][1]["builder"]["stationkeep_stats"])
+
+        # Duration estimate: stationkeep (with min_pre_s=0) is strictly shorter than return_always
+        sk_zero_pre = [{**t, "min_pre_s": 0.0} for t in trials]
+        ret_always = [{**t, "return_mode": 0.0, "start_sway_mm": 0.0, "start_surge_mm": 0.0, "min_pre_s": 0.0}
+                      for t in trials]
+        self.assertLess(
+            protocol.estimate_protocol_duration_s(sk_zero_pre),
+            protocol.estimate_protocol_duration_s(ret_always),
+        )
+
+    def test_stationkeep_backtracking_infeasible_aliases_and_home_limits(self):
+        # 1. Backtracking / dead-end avoidance: asymmetric large steps where naive order traps easily
+        tts = [
+            {"id": "p120", "label": "+120", "axis": "surge", "distance_mm": 120.0, "peak_speed_mm_s": 200.0},
+            {"id": "m120", "label": "-120", "axis": "surge", "distance_mm": -120.0, "peak_speed_mm_s": 200.0},
+        ]
+        seq, starts, stats = protocol.order_walk(
+            [("p120", 6), ("m120", 6)], tts, home=(0.0, 0.0, 0.0),
+            rng=np.random.default_rng(3),
+            cfg={"margin_mm": 25.0, "center_bias": 0.0, "max_consecutive_dir": 0},
+        )
+        self.assertEqual(len(seq), 12)
+        self.assertEqual(len(starts), 12)
+        self.assertGreater(stats["boundary_forced_n"], 0)
+
+        # 2. Infeasible multiset: 5 x +100 mm surge (500 mm total) cannot fit -> raises ValueError cleanly
+        tts_bad = [{"id": "p100", "label": "+100", "axis": "surge", "distance_mm": 100.0, "peak_speed_mm_s": 200.0}]
+        with self.assertRaises(ValueError):
+            protocol.order_walk([("p100", 5)], tts_bad, home=(0.0, 0.0, 0.0), rng=np.random.default_rng(0))
+
+        # 3. Fixed order: predictable_blocked 4 x +100 mm leaves workspace -> raises; alternating ±100 stays safe
+        blk_fail = {
+            "name": "BadBlocked", "order_mode": "predictable_blocked", "delay_mode": "none",
+            "return_mode": "return_stationkeep", "counts": {"p120": 4, "m120": 4},
+        }
+        with self.assertRaises(ValueError):
+            protocol.build_protocol_spec("f", "", protocol.DEFAULT_DEFAULTS, tts, [blk_fail])
+
+        blk_alt = {
+            "name": "GoodAlt", "order_mode": "alternating", "delay_mode": "none",
+            "return_mode": "return_stationkeep", "counts": {"p120": 4, "m120": 4},
+        }
+        spec_alt = protocol.build_protocol_spec("ok_alt", "", protocol.DEFAULT_DEFAULTS, tts, [blk_alt])
+        _, trials_alt = protocol.validate_spec(spec_alt)
+        self.assertEqual(len(trials_alt), 8)
+
+        # 4. validate_spec string aliases & automatic fill_start_poses for hand-written stationkeep JSON
+        hand_spec = {
+            "name": "hand_sk",
+            "home_xyz_mm": [0, 0, -20],
+            "defaults": protocol.DEFAULT_DEFAULTS,
+            "trials": [
+                {"axis": "surge", "distance_mm": 100, "random_s": 1.0, "return_mode": "return_stationkeep"},
+                {"axis": "surge", "distance_mm": 160, "random_s": 1.0, "return_mode": "stationkeep"},
+                {"axis": "surge", "distance_mm": -100, "random_s": 1.0, "return_mode": "return_always"},
+            ],
+        }
+        # Cumulative pose after trial 2 is +260 mm surge: valid at home_z = -20 (<= 268), invalid at home_z = 0 (> 248)
+        _, ht = protocol.validate_spec(hand_spec)
+        self.assertAlmostEqual(ht[1]["start_surge_mm"], 100.0)
+        self.assertAlmostEqual(ht[2]["start_surge_mm"], 260.0)
+
+        hand_spec_z0 = {**hand_spec, "home_xyz_mm": [0, 0, 0]}
+        with self.assertRaises(ValueError):
+            protocol.validate_spec(hand_spec_z0)
+
+        # 5. Bad home_xyz_mm rejected; validate_trial_type respects home_z
+        with self.assertRaises(ValueError):
+            protocol.validate_spec({**hand_spec, "home_xyz_mm": [0, 0, -40]})
+        self.assertTrue(len(protocol.validate_trial_type({"axis": "surge", "distance_mm": 265, "peak_speed_mm_s": 200}, home_z=0.0)) > 0)
+        self.assertEqual(protocol.validate_trial_type({"axis": "surge", "distance_mm": 265, "peak_speed_mm_s": 200}, home_z=-20.0), [])
+
 
 if __name__ == "__main__":
     unittest.main()

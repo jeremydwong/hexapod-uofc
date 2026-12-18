@@ -1,27 +1,33 @@
 function test_host_rx(cmd_file, state_file)
 %TEST_HOST_RX Desktop test of host_rx -> cop_from_plates -> fsm_expt -> pack_state (no Simulink).
-%   test_host_rx()                       builds its own command packets from trials_example.csv
-%   test_host_rx(cmd_file, state_file)   replays command bytes (112 per packet, one packet per
+%   test_host_rx()                       builds its own v2 command packets from trials_example.csv
+%                                        and runs v2 kite, home_xyz_mm and start_code=2 checks
+%   test_host_rx(cmd_file, state_file)   replays command bytes (168 per packet, one packet per
 %                                        10 ms, e.g. written by Python) and writes every state
 %                                        packet's bytes to state_file, to check both byte layouts
-%   Checks: rows load, a bad row is rejected, Start is gated on a complete table, every
-%   trial runs, the state packet is 312 bytes with the right magic, and cop_from_plates
-%   tares, re-tares on a CAL_TARE_SEQ change and puts a one-plate load at that plate's centre.
+%   Checks: rows load, bad on-axis & off-axis kite rows are rejected, bad home rejects all rows,
+%   home change clears table & widens limits for lowered home [-30 -15], table_sum includes home,
+%   start_code 2 passes through, every trial runs, the state packet is 360 bytes with the right
+%   magic, and cop_from_plates tares, re-tares on CAL_TARE_SEQ and puts a one-plate load at centre.
 
 here = fileparts(mfilename('fullpath'));
 addpath(here);
 P = expt_params();
 cal = expt_cal();
 check_cop(cal, P);
+if nargin < 1
+    check_v2_safety(P);
+end
 clear host_rx fsm_expt cop_from_plates sync_ttl     % reset persistent state
 dt = P.dt;
+CMD_BYTES = 168;                                    % 21 doubles (v2)
 
 if nargin < 1
     [TT, n] = load_trials(fullfile(here, 'trials_example.csv'), P);
-    cmds = make_commands(TT, n, P, 90);    % 90 s of commands, Start from 1 s
+    cmds = make_commands(TT, n, [0 0 0], P, 90);    % 90 s of commands, Start from 1 s
 else
     fid = fopen(cmd_file, 'r'); raw = fread(fid, Inf, '*uint8'); fclose(fid);
-    cmds = reshape(raw, 112, []);
+    cmds = reshape(raw, CMD_BYTES, []);
     n = [];
 end
 
@@ -40,9 +46,9 @@ rejected_seen = false;
 for i = 1:n_steps
     t = (i - 1) * dt;
     if mod(i - 1, 10) == 0
-        data = cmds(:, (i - 1) / 10 + 1); len = 112;
+        data = cmds(:, (i - 1) / 10 + 1); len = CMD_BYTES;
     else
-        data = zeros(112, 1, 'uint8'); len = 0;
+        data = zeros(CMD_BYTES, 1, 'uint8'); len = 0;
     end
     [start, host_ok, TTt, n_trials, n_loaded, table_sum, cmd_seq, n_rejected] = host_rx(t, data, len, P);
     rejected_seen = rejected_seen || n_rejected > 0;
@@ -87,18 +93,54 @@ else
 end
 end
 
-function cmds = make_commands(TT, n, P, seconds)
-% 100 Hz command packets: rows round robin until Start at 1 s, then Start = 1.
+function pkt = pack_cmd(seq, start_c, n, r, row, home, P)
+v = [P.cmd_magic; P.cmd_version; seq; start_c; n; r; row(:); home(:)];
+pkt = typecast(double(v), 'uint8');
+end
+
+function cmds = make_commands(TT, n, home, P, seconds)
+% 100 Hz v2 command packets: rows round robin until Start at 1 s, then Start = 1.
 m = round(seconds * 100);
-cmds = zeros(112, m, 'uint8');
+cmds = zeros(168, m, 'uint8');
 for i = 1:m
-    start = i > 100;
+    start = double(i > 100);
     r = mod(i - 1, n) + 1;
     row = TT(r, :);
-    if start, r = 0; row = zeros(1, 8); end
-    v = [P.cmd_magic; P.cmd_version; i; start; n; r; row(:)];
-    cmds(:, i) = typecast(v, 'uint8');
+    if start, r = 0; row = zeros(1, 12); end
+    cmds(:, i) = pack_cmd(i, start, n, r, row, home, P);
 end
+end
+
+function check_v2_safety(P)
+% Check v2 kite rejection, home_ok, home-change reset, widened low-home limits, table_sum & start=2.
+clear host_rx
+good_row = [1.0, 1, 100, 200, 1.0, 20, 5, 5.0, 1, 0, 0, 0];
+% 1. Off-axis corner (start [200, 0] + surge 200 -> [200, 200]) must be rejected by kite
+kite_bad = [1.0, 1, 200, 200, 1.0, 20, 5, 5.0, 1, 200, 0, 0];
+[~, ~, ~, ~, nl, ~, ~, nr] = host_rx(0.01, pack_cmd(1, 0, 1, 1, kite_bad, [0 0 0], P), 168, P);
+assert(nl == 0 && nr == 1, 'off-axis kite violation [200, 200] was not rejected');
+
+% 2. Bad home heave (-40 mm) must reject even a gentle row
+[~, ~, ~, ~, nl, ~, ~, nr] = host_rx(0.02, pack_cmd(2, 0, 1, 1, good_row, [0 0 -40], P), 168, P);
+assert(nl == 0 && nr == 1, 'home heave -40 mm must reject row');
+
+% 3. Load valid row at home [0 0 0], then change home to [0 0 -20] -> table clears and accepts +265 mm surge
+[~, ~, ~, ~, nl, tsum0] = host_rx(0.03, pack_cmd(3, 0, 1, 1, good_row, [0 0 0], P), 168, P);
+assert(nl == 1, 'good_row at home [0 0 0] should load');
+% Change home without sending row -> clears table
+[~, ~, ~, ~, nl_clr] = host_rx(0.04, pack_cmd(4, 0, 1, 0, zeros(1, 12), [0 0 -20], P), 168, P);
+assert(nl_clr == 0, 'changing home must clear previously loaded rows');
+wide_row = [1.0, 1, 265, 200, 1.0, 20, 5, 5.0, 0, 0, 0, 0];
+[~, ~, ~, ~, nl_w, tsum_w] = host_rx(0.05, pack_cmd(5, 0, 1, 1, wide_row, [0 0 -20], P), 168, P);
+assert(nl_w == 1, 'surge +265 mm should be accepted at home heave -20 mm');
+expected_sum = 0 + 0 + 3 * (-20) + sum(wide_row .* (12 * 1 + (1:12)));
+assert(abs(tsum_w - expected_sum) < 1e-9 && tsum_w ~= tsum0, 'table_sum must include home');
+
+% 4. start_code = 2 passes through when table is complete & host_ok
+[st2, ok2] = host_rx(0.06, pack_cmd(6, 2, 1, 0, zeros(1, 12), [0 0 -20], P), 168, P);
+assert(ok2 == 1 && st2 == 2, 'start_code = 2 must pass through host_rx');
+clear host_rx
+disp('host_rx v2 safety checks OK: kite, bad home, home-change reset, low-home limits, table_sum, start=2.');
 end
 
 function check_cop(cal, P)

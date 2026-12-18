@@ -74,7 +74,7 @@ rx = [mdl '/UDP Rx'];
 add_block(udp_block('UDP Receive'), rx, 'Position', [40 230 200 300]);
 set_param(rx, 'useHostTargetConn', 'on');   % bind to the host-target link, not the block's 10.10.10.x default
 checks{end + 1} = set_any(rx, {'localPort', 'ipPort', 'port'}, num2str(net.cmd_port));
-checks{end + 1} = set_any(rx, {'rcvWidth', 'receiveWidth', 'width', 'dataWidth', 'outputWidth', 'maxLength', 'msgLength'}, '112');
+checks{end + 1} = set_any(rx, {'rcvWidth', 'receiveWidth', 'width', 'dataWidth', 'outputWidth', 'maxLength', 'msgLength'}, '168');
 checks{end + 1} = set_any(rx, {'sampleTime', 'ts'}, num2str(P.dt));
 
 % --- MATLAB Function blocks (bodies pasted from the .m files) ---
@@ -92,9 +92,9 @@ if numel(ph.Outport) >= 2
     add_line(mdl, 'UDP Rx/2', 'host_rx/3', 'autorouting', 'on');
 else
     % host_rx is safe with a held last packet (seq unchanged = no heartbeat, rows idempotent).
-    add_block('simulink/Sources/Constant', [mdl '/RxLen'], 'Value', '112', 'Position', [220 300 250 320]);
+    add_block('simulink/Sources/Constant', [mdl '/RxLen'], 'Value', '168', 'Position', [220 300 250 320]);
     add_line(mdl, 'RxLen/1', 'host_rx/3', 'autorouting', 'on');
-    checks{end + 1} = 'UDP Rx has no length output: using a constant 112 (OK, see host_rx.m)';
+    checks{end + 1} = 'UDP Rx has no length output: using a constant 168 (OK, see host_rx.m)';
 end
 % The IO324 block has one output port per channel: mux them into the volts vector.
 ph = get_param([mdl '/AnalogIn'], 'PortHandles');

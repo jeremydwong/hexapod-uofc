@@ -73,15 +73,18 @@ def main():
                 except BlockingIOError:
                     pass
                 if standalone:
-                    h = {"start": t >= args.start_after, "host_ok": True, "trials": None,
+                    h = {"start": 1 if t >= args.start_after else 0, "host_ok": True, "trials": None,
                          "n_trials": len(standalone), "n_loaded": len(standalone),
-                         "table_sum": command.table_sum(standalone), "cmd_seq": 0, "n_rejected": 0}
+                         "table_sum": command.table_sum(standalone), "cmd_seq": 0, "n_rejected": 0,
+                         "home": (0.0, 0.0, 0.0)}
                 else:
                     h = rx.step(t, cmd)
-                    if (h["host_ok"], h["n_loaded"], h["start"]) != last_host:
-                        last_host = (h["host_ok"], h["n_loaded"], h["start"])
+                    key = (h["host_ok"], h["n_loaded"], h["start"], h["home"])
+                    if key != last_host:
+                        last_host = key
+                        home_tag = f", home {list(h['home'])}" if any(abs(v) > 1e-9 for v in h["home"]) else ""
                         print(f"t={t:7.2f}s host_ok {int(h['host_ok'])}, table {h['n_loaded']}/{h['n_trials']} "
-                              f"(rejected {h['n_rejected']}), start {int(h['start'])}")
+                              f"(rejected {h['n_rejected']}), start {int(h['start'])}{home_tag}")
                 # quiet stance sway (OU process), then the response to platform displacement
                 sway += -sway * DT / tau_sway + args.sway_sd * np.sqrt(2 * DT / tau_sway) * rng.standard_normal(2)
                 platform = fsm.sp_last[:2]  # [sway, surge]
@@ -92,7 +95,7 @@ def main():
                 settled += (platform - settled) * DT / args.recover_s
                 cop = stance + sway - args.gain * (platform - settled)
                 out = fsm.step(t, start=h["start"], host_ok=h["host_ok"], cop_xy=cop, fz_total=args.fz,
-                               trials=None if standalone or h["start"] else h["trials"])
+                               trials=None if standalone or h["start"] != 0 else h["trials"])
                 out.update({k: h[k] for k in ("n_trials", "n_loaded", "table_sum", "cmd_seq", "n_rejected")},
                            host_ok=float(h["host_ok"]), magic=packet.MAGIC, version=packet.VERSION, seq=seq)
                 ai = 0.002 * rng.standard_normal(12)

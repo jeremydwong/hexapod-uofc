@@ -13,8 +13,20 @@ Protocols created by the Experiment Builder (`hexapod-expt-builder`) also includ
 ``builder`` section (templates, blocks, seed) and optional ``cues`` metadata so they can
 be reopened and edited, while remaining 100% compatible with ``load()`` and ``run_expt.py``.
 
-axis is "surge" (+ front) or "sway" (+ right), or 1 / 2 as in the CSV. Every trial is a move
-out from home and a return to home (fsm_expt.m). The keys are fsm.COLUMNS.
+axis is "surge" (+ front) or "sway" (+ right), or 1 / 2 as in the CSV. The keys are fsm.COLUMNS.
+distance_mm is the signed step of the perturbation, from the trial's start pose.
+
+Home and return mode (command packet v2, fsm_expt.m):
+  "home_xyz_mm": [sway, surge, heave]   protocol-wide platform home (mm), default [0, 0, 0]; the
+                                        Speedgoat setpoint is relative to it, the relay sends home + sp.
+                                        Absent = inherit the session's home (e.g. the Cal Accel sweep).
+  per trial "return_mode": 0 / "return_always" (glide home after WAIT_COP, the default) or
+                           1 / "return_stationkeep" (hold; the next trial starts from here).
+  per trial "start_sway_mm", "start_surge_mm": start pose relative to home (filled by walking the
+                           trial list when absent; the FSM glides there first if it is elsewhere).
+  per trial "min_pre_s":   minimum PRE_COP dwell before Beep 1 (post-trial feedback window).
+Builder blocks may set "return_mode": "return_stationkeep" and "stationkeep": {...} (see
+STATIONKEEP_DEFAULTS); order_walk() then orders the block so every pose stays reachable.
 
 Run: uv run hexapod-expt-protocol demo --out experiments/demo_surge.json
      uv run hexapod-expt-protocol show experiments/demo_surge.json
@@ -38,10 +50,23 @@ import sys
 import numpy as np
 
 from uofc_hexa.expt import command
-from uofc_hexa.expt.fsm import COLUMNS, LIMITS_MM
+from uofc_hexa.expt.fsm import COLUMNS, LEGACY_COLUMNS, LIMITS_MM, POSE_TOL_MM, axis_index, home_ok, limits_for_home
 
 AXES = {"surge": 1, "sway": 2, 1: 1, 2: 2}
 AXIS_NAMES = {1: "surge", 2: "sway"}
+HOME_DEFAULT = (0.0, 0.0, 0.0)
+RETURN_MODES = ("return_always", "return_stationkeep")
+_RETURN_MODE_ALIASES = {
+    "return_always": 0, "return": 0, "always": 0, "0": 0,
+    "return_stationkeep": 1, "stationkeep": 1, "no_return": 1, "1": 1,
+}
+STATIONKEEP_DEFAULTS = {
+    "margin_mm": 25.0,  # Reachability margin at the home heave for every pose and straight move
+    "center_bias": 0.0,  # 0 = unbiased; 1 = strongly prefer steps that move back toward home
+    "max_consecutive_dir": 3,  # max run of same (axis, sign) steps; 0 = no limit
+    "feedback_window_s": 0.0,  # min_pre_s after a graded trial (speech before the next Beep 1)
+    "max_nodes": 200000,  # search budget of order_walk
+}
 GRAVITY_M_S2 = 9.80665
 PLATFORM_MAX_ACCEL_G = 0.66  # PS-6TL-350 horizontal surge/sway tech-sheet peak acceleration
 SMOOTHSTEP_PEAK_VEL = 1.875
@@ -276,8 +301,75 @@ def sanitize_filename(text: str, fallback: str = "protocol") -> str:
     return cleaned or fallback
 
 
-def validate_spec(spec: dict, fallback_name: str = "protocol") -> tuple[str, list[dict]]:
-    """Validate an in-memory protocol spec dict; returns (name, validated 8-column trials)."""
+def parse_return_mode(value) -> int:
+    """'return_always' / 'return_stationkeep' (or 0 / 1, and a few aliases) -> TT column 9 value."""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        if float(value) in (0.0, 1.0):
+            return int(value)
+        raise ValueError(f"return_mode must be 0 or 1, not {value!r}")
+    key = str(value).strip().lower()
+    if key in _RETURN_MODE_ALIASES:
+        return _RETURN_MODE_ALIASES[key]
+    raise ValueError(f"return_mode must be one of {RETURN_MODES}, not {value!r}")
+
+
+def return_mode_name(value) -> str:
+    return RETURN_MODES[parse_return_mode(value)]
+
+
+def validate_home(home) -> tuple[float, float, float]:
+    """[sway, surge, heave] mm -> tuple; raises unless the Speedgoat would accept it (fsm.home_ok)."""
+    try:
+        h = tuple(float(v) for v in home)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"home_xyz_mm must be [sway, surge, heave] mm, not {home!r}") from exc
+    if len(h) != 3:
+        raise ValueError(f"home_xyz_mm must be [sway, surge, heave] mm, not {home!r}")
+    if not home_ok(h):
+        from uofc_hexa.expt.fsm import HOME_HEAVE_MM, HOME_XY_MAX_MM
+        raise ValueError(f"home_xyz_mm {list(h)} outside the safe home range (heave {HOME_HEAVE_MM[0]:g}.."
+                         f"{HOME_HEAVE_MM[1]:g} mm, |sway|, |surge| <= {HOME_XY_MAX_MM:g} mm)")
+    return h
+
+
+def protocol_home(spec: dict | None, default=None):
+    """The spec's validated home_xyz_mm tuple, or `default` when absent (None = inherit the session home)."""
+    raw = (spec or {}).get("home_xyz_mm") if isinstance(spec, dict) else None
+    if raw is None:
+        return None if default is None else validate_home(default)
+    return validate_home(raw)
+
+
+def fill_start_poses(trials: list[dict]) -> list[dict]:
+    """Fill missing start_sway_mm / start_surge_mm by walking the list (in place; returns it).
+
+    The walk starts at home; a trial moves distance_mm along its axis from its start pose;
+    after a return_always trial (and after the last trial) the platform is back home.
+    Rows that already carry a start pose keep it (the walk continues from there).
+    """
+    pos = [0.0, 0.0]  # [sway, surge] relative to home
+    for i, row in enumerate(trials):
+        if "start_sway_mm" in row or "start_surge_mm" in row:
+            pos = [float(row.get("start_sway_mm", 0.0)), float(row.get("start_surge_mm", 0.0))]
+        row["start_sway_mm"] = round(pos[0], 6) + 0.0
+        row["start_surge_mm"] = round(pos[1], 6) + 0.0
+        pos = list(pos)
+        pos[axis_index(AXES[row["axis"]])] += float(row["distance_mm"])
+        if parse_return_mode(row.get("return_mode", 0)) == 0 or i == len(trials) - 1:
+            pos = [0.0, 0.0]
+    return trials
+
+
+def validate_spec(spec: dict, fallback_name: str = "protocol", home=None) -> tuple[str, list[dict]]:
+    """Validate an in-memory protocol spec dict; returns (name, validated 12-column trials).
+
+    Rows are checked against the Speedgoat's limits at the spec's home_xyz_mm (or `home` when the
+    spec has none, e.g. a Cal Accel sweep inheriting the session home; default [0, 0, 0]).
+    """
     if not isinstance(spec, dict):
         raise ValueError("protocol JSON root must be an object")
     raw_trials = spec.get("trials")
@@ -286,25 +378,43 @@ def validate_spec(spec: dict, fallback_name: str = "protocol") -> tuple[str, lis
     defaults = spec.get("defaults", {})
     if not isinstance(defaults, dict):
         raise ValueError("'defaults' must be an object")
+    h = protocol_home(spec, default=home if home is not None else HOME_DEFAULT)
 
-    trials = []
+    merged = []
     for i, t in enumerate(raw_trials, 1):
         if not isinstance(t, dict):
             raise ValueError(f"trial {i}: must be an object")
         row = {**defaults, **t}
         row.setdefault("max_wait_s", 0.0)
+        row.setdefault("min_pre_s", 0.0)
         if row.get("axis") not in AXES:
             raise ValueError(f"trial {i}: axis must be surge or sway, not {row.get('axis')!r}")
         row["axis"] = AXES[row["axis"]]
-        missing = [c for c in COLUMNS if c not in row]
+        try:
+            row["return_mode"] = parse_return_mode(row.get("return_mode", 0))
+        except ValueError as exc:
+            raise ValueError(f"trial {i}: {exc}") from exc
+        missing = [c for c in LEGACY_COLUMNS if c not in row]
         if missing:
             raise ValueError(f"trial {i}: missing {', '.join(missing)}")
+        try:
+            float(row["distance_mm"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"trial {i}: non-numeric column value ({exc})") from exc
+        merged.append(row)
+    try:
+        fill_start_poses(merged)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"non-numeric start pose ({exc})") from exc
+
+    trials = []
+    for i, row in enumerate(merged, 1):
         try:
             row = {c: float(row[c]) for c in COLUMNS}
         except (TypeError, ValueError) as exc:
             raise ValueError(f"trial {i}: non-numeric column value ({exc})") from exc
-        if not command.row_ok(row):
-            raise ValueError(f"trial {i}: outside the safe limits or invalid: {row}")
+        if not command.row_ok(row, h):
+            raise ValueError(f"trial {i}: outside the safe limits or invalid at home {list(h)}: {row}")
         trials.append(row)
 
     if not 1 <= len(trials) <= command.N_MAX:
@@ -476,13 +586,14 @@ def expand_magnitude_sweep(
     *,
     symmetric: bool = False,
     existing_ids: set[str] | None = None,
+    home_z: float = 0.0,
 ) -> list[dict]:
     """Build trial-type templates across a fixed list of amplitudes (optionally ± symmetric)."""
     if axis not in AXES:
         raise ValueError(f"Axis must be 'surge' or 'sway', not {axis!r}")
     axis_name = AXIS_NAMES[AXES[axis]]
     axis_id = AXES[axis]
-    lo, hi = LIMITS_MM[axis_id]
+    lo, hi = limits_for_home(home_z)[axis_id]
 
     expanded: list[float] = []
     for mag in magnitudes_mm:
@@ -551,8 +662,8 @@ def extract_block_spans(spec: dict | None) -> list[dict]:
     return spans
 
 
-def validate_trial_type(trial_type: dict, defaults: dict | None = None) -> list[str]:
-    """Validate a single trial template against rig safe limits; returns list of error strings."""
+def validate_trial_type(trial_type: dict, defaults: dict | None = None, home_z: float = 0.0) -> list[str]:
+    """Validate a single trial template against rig safe limits (at this home heave); returns error strings."""
     errors: list[str] = []
     defaults = defaults or {}
     axis_raw = trial_type.get("axis")
@@ -567,7 +678,7 @@ def validate_trial_type(trial_type: dict, defaults: dict | None = None) -> list[
         if not math.isfinite(dist):
             errors.append("Distance must be finite")
         elif axis_id is not None:
-            low, high = LIMITS_MM[axis_id]
+            low, high = limits_for_home(home_z)[axis_id]
             if not (low <= dist <= high):
                 errors.append(
                     f"Distance {dist:g} mm outside {AXIS_NAMES[axis_id]} safe limits [{low:g}, {high:g}] mm"
@@ -595,16 +706,41 @@ def estimate_protocol_duration_s(
     return_speed_mm_s: float = 100.0,
     min_move_s: float = 0.2,
 ) -> float:
-    """Estimate minimum protocol execution duration (s) assuming CoP settles at threshold."""
+    """Estimate minimum protocol execution duration (s) assuming CoP settles at threshold.
+
+    Stationkeep trials (return_mode 1) skip the return; min_pre_s dwells and glides to a trial's
+    start pose (when it is not where the platform holds) are included.
+    """
     total = 0.0
-    for row in trials:
+    pos = [0.0, 0.0]
+    n = len(trials)
+    for i, row in enumerate(trials):
         delay = max(0.0, float(row.get("random_s", 0.0)))
         dist = abs(float(row.get("distance_mm", 0.0)))
         speed = float(row.get("peak_speed_mm_s", 100.0))
+        start = [float(row.get("start_sway_mm", 0.0)), float(row.get("start_surge_mm", 0.0))]
+        glide = max(abs(start[0] - pos[0]), abs(start[1] - pos[1]))
+        if glide > POSE_TOL_MM:
+            total += estimate_move_kinematics(glide, return_speed_mm_s, min_move_s)["duration_s"]
+        pos = start
         out_t = estimate_move_kinematics(dist, speed, min_move_s)["duration_s"]
         settle_t = max(0.0, float(row.get("thresh_seconds_cop_stable", 1.0)))
-        ret_t = estimate_move_kinematics(dist, return_speed_mm_s, min_move_s)["duration_s"]
-        total += delay + out_t + settle_t + ret_t
+        pre_t = max(0.0, float(row.get("min_pre_s", 0.0) or 0.0))
+        total += pre_t + delay + out_t + settle_t
+        try:
+            axis_id = AXES[row.get("axis", 1)]
+        except (KeyError, TypeError):
+            axis_id = AXES.get(int(float(row.get("axis", 1))), 1)
+        pos = list(pos)
+        pos[axis_index(axis_id)] += float(row.get("distance_mm", 0.0))
+        try:
+            stationkeep = parse_return_mode(row.get("return_mode", 0)) == 1
+        except ValueError:
+            stationkeep = False
+        if not stationkeep or i == n - 1:
+            ret = max(abs(pos[0]), abs(pos[1]))
+            total += estimate_move_kinematics(ret, return_speed_mm_s, min_move_s)["duration_s"]
+            pos = [0.0, 0.0]
     return total
 
 
@@ -1028,12 +1164,377 @@ def _resolve_trial_audio_fields(
     return beeps, beep_gap_s, voice_cue, grade_feedback
 
 
+_CACHED_REACHABILITY = None
+
+
+def _default_reachability():
+    """Lazily load and cache the default hexapod reachability sweep."""
+    global _CACHED_REACHABILITY
+    if _CACHED_REACHABILITY is None:
+        from uofc_hexa.hexapod.reachability import Reachability
+        _CACHED_REACHABILITY = Reachability.load()
+    return _CACHED_REACHABILITY
+
+
+def normalize_stationkeep_cfg(cfg: dict | None) -> dict:
+    """Validate and fill defaults for a block's `stationkeep` config dict."""
+    raw = cfg if isinstance(cfg, dict) else {}
+    out = dict(STATIONKEEP_DEFAULTS)
+    for k in ("margin_mm", "center_bias", "feedback_window_s"):
+        if raw.get(k) is not None and raw.get(k) != "":
+            out[k] = float(raw[k])
+    for k in ("max_consecutive_dir", "max_nodes"):
+        if raw.get(k) is not None and raw.get(k) != "":
+            out[k] = int(raw[k])
+    if not math.isfinite(out["margin_mm"]) or out["margin_mm"] < 0.0:
+        raise ValueError(f"stationkeep.margin_mm must be finite and >= 0 (got {out['margin_mm']!r})")
+    if not math.isfinite(out["center_bias"]) or out["center_bias"] < 0.0:
+        raise ValueError(f"stationkeep.center_bias must be finite and >= 0 (got {out['center_bias']!r})")
+    if out["max_consecutive_dir"] < 0:
+        raise ValueError(f"stationkeep.max_consecutive_dir must be >= 0 (got {out['max_consecutive_dir']!r})")
+    if not math.isfinite(out["feedback_window_s"]) or not (0.0 <= out["feedback_window_s"] <= command.MAX_MIN_PRE_S):
+        raise ValueError(
+            f"stationkeep.feedback_window_s must be in [0, {command.MAX_MIN_PRE_S:g}] s "
+            f"(got {out['feedback_window_s']!r})"
+        )
+    if out["max_nodes"] < 1:
+        raise ValueError(f"stationkeep.max_nodes must be >= 1 (got {out['max_nodes']!r})")
+    return out
+
+
+def _step_workspace_check(
+    pos: tuple[float, float],
+    axis_id: int,
+    dist_mm: float,
+    home: tuple[float, float, float],
+    margin_mm: float,
+    reach,
+) -> tuple[bool, tuple[float, float], float]:
+    """Check one stationkeep step pos -> pos' against reachability, Speedgoat kite, and glide-home."""
+    nx = pos[0] + (dist_mm if axis_id == 2 else 0.0)
+    ny = pos[1] + (dist_mm if axis_id == 1 else 0.0)
+    nxt = (round(nx, 6) + 0.0, round(ny, 6) + 0.0)
+    abs_start = (home[0] + pos[0], home[1] + pos[1], home[2])
+    abs_end = (home[0] + nxt[0], home[1] + nxt[1], home[2])
+    if not command.pose_ok((abs_end[0], abs_end[1]), home[2]):
+        return False, nxt, -math.inf
+    ok_step, _ = reach.path_reachable(abs_start, abs_end, margin_mm=margin_mm)
+    if not ok_step:
+        return False, nxt, float(reach.margin(abs_end[0], abs_end[1], home[2]))
+    ok_home, _ = reach.path_reachable(abs_end, home, margin_mm=margin_mm)
+    if not ok_home:
+        return False, nxt, float(reach.margin(abs_end[0], abs_end[1], home[2]))
+    m_end = float(reach.margin(abs_end[0], abs_end[1], home[2]))
+    return True, nxt, m_end
+
+
+def _dir_key(axis_id: int, dist_mm: float) -> tuple[int, int] | None:
+    if abs(dist_mm) <= 1e-9:
+        return None
+    return (axis_id, 1 if dist_mm > 0.0 else -1)
+
+
+def _walk_diagnostics(
+    seq: list[str],
+    starts: list[tuple[float, float]],
+    by_id: dict[str, dict],
+    home: tuple[float, float, float],
+    cfg: dict,
+    reach,
+    *,
+    nodes: int = 0,
+    backtracks: int = 0,
+) -> dict:
+    """Compute stationkeep walk diagnostics along a concrete valid sequence."""
+    margin_mm = float(cfg["margin_mm"])
+    max_consec = int(cfg["max_consecutive_dir"])
+    rem: dict[str, int] = {}
+    for tid in seq:
+        rem[tid] = rem.get(tid, 0) + 1
+    type_info = {
+        tid: (AXES[by_id[tid]["axis"]], float(by_id[tid]["distance_mm"]))
+        for tid in rem
+    }
+
+    last_dk: tuple[int, int] | None = None
+    run = 0
+    max_excursion = 0.0
+    min_margin = float(reach.margin(home[0], home[1], home[2])) if len(seq) else float(reach.margin(home[0], home[1], home[2]))
+    forced_indices: list[int] = []
+
+    for idx, (tid, pos) in enumerate(zip(seq, starts)):
+        # Check if any remaining candidate that passes max_consecutive_dir was blocked by workspace
+        blocked_any = False
+        for c_tid, cnt in rem.items():
+            if cnt <= 0:
+                continue
+            c_ax, c_dist = type_info[c_tid]
+            c_dk = _dir_key(c_ax, c_dist)
+            c_run = 0 if c_dk is None else (run + 1 if c_dk == last_dk else 1)
+            if max_consec > 0 and c_dk is not None and c_run > max_consec:
+                continue
+            ok, _, _ = _step_workspace_check(pos, c_ax, c_dist, home, margin_mm, reach)
+            if not ok:
+                blocked_any = True
+                break
+        if blocked_any:
+            forced_indices.append(idx)
+
+        ax, dist = type_info[tid]
+        dk = _dir_key(ax, dist)
+        run = 0 if dk is None else (run + 1 if dk == last_dk else 1)
+        last_dk = dk
+        rem[tid] -= 1
+        _, nxt, m_end = _step_workspace_check(pos, ax, dist, home, margin_mm, reach)
+        exc = math.hypot(nxt[0], nxt[1])
+        if exc > max_excursion:
+            max_excursion = exc
+        if m_end < min_margin:
+            min_margin = m_end
+
+    n = len(seq)
+    forced_n = len(forced_indices)
+    return {
+        "n": n,
+        "boundary_forced_n": forced_n,
+        "boundary_forced_pct": round(100.0 * forced_n / n, 2) if n else 0.0,
+        "boundary_forced_indices": forced_indices,
+        "max_excursion_mm": round(max_excursion, 2),
+        "min_margin_mm": round(min_margin, 2),
+        "nodes": int(nodes),
+        "backtracks": int(backtracks),
+    }
+
+
+def _validate_fixed_walk(
+    seq: list[str],
+    by_id: dict[str, dict],
+    home: tuple[float, float, float],
+    cfg: dict,
+    reach,
+) -> tuple[list[tuple[float, float]], dict]:
+    """Validate a deterministic (blocked / alternating) stationkeep sequence; raises on workspace exit."""
+    h = validate_home(home)
+    margin_mm = float(cfg["margin_mm"])
+    pos = (0.0, 0.0)
+    starts: list[tuple[float, float]] = []
+    for idx, tid in enumerate(seq, 1):
+        tt = by_id[tid]
+        ax = AXES[tt["axis"]]
+        dist = float(tt["distance_mm"])
+        ok, nxt, m_end = _step_workspace_check(pos, ax, dist, h, margin_mm, reach)
+        if not ok:
+            raise ValueError(
+                f"stationkeep fixed order leaves safe workspace at trial {idx} ({tid!r}: "
+                f"{AXIS_NAMES[ax]} {dist:+g} mm from {pos} -> {nxt} at home {list(h)}, "
+                f"margin {m_end:.1f} mm < {margin_mm:g} mm)"
+            )
+        starts.append(pos)
+        pos = nxt
+    stats = _walk_diagnostics(seq, starts, by_id, h, cfg, reach, nodes=len(seq), backtracks=0)
+    return starts, stats
+
+
+def order_walk(
+    pairs: list[tuple[str, int]],
+    trial_types: dict[str, dict] | list[dict],
+    home: tuple[float, float, float] = HOME_DEFAULT,
+    rng: np.random.Generator | None = None,
+    cfg: dict | None = None,
+    reach=None,
+) -> tuple[list[str], list[tuple[float, float]], dict]:
+    """Dead-end-free stationkeep pseudorandomizer over a multiset of signed trial types.
+
+    Preserves exact trial counts and signs. Uses iterative DFS with a dead-state memo so any
+    feasible ordering is found within `max_nodes`; raises ValueError with diagnostics if none exists.
+    Every step p -> p' is verified against:
+      1. Reachability.path_reachable(home + p, home + p', margin_mm)
+      2. Speedgoat convex kite check command.pose_ok(home_xy + p', home_z)
+      3. Reachability.path_reachable(home + p', home, margin_mm) for Pause / end-of-block return
+      4. max_consecutive_dir (0 = disabled)
+
+    Returns `(seq, starts, stats)` where `starts[i]` is the `(sway, surge)` offset relative to home
+    before trial `i`.
+    """
+    h = validate_home(home)
+    scfg = normalize_stationkeep_cfg(cfg)
+    if rng is None:
+        rng = np.random.default_rng(0)
+    if reach is None:
+        reach = _default_reachability()
+    if isinstance(trial_types, list):
+        _, by_id = _index_trial_types(trial_types)
+    else:
+        by_id = trial_types
+
+    active_pairs = [(tid, int(cnt)) for tid, cnt in pairs if int(cnt) > 0]
+    if not active_pairs:
+        return [], [], _walk_diagnostics([], [], by_id, h, scfg, reach)
+
+    # Check home itself has sufficient reachability margin before searching
+    home_margin = float(reach.margin(h[0], h[1], h[2]))
+    margin_mm = float(scfg["margin_mm"])
+    if home_margin < margin_mm:
+        raise ValueError(
+            f"home_xyz_mm {list(h)} has reachability margin {home_margin:.1f} mm < required {margin_mm:g} mm"
+        )
+
+    tids = [tid for tid, _ in active_pairs]
+    init_counts = tuple(cnt for _, cnt in active_pairs)
+    total_n = sum(init_counts)
+    axes_list: list[int] = []
+    dists_list: list[float] = []
+    dks_list: list[tuple[int, int] | None] = []
+    for tid in tids:
+        if tid not in by_id:
+            raise ValueError(f"unknown trial type {tid!r}")
+        tt = by_id[tid]
+        ax = AXES[tt["axis"]]
+        dist = float(tt["distance_mm"])
+        axes_list.append(ax)
+        dists_list.append(dist)
+        dks_list.append(_dir_key(ax, dist))
+
+    nz_dists = [abs(d) for d in dists_list if abs(d) > 1e-9]
+    d_ref = float(np.median(nz_dists)) if nz_dists else 1.0
+    center_bias = float(scfg["center_bias"])
+    max_consec = int(scfg["max_consecutive_dir"])
+    max_nodes = int(scfg["max_nodes"])
+    n_types = len(tids)
+
+    step_cache: dict[tuple[float, float, int], tuple[bool, tuple[float, float], float]] = {}
+
+    def _check_step(pos_q: tuple[float, float], type_i: int) -> tuple[bool, tuple[float, float], float]:
+        key = (pos_q[0], pos_q[1], type_i)
+        res = step_cache.get(key)
+        if res is None:
+            res = _step_workspace_check(pos_q, axes_list[type_i], dists_list[type_i], h, margin_mm, reach)
+            step_cache[key] = res
+        return res
+
+    def _ordered_candidates(
+        pos_q: tuple[float, float],
+        rem: tuple[int, ...],
+        last_dk: tuple[int, int] | None,
+        run: int,
+    ) -> list[tuple[int, tuple[float, float], tuple[int, int] | None, int]]:
+        valid_cands: list[tuple[int, tuple[float, float], tuple[int, int] | None, int]] = []
+        weights: list[float] = []
+        r_cur = math.hypot(pos_q[0], pos_q[1])
+        for i in range(n_types):
+            cnt = rem[i]
+            if cnt <= 0:
+                continue
+            dk = dks_list[i]
+            n_run = 0 if dk is None else (run + 1 if dk == last_dk else 1)
+            if max_consec > 0 and dk is not None and n_run > max_consec:
+                continue
+            ok, nxt, _ = _check_step(pos_q, i)
+            if not ok:
+                continue
+            valid_cands.append((i, nxt, dk, n_run))
+            delta_r = math.hypot(nxt[0], nxt[1]) - r_cur
+            expo = max(-60.0, min(60.0, -3.0 * center_bias * delta_r / d_ref))
+            weights.append(float(cnt) * math.exp(expo))
+
+        if len(valid_cands) <= 1:
+            return valid_cands
+        # Weighted sampling without replacement
+        ordered: list[tuple[int, tuple[float, float], tuple[int, int] | None, int]] = []
+        pool = list(valid_cands)
+        w_pool = list(weights)
+        while len(pool) > 1:
+            w_arr = np.asarray(w_pool, dtype=float)
+            w_sum = float(w_arr.sum())
+            if w_sum <= 0.0 or not math.isfinite(w_sum):
+                pick = int(rng.integers(0, len(pool)))
+            else:
+                pick = int(rng.choice(len(pool), p=w_arr / w_sum))
+            ordered.append(pool.pop(pick))
+            w_pool.pop(pick)
+        ordered.append(pool[0])
+        return ordered
+
+    def _memo_key(pos_q: tuple[float, float], rem: tuple[int, ...], last_dk, run: int):
+        pq = (round(pos_q[0], 3), round(pos_q[1], 3))
+        return (pq, rem, last_dk, run) if max_consec > 0 else (pq, rem)
+
+    # Iterative DFS with dead-state memo (avoids Python recursion limit for up to N_MAX = 500 trials)
+    dead: set = set()
+    start_pos = (0.0, 0.0)
+    root_cands = _ordered_candidates(start_pos, init_counts, None, 0)
+    # Stack frame: [pos, rem, last_dk, run, cands, next_idx, memo_key]
+    stack: list[list] = [[start_pos, init_counts, None, 0, root_cands, 0, _memo_key(start_pos, init_counts, None, 0)]]
+    chosen_types: list[int] = []
+    chosen_starts: list[tuple[float, float]] = []
+
+    nodes = 1
+    backtracks = 0
+    max_depth = 0
+    hit_budget = False
+
+    while stack:
+        frame = stack[-1]
+        pos_q, rem, last_dk, run, cands, c_idx, mkey = frame
+        if len(chosen_types) == total_n:
+            break
+        if c_idx >= len(cands):
+            dead.add(mkey)
+            stack.pop()
+            if chosen_types:
+                chosen_types.pop()
+                chosen_starts.pop()
+                backtracks += 1
+            continue
+
+        type_i, nxt_pos, nxt_dk, nxt_run = cands[c_idx]
+        frame[5] = c_idx + 1
+        nxt_rem_list = list(rem)
+        nxt_rem_list[type_i] -= 1
+        nxt_rem = tuple(nxt_rem_list)
+        nxt_mkey = _memo_key(nxt_pos, nxt_rem, nxt_dk, nxt_run)
+        if nxt_mkey in dead:
+            continue
+
+        chosen_types.append(type_i)
+        chosen_starts.append(pos_q)
+        if len(chosen_types) > max_depth:
+            max_depth = len(chosen_types)
+        if len(chosen_types) == total_n:
+            break
+
+        nodes += 1
+        if nodes > max_nodes:
+            hit_budget = True
+            break
+
+        nxt_cands = _ordered_candidates(nxt_pos, nxt_rem, nxt_dk, nxt_run)
+        stack.append([nxt_pos, nxt_rem, nxt_dk, nxt_run, nxt_cands, 0, nxt_mkey])
+
+    if len(chosen_types) != total_n:
+        reason = f"exceeded search budget ({max_nodes} nodes)" if hit_budget else "no feasible ordering exists"
+        raise ValueError(
+            f"stationkeep order_walk failed: {reason} "
+            f"(placed {max_depth}/{total_n} trials at home {list(h)}, "
+            f"margin={margin_mm:g} mm, max_consecutive_dir={max_consec}, "
+            f"nodes={nodes}, backtracks={backtracks})"
+        )
+
+    seq = [tids[i] for i in chosen_types]
+    stats = _walk_diagnostics(seq, chosen_starts, by_id, h, scfg, reach, nodes=nodes, backtracks=backtracks)
+    return seq, chosen_starts, stats
+
+
 def generate_block_trials(
     block_cfg: dict,
     trial_types: list[dict] | dict[str, dict],
     defaults: dict,
     rng: np.random.Generator,
     cues: dict | None = None,
+    *,
+    home_xyz_mm: tuple[float, float, float] | list[float] | None = None,
+    stats_out: dict | None = None,
+    reach=None,
 ) -> list[dict]:
     """Generate concrete trial dicts for a single block."""
     default_order, by_id = _index_trial_types(trial_types)
@@ -1044,13 +1545,32 @@ def generate_block_trials(
 
     order_mode = block_cfg.get("order_mode", "predictable_blocked")
     delay_mode = block_cfg.get("delay_mode", "none")
-    seq = _order_sequence(pairs, order_mode, rng)
+    rmode = parse_return_mode(block_cfg.get("return_mode", "return_always"))
+    home = validate_home(home_xyz_mm) if home_xyz_mm is not None else HOME_DEFAULT
+
+    starts: list[tuple[float, float]] | None = None
+    sk_cfg: dict | None = None
+    if rmode == 1:
+        sk_cfg = normalize_stationkeep_cfg(block_cfg.get("stationkeep"))
+        rch = _default_reachability() if reach is None else reach
+        if order_mode in ("unpredictable_random", "unpredictable_pseudo"):
+            seq, starts, sk_stats = order_walk(pairs, by_id, home=home, rng=rng, cfg=sk_cfg, reach=rch)
+        else:
+            seq = _order_sequence(pairs, order_mode, rng)
+            starts, sk_stats = _validate_fixed_walk(seq, by_id, home, sk_cfg, rch)
+        if stats_out is not None:
+            stats_out.clear()
+            stats_out.update(sk_stats)
+    else:
+        seq = _order_sequence(pairs, order_mode, rng)
 
     block_name = str(block_cfg.get("name", "")).strip()
     condition = str(block_cfg.get("condition", "")).strip()
 
     trials: list[dict] = []
-    for tid in seq:
+    n_seq = len(seq)
+    prev_graded = False
+    for idx, tid in enumerate(seq):
         tt = by_id[tid]
         axis_raw = tt["axis"]
         if axis_raw not in AXES:
@@ -1058,10 +1578,24 @@ def generate_block_trials(
         axis_name = AXIS_NAMES[AXES[axis_raw]]
         delay_s = _sample_delay(block_cfg, rng)
 
+        if rmode == 1:
+            is_last = idx == n_seq - 1
+            trial_rmode = 0 if is_last else 1  # last trial of every block always returns home
+            sw0, su0 = starts[idx] if starts is not None else (0.0, 0.0)
+            min_pre_s = round(float(sk_cfg["feedback_window_s"]), 3) if (prev_graded and sk_cfg) else 0.0
+        else:
+            trial_rmode = 0
+            sw0, su0 = 0.0, 0.0
+            min_pre_s = 0.0
+
         trial: dict = {
             "axis": axis_name,
             "distance_mm": round(float(tt["distance_mm"]), 3),
             "random_s": delay_s,
+            "return_mode": trial_rmode,
+            "start_sway_mm": round(float(sw0), 3) + 0.0,
+            "start_surge_mm": round(float(su0), 3) + 0.0,
+            "min_pre_s": min_pre_s,
         }
         for field in _OVERRIDE_FIELDS:
             val = tt.get(field)
@@ -1091,6 +1625,7 @@ def generate_block_trials(
             trial["voice_cue"] = voice_cue
         if grade_feedback:
             trial["grade_feedback"] = True
+        prev_graded = bool(grade_feedback)
 
         trials.append(trial)
     return trials
@@ -1113,31 +1648,47 @@ def build_protocol_spec(
     blocks: list[dict],
     seed: int = 0,
     cues: dict | None = None,
+    home_xyz_mm: tuple[float, float, float] | list[float] | None = None,
 ) -> dict:
     """Construct a complete, editable protocol JSON spec from builder settings."""
     clean_defs = _clean_defaults(defaults)
     seed_int = int(seed)
     rng = np.random.default_rng(seed_int)
+    home = validate_home(home_xyz_mm) if home_xyz_mm is not None else HOME_DEFAULT
 
     all_trials: list[dict] = []
-    for blk in blocks:
-        all_trials.extend(generate_block_trials(blk, trial_types, clean_defs, rng, cues=cues))
+    sk_stats_by_block: dict[str, dict] = {}
+    for idx, blk in enumerate(blocks, 1):
+        bstats: dict = {}
+        blk_trials = generate_block_trials(
+            blk, trial_types, clean_defs, rng, cues=cues, home_xyz_mm=home, stats_out=bstats
+        )
+        all_trials.extend(blk_trials)
+        if bstats:
+            bkey = str(blk.get("name") or f"Block {idx}").strip()
+            if bkey in sk_stats_by_block:
+                bkey = f"{bkey} ({idx})"
+            sk_stats_by_block[bkey] = bstats
 
     spec: dict = {
         "name": str(name).strip() or "experiment",
         "description": str(description or "").strip(),
+        "home_xyz_mm": [round(v, 3) + 0.0 for v in home],
         "defaults": clean_defs,
     }
     if cues is not None:
         spec["cues"] = copy.deepcopy(cues)
     if any(t.get("grade_feedback") for t in all_trials):
         spec["grade_feedback"] = True
-    spec["builder"] = {
+    builder_meta: dict = {
         "version": 1,
         "seed": seed_int,
         "trial_types": copy.deepcopy(trial_types),
         "blocks": copy.deepcopy(blocks),
     }
+    if sk_stats_by_block:
+        builder_meta["stationkeep_stats"] = sk_stats_by_block
+    spec["builder"] = builder_meta
     spec["trials"] = all_trials
     return spec
 
@@ -1150,16 +1701,21 @@ def build_per_block_specs(
     blocks: list[dict],
     seed: int = 0,
     cues: dict | None = None,
+    home_xyz_mm: tuple[float, float, float] | list[float] | None = None,
 ) -> list[tuple[str, dict]]:
     """Build one standalone protocol spec per non-empty block, preserving the combined RNG stream."""
     clean_defs = _clean_defaults(defaults)
     seed_int = int(seed)
     rng = np.random.default_rng(seed_int)
     base_name = sanitize_filename(name, fallback="experiment")
+    home = validate_home(home_xyz_mm) if home_xyz_mm is not None else HOME_DEFAULT
 
     results: list[tuple[str, dict]] = []
     for idx, blk in enumerate(blocks, 1):
-        blk_trials = generate_block_trials(blk, trial_types, clean_defs, rng, cues=cues)
+        bstats: dict = {}
+        blk_trials = generate_block_trials(
+            blk, trial_types, clean_defs, rng, cues=cues, home_xyz_mm=home, stats_out=bstats
+        )
         if not blk_trials:
             continue
         blk_name = str(blk.get("name") or f"block{idx}").strip()
@@ -1173,19 +1729,23 @@ def build_per_block_specs(
         spec: dict = {
             "name": stem,
             "description": blk_desc,
+            "home_xyz_mm": [round(v, 3) + 0.0 for v in home],
             "defaults": copy.deepcopy(clean_defs),
         }
         if cues is not None:
             spec["cues"] = copy.deepcopy(cues)
         if any(t.get("grade_feedback") for t in blk_trials):
             spec["grade_feedback"] = True
-        spec["builder"] = {
+        builder_meta: dict = {
             "version": 1,
             "seed": seed_int,
             "block_index": idx,
             "trial_types": copy.deepcopy(trial_types),
             "blocks": [copy.deepcopy(blk)],
         }
+        if bstats:
+            builder_meta["stationkeep_stats"] = {blk_name: bstats}
+        spec["builder"] = builder_meta
         spec["trials"] = blk_trials
         results.append((f"{stem}.json", spec))
     return results
@@ -1229,6 +1789,7 @@ def infer_builder_config(spec: dict) -> dict:
     description = str(spec.get("description") or "")
     defaults = _clean_defaults(spec.get("defaults", {}))
     cues = copy.deepcopy(spec.get("cues")) if isinstance(spec.get("cues"), dict) else None
+    home = list(protocol_home(spec, default=HOME_DEFAULT))
 
     builder = spec.get("builder")
     if isinstance(builder, dict) and isinstance(builder.get("trial_types"), list) and isinstance(builder.get("blocks"), list):
@@ -1236,6 +1797,7 @@ def infer_builder_config(spec: dict) -> dict:
             "name": name,
             "description": description,
             "seed": int(builder.get("seed", 0)),
+            "home_xyz_mm": home,
             "defaults": defaults,
             "cues": cues,
             "trial_types": copy.deepcopy(builder["trial_types"]),
@@ -1311,6 +1873,8 @@ def infer_builder_config(spec: dict) -> dict:
                 "beep_gaps": [],
                 "voice_cues": [],
                 "grade_flags": [],
+                "return_modes": [],
+                "min_pre_vals": [],
             })
         gb_cur = grouped_blocks[-1]
         gb_cur["seq"].append(tid)
@@ -1325,6 +1889,10 @@ def infer_builder_config(spec: dict) -> dict:
             gb_cur["voice_cues"].append(str(t["voice_cue"]).strip())
         if t.get("grade_feedback") is not None:
             gb_cur["grade_flags"].append(bool(t["grade_feedback"]))
+        if t.get("return_mode") is not None:
+            gb_cur["return_modes"].append(parse_return_mode(t.get("return_mode")))
+        if t.get("min_pre_s") is not None and float(t.get("min_pre_s")) > 0.0:
+            gb_cur["min_pre_vals"].append(float(t["min_pre_s"]))
 
     blocks: list[dict] = []
     for gb in grouped_blocks:
@@ -1391,6 +1959,14 @@ def infer_builder_config(spec: dict) -> dict:
             blk_dict["grade_feedback"] = any(gb["grade_flags"])
         elif spec.get("grade_feedback"):
             blk_dict["grade_feedback"] = True
+        if any(rm == 1 for rm in gb["return_modes"]):
+            blk_dict["return_mode"] = "return_stationkeep"
+            sk = dict(STATIONKEEP_DEFAULTS)
+            if gb["min_pre_vals"]:
+                sk["feedback_window_s"] = round(max(gb["min_pre_vals"]), 3)
+            blk_dict["stationkeep"] = sk
+        else:
+            blk_dict["return_mode"] = "return_always"
 
         blocks.append(blk_dict)
 
@@ -1398,6 +1974,7 @@ def infer_builder_config(spec: dict) -> dict:
         "name": name,
         "description": description,
         "seed": 0,
+        "home_xyz_mm": home,
         "defaults": defaults,
         "cues": cues,
         "trial_types": trial_types,
@@ -1727,8 +2304,10 @@ def main():
         name, trials = load(args.out)
         print(f"Wrote {args.out}: {len(trials)} trials")
     elif args.cmd == "show":
-        name, trials = load(args.protocol)
-        print(f"{name}: {len(trials)} trials, checksum {command.table_sum(trials):.6g}")
+        name, trials, spec = load_full(args.protocol)
+        h = protocol_home(spec, default=HOME_DEFAULT)
+        home_str = f", home {list(h)} mm" if any(abs(v) > 1e-9 for v in h) else ""
+        print(f"{name}: {len(trials)} trials{home_str}, checksum {command.table_sum(trials, h):.6g}")
         print("  #  " + "  ".join(f"{c:>12}" for c in COLUMNS))
         for k, t in enumerate(trials, 1):
             print(f"{k:3d}  " + "  ".join(f"{t[c]:12g}" for c in COLUMNS))
