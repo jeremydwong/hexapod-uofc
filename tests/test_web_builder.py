@@ -514,6 +514,131 @@ class TestBuilderHttpEndpoints(unittest.TestCase):
                 preset_name="stationkeep_demo",
             )
 
+    def test_predictability_2x2_protocol_stationkeep_applies_only_to_randomized_blocks(self):
+        # Verify presets use unpredictable_random rather than unpredictable_pseudo
+        p22_raw = protocol.preset_predictability_2x2(seed=7)
+        self.assertEqual(p22_raw["blocks"][2]["order_mode"], "unpredictable_random")
+        self.assertEqual(p22_raw["blocks"][3]["order_mode"], "unpredictable_random")
+        self.assertEqual(protocol.preset_quick_pilot(seed=0)["blocks"][0]["order_mode"], "unpredictable_random")
+        self.assertEqual(web_builder.preset_stationkeep_demo(seed=0)["blocks"][0]["order_mode"], "unpredictable_random")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srv = web_builder.BuilderWebServer(bind=False, state_path=Path(tmpdir) / "state.json")
+            app = srv.app
+
+            # Test both raw preset and /api/preset config with protocol-level return_stationkeep
+            code, _hdrs, raw = _dispatch(app, "/api/preset", "POST", {"name": "predictability_2x2", "seed": 7})
+            self.assertEqual(code, 200)
+            api_cfg = json.loads(raw.decode("utf-8"))["config"]
+
+            for label, base_cfg in (("raw_preset", p22_raw), ("api_preset", api_cfg)):
+                cfg = json.loads(json.dumps(base_cfg))
+                cfg["return_mode"] = "return_stationkeep"
+                code, _hdrs, raw = _dispatch(app, "/api/build", "POST", {"config": cfg})
+                self.assertEqual(code, 200, label)
+                resp = json.loads(raw.decode("utf-8"))
+                self.assertTrue(resp["ok"], f"{label}: {resp.get('error')}")
+                self.assertIsNone(resp["error"])
+                self.assertEqual(resp["n_trials"], 80)
+
+                trials = resp["spec"]["trials"]
+                by_block: dict[str, list[dict]] = {}
+                for tr in trials:
+                    by_block.setdefault(tr["block"], []).append(tr)
+
+                self.assertEqual(list(by_block.keys()), ["PD-PT", "PD-UT", "UD-PT", "UD-UT"])
+                # Blocks 1-2 (blocked): every trial returns home (return_mode == 0)
+                for bname in ("PD-PT", "PD-UT"):
+                    b_trials = by_block[bname]
+                    self.assertEqual(len(b_trials), 20, f"{label} {bname}")
+                    self.assertTrue(all(int(t["return_mode"]) == 0 for t in b_trials), f"{label} {bname}")
+
+                # Blocks 3-4 (randomized): stationkeep (return_mode == 1), last trial of each block == 0
+                for bname in ("UD-PT", "UD-UT"):
+                    b_trials = by_block[bname]
+                    self.assertEqual(len(b_trials), 20, f"{label} {bname}")
+                    self.assertTrue(all(int(t["return_mode"]) == 1 for t in b_trials[:-1]), f"{label} {bname}")
+                    self.assertEqual(int(b_trials[-1]["return_mode"]), 0, f"{label} {bname}")
+
+                tl_blocks = resp["timeline"]["blocks"]
+                self.assertEqual(
+                    [b["return_mode"] for b in tl_blocks],
+                    ["return_always", "return_always", "return_stationkeep", "return_stationkeep"],
+                )
+
+            # Per-block explicit opt-out on UD-PT + quiet stance block + alternating opt-in + legacy unpredictable_pseudo
+            qs = protocol.make_quiet_stance_template(duration_s=10.0)
+            mixed_cfg = json.loads(json.dumps(p22_raw))
+            mixed_cfg["trial_types"].append(qs)
+            mixed_cfg["return_mode"] = "return_stationkeep"
+            mixed_cfg["blocks"][0]["return_mode"] = "default"
+            mixed_cfg["blocks"][2]["return_mode"] = "return_always"  # explicit opt-out on UD-PT
+            mixed_cfg["blocks"][3]["order_mode"] = "unpredictable_pseudo"  # silent backward compat
+            mixed_cfg["blocks"].append({
+                "name": "QuietBase",
+                "condition": "Quiet",
+                "order_mode": "unpredictable_random",
+                "delay_mode": "none",
+                "counts": {qs["id"]: 1},
+            })
+            mixed_cfg["blocks"].append({
+                "name": "AltDefault",
+                "condition": "Alternating default",
+                "order_mode": "alternating",
+                "delay_mode": "none",
+                "counts": {"surge_ant_60": 2, "surge_post_60": 2},
+            })
+            mixed_cfg["blocks"].append({
+                "name": "AltOptIn",
+                "condition": "Alternating opt-in",
+                "order_mode": "alternating",
+                "return_mode": "return_stationkeep",
+                "delay_mode": "none",
+                "counts": {"surge_ant_60": 2, "surge_post_60": 2},
+            })
+            code, _hdrs, raw = _dispatch(app, "/api/build", "POST", {"config": mixed_cfg})
+            self.assertEqual(code, 200)
+            mresp = json.loads(raw.decode("utf-8"))
+            self.assertTrue(mresp["ok"], mresp.get("error"))
+            m_by_blk: dict[str, list[dict]] = {}
+            for tr in mresp["spec"]["trials"]:
+                m_by_blk.setdefault(tr["block"], []).append(tr)
+            self.assertTrue(all(int(t["return_mode"]) == 0 for t in m_by_blk["PD-PT"]))
+            self.assertTrue(all(int(t["return_mode"]) == 0 for t in m_by_blk["UD-PT"]))
+            self.assertTrue(all(int(t["return_mode"]) == 1 for t in m_by_blk["UD-UT"][:-1]))
+            self.assertEqual(int(m_by_blk["UD-UT"][-1]["return_mode"]), 0)
+            self.assertEqual([int(t["return_mode"]) for t in m_by_blk["QuietBase"]], [0])
+            self.assertTrue(all(int(t["return_mode"]) == 0 for t in m_by_blk["AltDefault"]))
+            self.assertEqual([int(t["return_mode"]) for t in m_by_blk["AltOptIn"]], [1, 1, 1, 0])
+
+    def test_tk_builder_hides_unpredictable_pseudo_and_applies_stationkeep_to_randomized_only(self):
+        self.assertNotIn("unpredictable_pseudo", builder.ORDER_LABELS)
+        self.assertEqual(builder.normalize_order_mode("unpredictable_pseudo"), "unpredictable_random")
+
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Tk display unavailable in headless environment")
+        root.withdraw()
+        try:
+            app = builder.ExperimentBuilderApp(root)
+            legacy_cfg = protocol.preset_predictability_2x2(seed=3)
+            legacy_cfg["blocks"][2]["order_mode"] = "unpredictable_pseudo"
+            app._apply_config(legacy_cfg)
+            self.assertEqual(app.blocks[2]["order_mode"], "unpredictable_random")
+
+            # Toggle protocol-level Stationkeep in Tk Setup -> only randomized blocks switch to stationkeep
+            app.var_return_mode.set("return_stationkeep")
+            app._on_return_mode_radio()
+            self.assertEqual(app.blocks[0]["return_mode"], "return_always")
+            self.assertEqual(app.blocks[1]["return_mode"], "return_always")
+            self.assertEqual(app.blocks[2]["return_mode"], "return_stationkeep")
+            self.assertEqual(app.blocks[3]["return_mode"], "return_stationkeep")
+            self.assertIsNotNone(app.current_spec)
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
