@@ -799,6 +799,79 @@ body {
   color: #e0f2fe;
 }
 
+/* Per-Block Order Mode & Stationkeep Toggle */
+.blk-order-sk-row {
+  align-items: start;
+}
+
+.sk-toggle-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 25px;
+  padding: 0 7px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+.sk-toggle-box:hover:not(.is-disabled) {
+  border-color: var(--accent-teal);
+}
+.sk-toggle-box input[type="checkbox"] {
+  accent-color: var(--accent-teal);
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.sk-toggle-box.is-active {
+  border-color: rgba(20, 184, 166, 0.60);
+  background: rgba(20, 184, 166, 0.13);
+}
+.sk-toggle-box.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  border-color: var(--border-subtle);
+}
+.sk-toggle-box.is-disabled input[type="checkbox"] {
+  cursor: not-allowed;
+}
+
+.sk-toggle-state {
+  font-size: 11px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sk-toggle-box.is-active .sk-toggle-state {
+  color: #5eead4;
+  font-weight: 600;
+}
+.sk-toggle-box.is-disabled .sk-toggle-state {
+  color: var(--text-muted);
+}
+
+.sk-hint {
+  font-size: 9.5px;
+  line-height: 1.25;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+.sk-hint.is-active {
+  color: #5eead4;
+}
+.sk-hint.is-disabled {
+  color: var(--text-muted);
+}
+
+.blk-order-hint {
+  font-size: 10px;
+  padding: 4px 7px;
+}
+
 /* Lists (Trial Types & Blocks) */
 .toolbar-row {
   display: flex;
