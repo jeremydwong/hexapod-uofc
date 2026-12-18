@@ -1,0 +1,744 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hexapod Experiment Builder — UofC</title>
+  <link rel="icon" type="image/x-icon" href="/web/hexapod_builder.ico">
+  <link rel="stylesheet" href="/web/builder.css">
+</head>
+<body>
+  <!-- ==================== Top Header Bar (~40px) ==================== -->
+  <header id="topbar">
+    <div class="topbar-left">
+      <div class="brand" title="UofC PS-6TL-350 Hexapod Experiment Builder">
+        <img class="brand-ico" src="/web/hexapod_builder.ico" alt="" width="18" height="18">
+        <span class="brand-title">Hexapod Experiment Builder</span>
+      </div>
+
+      <div class="topbar-sep" aria-hidden="true"></div>
+
+      <label class="topbar-field" title="Select a starter protocol preset">
+        <span class="topbar-lbl">Preset</span>
+        <select id="sel-preset" class="ctrl-select topbar-select" aria-label="Protocol Preset"></select>
+      </label>
+      <button id="btn-load-preset" class="btn btn-subtle" type="button" title="Load selected starter preset (replaces current edits)">Load</button>
+
+      <div class="topbar-sep" aria-hidden="true"></div>
+
+      <button id="btn-open" class="btn btn-subtle" type="button" title="Open an existing protocol JSON file (Ctrl/Cmd+O)">Open…</button>
+      <button id="btn-inspect" class="btn btn-subtle" type="button" title="Inspect built trial table and raw protocol JSON">Inspect Table / JSON</button>
+    </div>
+
+    <div class="topbar-right">
+      <span id="active-file-label" class="file-hint" title="Active protocol path">Unsaved protocol</span>
+      <span id="status-pill" class="status-pill status-edited" title="Protocol build validation status">EDITED</span>
+    </div>
+  </header>
+
+  <!-- ==================== 2x2 Main Workspace ==================== -->
+  <main id="workspace">
+    <!-- LEFT COLUMN (~32% width): Top-Left Tabbed Editor + Bottom-Left Build/Export Card -->
+    <section id="col-left">
+      <!-- TOP-LEFT: Tabbed Editor ([Setup] [Trial Types] [Blocks]) -->
+      <div class="panel" id="panel-editor">
+        <div class="tab-bar" role="tablist" aria-label="Protocol Editor Sections">
+          <button class="tab-btn active" id="tab-btn-setup" data-tab="setup" role="tab" aria-selected="true" type="button">Setup</button>
+          <button class="tab-btn" id="tab-btn-types" data-tab="types" role="tab" aria-selected="false" type="button">
+            Trial Types <span id="badge-tt-count" class="tab-count">0</span>
+          </button>
+          <button class="tab-btn" id="tab-btn-blocks" data-tab="blocks" role="tab" aria-selected="false" type="button">
+            Blocks <span id="badge-blk-count" class="tab-count">0</span>
+          </button>
+        </div>
+
+        <div class="editor-scroll" id="editor-scroll">
+          <!-- ===== TAB 1: SETUP ===== -->
+          <div class="tab-pane active" id="pane-setup" role="tabpanel">
+            <div class="sec-card">
+              <div class="sec-hdr">Protocol Identity</div>
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span class="field-lbl">Protocol Name</span>
+                  <input id="inp-proto-name" class="ctrl-input" type="text" placeholder="e.g. predictability_2x2" autocomplete="off">
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span class="field-lbl">Description</span>
+                  <textarea id="inp-proto-desc" class="ctrl-textarea" rows="2" placeholder="Optional study notes and protocol summary…"></textarea>
+                </label>
+              </div>
+            </div>
+
+            <div class="sec-card">
+              <div class="sec-hdr-row">
+                <span class="sec-hdr">Platform Home (mm)</span>
+                <div class="pill-btn-group">
+                  <button id="btn-home-level" class="btn-chip" type="button" title="Set home to [0, 0, 0] mm">Level (0,0,0)</button>
+                  <button id="btn-home-low" class="btn-chip btn-chip-sky" type="button" title="Lower heave to -20 mm for +4.1 cm horizontal stroke">Lowered −20 mm (+4.1 cm reach)</button>
+                </div>
+              </div>
+              <div class="form-grid-3">
+                <label class="field">
+                  <span class="field-lbl">Sway X (±50)</span>
+                  <input id="inp-home-sway" class="ctrl-input mono" type="number" step="1" min="-50" max="50" value="0">
+                </label>
+                <label class="field">
+                  <span class="field-lbl">Surge Y (±50)</span>
+                  <input id="inp-home-surge" class="ctrl-input mono" type="number" step="1" min="-50" max="50" value="0">
+                </label>
+                <label class="field">
+                  <span class="field-lbl">Heave Z (−30..0)</span>
+                  <input id="inp-home-heave" class="ctrl-input mono" type="number" step="1" min="-30" max="0" value="0">
+                </label>
+              </div>
+              <div id="home-reach-readout" class="hint-strip mono">Surge [−281, +248] · Sway ±241 mm · Kite OK</div>
+            </div>
+
+            <div class="sec-card">
+              <div class="sec-hdr">Return Mode</div>
+              <div class="seg-control" id="seg-return-mode" role="radiogroup" aria-label="Protocol Return Mode">
+                <button type="button" class="seg-btn active" data-val="return_always">Return Always</button>
+                <button type="button" class="seg-btn" data-val="return_stationkeep">Return Stationkeep (No-Return Wander)</button>
+              </div>
+
+              <div id="stationkeep-bounds-box" class="sub-card hidden">
+                <div class="sub-hdr">Stationkeep Workspace Bounds</div>
+                <div class="form-grid-2">
+                  <label class="field" title="Minimum clearance from measured reachability polygon edge">
+                    <span class="field-lbl">Edge Margin (mm)</span>
+                    <input id="inp-sk-margin" class="ctrl-input mono" type="number" step="1" min="0" max="150" value="25">
+                  </label>
+                  <label class="field" title="Max consecutive perturbations in same (axis, sign); 0 = unlimited">
+                    <span class="field-lbl">Max Consec. Dir (0=off)</span>
+                    <input id="inp-sk-max-consec" class="ctrl-input mono" type="number" step="1" min="0" max="50" value="3">
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field flex-1" title="0 = unbiased random walk; 1 = strongly prefer steps back toward home">
+                    <div class="field-lbl-row">
+                      <span class="field-lbl">Center Bias</span>
+                      <span id="val-sk-bias" class="mono-val">0.00</span>
+                    </div>
+                    <input id="inp-sk-bias" class="ctrl-range" type="range" min="0" max="1" step="0.05" value="0">
+                  </label>
+                </div>
+                <div class="form-row hidden" id="row-sk-fb-window">
+                  <label class="field flex-1" title="Minimum PRE_COP dwell (s) after a graded trial so spoken grade finishes before next Beep 1">
+                    <span class="field-lbl">Post-Grade Feedback Window (s)</span>
+                    <input id="inp-sk-fb-win" class="ctrl-input mono" type="number" step="0.1" min="0" max="10" value="1.5">
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="sec-card">
+              <div class="sec-hdr">Trial Defaults</div>
+              <div class="form-grid-3">
+                <label class="field">
+                  <span class="field-lbl">Peak Speed (mm/s)</span>
+                  <input id="inp-def-speed" class="ctrl-input mono" type="number" step="5" min="1" max="500" value="150">
+                </label>
+                <label class="field">
+                  <span class="field-lbl">CoP Stable (s)</span>
+                  <input id="inp-def-stable" class="ctrl-input mono" type="number" step="0.1" min="0" max="60" value="1.0">
+                </label>
+                <label class="field">
+                  <span class="field-lbl">Max Wait (s)</span>
+                  <input id="inp-def-maxwait" class="ctrl-input mono" type="number" step="0.5" min="0" max="120" value="6.0">
+                </label>
+              </div>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span class="field-lbl">CoP Radius (mm)</span>
+                  <input id="inp-def-radius" class="ctrl-input mono" type="number" step="1" min="1" max="250" value="30">
+                </label>
+                <label class="field">
+                  <span class="field-lbl">CoP SD Thresh (mm)</span>
+                  <input id="inp-def-sd" class="ctrl-input mono" type="number" step="0.5" min="0.5" max="150" value="5">
+                </label>
+              </div>
+            </div>
+
+            <div class="sec-card">
+              <div class="sec-hdr-row">
+                <span class="sec-hdr">Global Audio Cues</span>
+                <label class="chk-inline">
+                  <input id="chk-cues-enabled" type="checkbox">
+                  <span>Enable Cues</span>
+                </label>
+              </div>
+              <div id="cues-fields-box" class="form-grid-3 hidden">
+                <label class="field">
+                  <span class="field-lbl">Beeps (0–2)</span>
+                  <select id="sel-cues-beeps" class="ctrl-select">
+                    <option value="0">0 (None)</option>
+                    <option value="1">1 Beep</option>
+                    <option value="2" selected>2 Beeps</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-lbl">Interval (s)</span>
+                  <input id="inp-cues-interval" class="ctrl-input mono" type="number" step="0.1" min="0" max="10" value="0.5">
+                </label>
+                <label class="field chk-field">
+                  <span class="field-lbl">Masking</span>
+                  <label class="chk-inline">
+                    <input id="chk-cues-wn" type="checkbox" checked>
+                    <span>White Noise</span>
+                  </label>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- ===== TAB 2: TRIAL TYPES ===== -->
+          <div class="tab-pane" id="pane-types" role="tabpanel">
+            <div class="toolbar-row">
+              <button id="btn-tt-add" class="btn-sm btn-sky" type="button">+ Add Type</button>
+              <button id="btn-tt-dup" class="btn-sm" type="button">Duplicate</button>
+              <button id="btn-tt-del" class="btn-sm btn-danger" type="button">Delete</button>
+              <button id="btn-tt-sweep-toggle" class="btn-sm btn-teal ml-auto" type="button">Magnitude Sweep ▾</button>
+            </div>
+
+            <!-- Collapsible Quick Magnitude Sweep Drawer -->
+            <div id="sweep-drawer" class="sub-card hidden">
+              <div class="sub-hdr">Quick Magnitude Sweep Generator</div>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span class="field-lbl">Axis</span>
+                  <select id="sel-sweep-axis" class="ctrl-select">
+                    <option value="surge">Surge (AP)</option>
+                    <option value="sway">Sway (ML)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-lbl">Peak Speed (mm/s)</span>
+                  <input id="inp-sweep-speed" class="ctrl-input mono" type="number" step="10" min="10" max="500" value="150">
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field flex-1">
+                  <span class="field-lbl">Magnitudes (mm, comma-separated)</span>
+                  <input id="inp-sweep-mags" class="ctrl-input mono" type="text" value="30, 60, 90" placeholder="e.g. 20, 40, 60">
+                </label>
+              </div>
+              <div class="toolbar-row">
+                <label class="chk-inline">
+                  <input id="chk-sweep-sym" type="checkbox" checked>
+                  <span>± Symmetric pairs</span>
+                </label>
+                <button id="btn-sweep-apply" class="btn-sm btn-sky ml-auto" type="button">Generate Types</button>
+              </div>
+            </div>
+
+            <!-- Trial Type Cards List -->
+            <div id="tt-list" class="item-list" role="listbox" aria-label="Trial Types"></div>
+
+            <!-- Selected Trial Type Quick Metadata Editor -->
+            <div id="tt-editor" class="sec-card hidden">
+              <div class="sec-hdr-row">
+                <span class="sec-hdr">Selected Trial Type</span>
+                <span class="hint-inline">Kinematics synced in Bottom-Right ↘</span>
+              </div>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span class="field-lbl">Label</span>
+                  <input id="inp-tt-label" class="ctrl-input" type="text" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span class="field-lbl">Type ID</span>
+                  <input id="inp-tt-id" class="ctrl-input mono" type="text" autocomplete="off">
+                </label>
+              </div>
+              <div id="tt-quiet-row" class="form-row hidden">
+                <label class="field flex-1">
+                  <span class="field-lbl">Quiet Stance Recording Duration (s)</span>
+                  <input id="inp-tt-quiet-dur" class="ctrl-input mono" type="number" step="5" min="1" max="300" value="30">
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- ===== TAB 3: BLOCKS ===== -->
+          <div class="tab-pane" id="pane-blocks" role="tabpanel">
+            <div class="toolbar-row">
+              <button id="btn-blk-add" class="btn-sm btn-sky" type="button">+ Block</button>
+              <button id="btn-blk-quiet" class="btn-sm btn-teal" type="button">+ Quiet Stance</button>
+              <button id="btn-blk-dup" class="btn-sm" type="button" title="Duplicate selected block">Dup</button>
+              <button id="btn-blk-up" class="btn-sm" type="button" title="Move block up">↑</button>
+              <button id="btn-blk-down" class="btn-sm" type="button" title="Move block down">↓</button>
+              <button id="btn-blk-del" class="btn-sm btn-danger ml-auto" type="button" title="Delete selected block">Del</button>
+            </div>
+
+            <!-- Selectable Block Cards -->
+            <div id="blk-list" class="item-list" role="listbox" aria-label="Experiment Blocks"></div>
+
+            <!-- Selected Block Editor -->
+            <div id="blk-editor" class="sec-card hidden">
+              <div class="sec-hdr">Block Settings</div>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span class="field-lbl">Block Name</span>
+                  <input id="inp-blk-name" class="ctrl-input" type="text" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span class="field-lbl">Condition Label</span>
+                  <input id="inp-blk-cond" class="ctrl-input" type="text" autocomplete="off">
+                </label>
+              </div>
+
+              <div class="form-grid-2">
+                <label class="field">
+                  <span class="field-lbl">Trial Order Mode</span>
+                  <select id="sel-blk-order" class="ctrl-select">
+                    <option value="predictable_blocked">Predictable Blocked</option>
+                    <option value="unpredictable_pseudo">Unpredictable Pseudo-Rand</option>
+                    <option value="unpredictable_random">Unpredictable Full Random</option>
+                    <option value="alternating">Alternating</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-lbl">Return Mode</span>
+                  <select id="sel-blk-return" class="ctrl-select">
+                    <option value="default">Protocol setting</option>
+                    <option value="return_always">Return Always</option>
+                    <option value="return_stationkeep">Stationkeep (No-Return)</option>
+                  </select>
+                </label>
+              </div>
+
+              <!-- Delay Mode (shows ONLY active mode's fields!) -->
+              <div class="sub-card">
+                <div class="form-row">
+                  <label class="field flex-1">
+                    <span class="field-lbl">Pre-Perturbation Delay Mode</span>
+                    <select id="sel-blk-delay-mode" class="ctrl-select">
+                      <option value="none">None (0 s)</option>
+                      <option value="fixed">Fixed Delay</option>
+                      <option value="random_uniform">Random Uniform [min, max]</option>
+                      <option value="random_exponential">Random Exponential (constant hazard)</option>
+                      <option value="random_normal">Random Truncated Normal</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div id="delay-fields-none" class="hint-strip">Immediate trigger after CoP settles (random_s = 0 s).</div>
+
+                <div id="delay-fields-fixed" class="form-row hidden">
+                  <label class="field flex-1">
+                    <span class="field-lbl">Fixed Delay (s)</span>
+                    <input id="inp-blk-delay-s" class="ctrl-input mono" type="number" step="0.1" min="0" max="60" value="0.5">
+                  </label>
+                </div>
+
+                <div id="delay-fields-uniform" class="form-grid-2 hidden">
+                  <label class="field">
+                    <span class="field-lbl">Min Delay (s)</span>
+                    <input id="inp-blk-u-min" class="ctrl-input mono" type="number" step="0.1" min="0" max="60" value="0.5">
+                  </label>
+                  <label class="field">
+                    <span class="field-lbl">Max Delay (s)</span>
+                    <input id="inp-blk-u-max" class="ctrl-input mono" type="number" step="0.1" min="0" max="60" value="4.0">
+                  </label>
+                </div>
+
+                <div id="delay-fields-exp" class="hidden">
+                  <div class="form-grid-2">
+                    <label class="field">
+                      <span class="field-lbl">Min Delay (s)</span>
+                      <input id="inp-blk-e-min" class="ctrl-input mono" type="number" step="0.1" min="0" max="60" value="0.5">
+                    </label>
+                    <label class="field">
+                      <span class="field-lbl">Max Delay (s)</span>
+                      <input id="inp-blk-e-max" class="ctrl-input mono" type="number" step="0.1" min="0" max="60" value="4.0">
+                    </label>
+                  </div>
+                  <div class="form-grid-2">
+                    <label class="field">
+                      <span class="field-lbl">Trunc. Median (s)</span>
+                      <input id="inp-blk-e-med" class="ctrl-input mono" type="number" step="0.1" min="0.05" max="60" value="1.5">
+                    </label>
+                    <label class="field">
+                      <span class="field-lbl">Hazard λ (1/s)</span>
+                      <input id="inp-blk-e-lam" class="ctrl-input mono" type="number" step="0.05" min="0.01" max="50" value="0.5624">
+                    </label>
+                  </div>
+                </div>
+
+                <div id="delay-fields-normal" class="hidden">
+                  <div class="form-grid-2">
+                    <label class="field">
+                      <span class="field-lbl">Min (s)</span>
+                      <input id="inp-blk-n-min" class="ctrl-input mono" type="number" step="0.1" min="0" max="60" value="0.5">
+                    </label>
+                    <label class="field">
+                      <span class="field-lbl">Max (s)</span>
+                      <input id="inp-blk-n-max" class="ctrl-input mono" type="number" step="0.1" min="0" max="60" value="4.0">
+                    </label>
+                  </div>
+                  <div class="form-grid-2">
+                    <label class="field">
+                      <span class="field-lbl">Mean (s)</span>
+                      <input id="inp-blk-n-mean" class="ctrl-input mono" type="number" step="0.1" min="0" max="60" value="2.0">
+                    </label>
+                    <label class="field">
+                      <span class="field-lbl">SD (s)</span>
+                      <input id="inp-blk-n-sd" class="ctrl-input mono" type="number" step="0.05" min="0.05" max="30" value="0.75">
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Per-Block Audio Cues & Feedback -->
+              <div class="sub-card">
+                <div class="sub-hdr">Audio Cues &amp; Feedback</div>
+                <div class="form-grid-3">
+                  <label class="field">
+                    <span class="field-lbl">Beeps</span>
+                    <select id="sel-blk-beeps" class="ctrl-select">
+                      <option value="">Default</option>
+                      <option value="0">0 (Off)</option>
+                      <option value="1">1 Beep</option>
+                      <option value="2">2 Beeps</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span class="field-lbl">Gap (s)</span>
+                    <input id="inp-blk-beep-gap" class="ctrl-input mono" type="number" step="0.1" min="0" max="10" value="0.5">
+                  </label>
+                  <label class="field">
+                    <span class="field-lbl">Voice Cue</span>
+                    <select id="sel-blk-voice" class="ctrl-select">
+                      <option value="">Off</option>
+                      <option value="direction">Direction</option>
+                      <option value="custom">Custom…</option>
+                    </select>
+                  </label>
+                </div>
+                <div id="row-blk-voice-custom" class="form-row hidden">
+                  <label class="field flex-1">
+                    <span class="field-lbl">Custom Spoken Phrase</span>
+                    <input id="inp-blk-voice-custom" class="ctrl-input" type="text" placeholder="e.g. Ready">
+                  </label>
+                </div>
+                <label class="chk-inline mt-4">
+                  <input id="chk-blk-grade" type="checkbox">
+                  <span>Speak Post-Trial Balance Grade</span>
+                </label>
+              </div>
+
+              <!-- Repetitions Counts -->
+              <div class="sub-card">
+                <div class="sec-hdr-row">
+                  <span class="sub-hdr">Repetitions per Trial Type</span>
+                  <span id="blk-total-reps" class="mono-val">0 trials</span>
+                </div>
+                <div id="blk-counts-grid" class="counts-grid"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- BOTTOM-LEFT: Prominent Build + Seed + Summary Metrics + Save/Export -->
+      <div class="panel" id="panel-build">
+        <div class="build-action-row">
+          <button id="btn-build" class="btn btn-primary btn-build-main" type="button" title="Validate and build concrete trial table & 3D timeline (Ctrl/Cmd+B)">
+            ▶ Build Experiment
+          </button>
+          <div class="seed-group" title="Random generator seed for reproducible trial ordering & delays">
+            <span class="seed-lbl">Seed</span>
+            <input id="inp-seed" class="ctrl-input mono seed-input" type="number" step="1" min="0" max="999999" value="0">
+            <button id="btn-rand-seed" class="btn-icon" type="button" title="Randomize seed">🎲</button>
+          </div>
+        </div>
+
+        <div id="build-error-box" class="error-banner hidden" role="alert"></div>
+
+        <div class="metrics-grid">
+          <div class="metric-cell">
+            <span class="metric-lbl">Trials</span>
+            <span id="met-trials" class="metric-val">--</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-lbl">Duration</span>
+            <span id="met-duration" class="metric-val">--</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-lbl">Home (mm)</span>
+            <span id="met-home" class="metric-val">0, 0, 0</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-lbl">Max Excursion</span>
+            <span id="met-excursion" class="metric-val">--</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-lbl">Min Margin</span>
+            <span id="met-margin" class="metric-val">--</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-lbl">Bnd-Forced</span>
+            <span id="met-forced" class="metric-val">--</span>
+          </div>
+        </div>
+
+        <div class="export-row">
+          <button id="btn-save-json" class="btn btn-success flex-1" type="button" title="Validate and save combined protocol JSON (Ctrl/Cmd+S)">Save JSON</button>
+          <button id="btn-export-blocks" class="btn btn-subtle flex-1" type="button" title="Export one standalone validated protocol JSON per non-empty block">Export Per-Block</button>
+          <span id="save-toast" class="save-toast" aria-live="polite"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT COLUMN (~68% width): Top-Right 3D Hexapod (56%) + Bottom-Right Kinematics (44%) -->
+    <section id="col-right">
+      <!-- TOP-RIGHT: Always-Visible 3D Interactive Hexapod Viewer -->
+      <div class="panel" id="panel-3d">
+        <div class="panel-hdr">
+          <span class="panel-title">3D Hexapod Workspace &amp; Platform Preview</span>
+          <div class="panel-actions">
+            <button id="btn-ov-reach" class="btn-mini active" type="button" title="Toggle measured 72-dir reachable polygon & margin">Reach</button>
+            <button id="btn-ov-kite" class="btn-mini active" type="button" title="Toggle Speedgoat convex safety kite">Kite</button>
+            <button id="btn-ov-walk" class="btn-mini active" type="button" title="Toggle built trial walk path & forced markers">Walk</button>
+            <span class="hdr-sep"></span>
+            <button id="btn-cam-3d" class="btn-mini active" type="button" title="Perspective 3D view">3D</button>
+            <button id="btn-cam-top" class="btn-mini" type="button" title="Top-down workspace view">Top-Down</button>
+            <button id="btn-cam-side" class="btn-mini" type="button" title="Side profile view">Side</button>
+            <button id="btn-cam-reset" class="btn-mini" type="button" title="Reset camera orbit">Reset</button>
+          </div>
+        </div>
+        <div class="scene3d-wrap" id="scene3d-wrap">
+          <div id="scene-hud" class="scene-hud">
+            <div class="hud-line"><span class="hud-k">Pose</span> <span id="hud-pose" class="hud-v">[+0.0, +0.0, +0.0] mm</span></div>
+            <div class="hud-line"><span class="hud-k">Trial</span> <span id="hud-trial" class="hud-v">Idle — at Home</span></div>
+            <div class="hud-line"><span class="hud-k">Margin</span> <span id="hud-margin" class="hud-v hud-ok">-- mm</span></div>
+          </div>
+          <div class="scene-legend">
+            <span class="sleg"><i class="sw sw-plate-r"></i>R Plate</span>
+            <span class="sleg"><i class="sw sw-plate-l"></i>L Plate</span>
+            <span class="sleg"><i class="sw sw-reach"></i>Reachable</span>
+            <span class="sleg"><i class="sw sw-kite"></i>Kite</span>
+            <span class="sleg"><i class="sw sw-home"></i>Home</span>
+            <span class="sleg"><i class="sw sw-forced"></i>Forced ✕</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- BOTTOM-RIGHT: Intuitive Kinematics & Biomechanical Stepping-Threshold Panel -->
+      <div class="panel" id="panel-kinematics">
+        <div class="panel-hdr kin-hdr">
+          <div class="kin-hdr-left">
+            <span class="panel-title">Perturbation Kinematics &amp; Stepping Threshold</span>
+            <span id="kin-tt-pill" class="badge-mini">--</span>
+          </div>
+          <div class="kin-hdr-right">
+            <label class="anthro-field" title="Subject leg / trochanteric length (cm) for LIPM ω₀ = √(g / 1.24·L)">
+              <span class="anthro-lbl">Leg L</span>
+              <input id="inp-subj-L" class="anthro-inp mono" type="number" step="1" min="50" max="130" value="90">
+              <span class="anthro-unit">cm</span>
+            </label>
+            <label class="anthro-field" title="Subject body mass (kg) for estimated peak horizontal shear F ≈ M·a">
+              <span class="anthro-lbl">Mass M</span>
+              <input id="inp-subj-M" class="anthro-inp mono" type="number" step="1" min="30" max="180" value="75">
+              <span class="anthro-unit">kg</span>
+            </label>
+            <span id="kin-shear-badge" class="badge-mini mono" title="Estimated peak horizontal inertial shear force F ≈ M·a">F ≈ -- N</span>
+            <span id="kin-step-badge" class="step-badge step-ok" title="1D LIPM + Hof XcoM stepping prediction (120 ms reactive delay)">Feet-in-place (MoS --)</span>
+          </div>
+        </div>
+
+        <!-- Coupled Profile Controls Strip -->
+        <div class="kin-controls">
+          <div class="kin-toggle-group">
+            <span class="kin-lbl">Axis</span>
+            <div class="mini-seg" id="kin-axis-seg">
+              <button type="button" class="mini-seg-btn active" data-val="surge">Surge</button>
+              <button type="button" class="mini-seg-btn" data-val="sway">Sway</button>
+            </div>
+          </div>
+          <div class="kin-toggle-group">
+            <span class="kin-lbl">Dir</span>
+            <div class="mini-seg" id="kin-dir-seg">
+              <button type="button" class="mini-seg-btn active" data-val="1" title="+Surge (Anterior / backward fall) or +Sway (Right)">+</button>
+              <button type="button" class="mini-seg-btn" data-val="-1" title="−Surge (Posterior / forward fall) or −Sway (Left)">−</button>
+            </div>
+          </div>
+
+          <div class="kin-coupled-sep" aria-hidden="true"></div>
+
+          <label class="kin-num-field" title="Perturbation amplitude |D| (mm) — coupled with speed, accel & duration">
+            <span class="kin-lbl">Distance</span>
+            <input id="kin-dist" class="kin-inp mono" type="number" step="5" min="0" max="302" value="60">
+            <span class="kin-unit">mm</span>
+          </label>
+          <label class="kin-num-field" title="Peak smoothstep velocity v_peak (mm/s, max 500)">
+            <span class="kin-lbl">Peak Speed</span>
+            <input id="kin-speed" class="kin-inp mono" type="number" step="5" min="1" max="500" value="200">
+            <span class="kin-unit">mm/s</span>
+          </label>
+          <label class="kin-num-field" title="Peak smoothstep acceleration a_peak = (10/√3)|D|/T² (g, rig max 0.66 g)">
+            <span class="kin-lbl">Peak Accel</span>
+            <input id="kin-accel" class="kin-inp mono" type="number" step="0.01" min="0.001" max="2.0" value="0.112">
+            <span class="kin-unit">g</span>
+          </label>
+          <label class="kin-num-field" title="Move duration T = max(200 ms, 1.875|D|/v) (ms)">
+            <span class="kin-lbl">Duration</span>
+            <input id="kin-dur" class="kin-inp mono" type="number" step="10" min="200" max="15000" value="563">
+            <span class="kin-unit">ms</span>
+          </label>
+
+          <span id="kin-limit-warn" class="kin-limit-warn hidden"></span>
+        </div>
+
+        <!-- 3 Synced Side-by-Side Smoothstep Subplots -->
+        <div class="kin-plots">
+          <div class="kin-plot-card">
+            <div class="kin-plot-hdr">
+              <span>Displacement (mm)</span>
+              <span id="kin-meta-pos" class="mono-dim">--</span>
+            </div>
+            <div class="kin-canvas-wrap"><canvas id="cv-kin-pos"></canvas></div>
+          </div>
+          <div class="kin-plot-card">
+            <div class="kin-plot-hdr">
+              <span>Velocity (mm/s)</span>
+              <span id="kin-meta-vel" class="mono-dim">--</span>
+            </div>
+            <div class="kin-canvas-wrap"><canvas id="cv-kin-vel"></canvas></div>
+          </div>
+          <div class="kin-plot-card">
+            <div class="kin-plot-hdr">
+              <span>Acceleration (g)</span>
+              <span id="kin-meta-acc" class="mono-dim">--</span>
+            </div>
+            <div class="kin-canvas-wrap"><canvas id="cv-kin-acc"></canvas></div>
+          </div>
+        </div>
+
+        <!-- Compact Expandable Literature Reference Bar -->
+        <div class="lit-bar">
+          <span class="lit-summary">
+            <strong>LIPM + Hof XcoM (120 ms delay):</strong>
+            Hof, Gazendam &amp; Sinke (2005) · Pai &amp; Patton (1997) · Maki &amp; McIlroy (1997) · Wang &amp; Srinivasan (2014) · Joshi &amp; Srinivasan (2019)
+          </span>
+          <button id="btn-lit-details" class="btn-link" type="button">References &amp; Model ▴</button>
+        </div>
+
+        <!-- Expandable Literature Popover -->
+        <div id="lit-popover" class="lit-popover hidden" role="dialog" aria-label="Biomechanical Model References">
+          <div class="lit-pop-hdr">
+            <span>Biomechanical Stepping-Threshold Model &amp; Literature</span>
+            <button id="btn-lit-close" class="btn-mini" type="button">✕</button>
+          </div>
+          <div class="lit-pop-body">
+            <p class="lit-eq">
+              1D Linear Inverted Pendulum under support-surface translation <code>p(t)</code>:
+              <code>ẍ<sub>rel</sub> = ω₀²(x<sub>rel</sub> − u<sub>CoP</sub>) − p̈(t)</code>,
+              <code>ω₀ = √(g / l<sub>eff</sub>)</code> with <code>l<sub>eff</sub> = 1.24·L</code>,
+              open-loop reactive delay <code>t<sub>react</sub> = 120 ms</code>, Extrapolated CoM
+              <code>XcoM = x<sub>rel</sub> + v<sub>rel</sub>/ω₀</code>, Margin of Stability
+              <code>MoS = b<sub>BoS</sub> − |XcoM|</code> (heel BoS for <code>+surge</code> backward fall,
+              toe BoS for <code>−surge</code> forward fall, lateral BoS for <code>±sway</code>).
+              Dashed threshold lines mark the exact <code>v<sub>peak</sub></code> and <code>a<sub>peak</sub></code> where <code>min MoS = 0</code>.
+            </p>
+            <ul class="lit-list">
+              <li><strong>Hof, A. L., Gazendam, M. G. J., &amp; Sinke, W. E. (2005).</strong> The condition for dynamic stability. <em>Journal of Biomechanics</em>, 38(1), 1–8.</li>
+              <li><strong>Pai, Y.-C., &amp; Patton, J. (1997).</strong> Center of mass velocity-position predictions for balance control. <em>Journal of Biomechanics</em>, 30(4), 347–354.</li>
+              <li><strong>Maki, B. E., &amp; McIlroy, W. E. (1997).</strong> The role of limb movements in maintaining upright stance: the "change-in-support" strategy. <em>Physical Therapy</em>, 77(5), 488–507.</li>
+              <li><strong>Wang, Y., &amp; Srinivasan, M. (2014).</strong> Stepping in the direction of the fall: the next foot placement can be predicted from current upper body state in steady-state walking. <em>Biology Letters</em>, 10(9), 20140405.</li>
+              <li><strong>Joshi, V., &amp; Srinivasan, M. (2019).</strong> A controller for walking derived from how humans recover from perturbations. <em>Journal of the Royal Society Interface</em>, 16(157), 20190027.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== Full-Width Bottom Scrubber & Timeline Bar (~104px) ==================== -->
+  <footer id="timeline-bar" class="timeline-bar disabled">
+    <div class="tl-controls">
+      <div class="tl-left">
+        <button id="btn-tl-play" class="btn-tl btn-tl-play" type="button" disabled title="Play / Pause 3D timeline preview (Space)">▶ Play</button>
+        <button id="btn-tl-prev" class="btn-tl" type="button" disabled title="Jump to previous trial">⏮ Prev</button>
+        <button id="btn-tl-next" class="btn-tl" type="button" disabled title="Jump to next trial">⏭ Next</button>
+
+        <div class="mini-seg tl-speed-seg" id="tl-speed-seg" title="Playback speed">
+          <button type="button" class="mini-seg-btn active" data-speed="1" disabled>1×</button>
+          <button type="button" class="mini-seg-btn" data-speed="3" disabled>3×</button>
+          <button type="button" class="mini-seg-btn" data-speed="10" disabled>10×</button>
+        </div>
+
+        <span id="tl-time" class="tl-time mono">00:00.0 / 00:00.0</span>
+        <span id="tl-stale-pill" class="pill-stale hidden">Out of date — click Build to rebuild</span>
+      </div>
+
+      <div class="tl-right">
+        <span id="tl-active-seg" class="tl-seg-info">--</span>
+        <span id="tl-pose-readout" class="tl-pose mono">[+0.0, +0.0, +0.0] mm</span>
+      </div>
+    </div>
+
+    <div class="tl-track-area">
+      <div class="tl-canvas-wrap" id="tl-canvas-wrap">
+        <canvas id="cv-timeline"></canvas>
+        <div id="tl-disabled-overlay" class="tl-disabled-overlay">
+          <span>Click <strong>▶ Build Experiment</strong> to generate timeline &amp; scrub 3D platform</span>
+        </div>
+        <div id="tl-hover-tip" class="tl-hover-tip hidden"></div>
+      </div>
+      <input id="tl-slider" class="tl-slider" type="range" min="0" max="10000" step="1" value="0" disabled aria-label="Experiment timeline scrubber">
+    </div>
+  </footer>
+
+  <!-- ==================== Modal: Inspect Trial Table / Raw JSON ==================== -->
+  <div id="inspect-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="inspect-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-hdr">
+        <span id="inspect-modal-title" class="modal-title">Inspect Built Protocol</span>
+        <div class="modal-tabs">
+          <button id="mtab-table" class="btn-mini active" type="button">Trial Table</button>
+          <button id="mtab-json" class="btn-mini" type="button">Raw JSON</button>
+        </div>
+        <div class="modal-hdr-actions">
+          <button id="btn-copy-json" class="btn-mini hidden" type="button">Copy JSON</button>
+          <button id="btn-modal-close" class="btn-mini" type="button">✕ Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="modal-pane-table" class="modal-pane active">
+          <div class="table-wrap">
+            <table class="trial-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Block</th>
+                  <th>Trial Type</th>
+                  <th>Axis</th>
+                  <th>Dist (mm)</th>
+                  <th>Speed (mm/s)</th>
+                  <th>Delay (s)</th>
+                  <th>Return</th>
+                  <th>Start [sw, su]</th>
+                  <th>MinPre</th>
+                  <th>Cues</th>
+                </tr>
+              </thead>
+              <tbody id="inspect-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+        <div id="modal-pane-json" class="modal-pane hidden">
+          <pre id="inspect-json-pre" class="json-pre"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Vendored Three.js r128 + OrbitControls (zero CDN) -->
+  <script src="/web/three.min.js"></script>
+  <script src="/web/OrbitControls.js"></script>
+  <script src="/web/builder.js"></script>
+</body>
+</html>
