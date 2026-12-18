@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import copy
 import json
 import logging
 import math
@@ -35,7 +36,7 @@ import webbrowser
 
 import numpy as np
 
-from uofc_hexa.expt import forces, packet, protocol, scene3d, scope
+from uofc_hexa.expt import forces, gui_state as gui_state_mod, packet, protocol, scene3d, scope
 from uofc_hexa.hexapod import level_move as lm
 
 DEFAULT_PORT = 7070
@@ -239,8 +240,14 @@ def build_geometry(
     subject: dict | None = None,
     scope_catalog: list[dict] | None = None,
     home_xyz_mm=None,
+    gui_state: dict | None = None,
 ) -> dict:
     """Build the static geometry & metadata payload served at GET /api/geometry."""
+    clean_gui_state = (
+        gui_state_mod.deep_merge(gui_state_mod.DEFAULT_GUI_STATE, gui_state)
+        if isinstance(gui_state, dict)
+        else copy.deepcopy(gui_state_mod.DEFAULT_GUI_STATE)
+    )
     return {
         "scene": scene3d._geometry(),
         "plate_centers_mm": [[float(c[0]), float(c[1])] for c in forces.PLATE_CENTERS_MM],
@@ -258,6 +265,141 @@ def build_geometry(
         "scope_catalog": list(scope_catalog) if scope_catalog is not None else [],
         "home_xyz_mm": _clean_home3(home_xyz_mm),
         "window_s": float(window_s),
+        "gui_state": clean_gui_state,
+    }
+
+
+def _accel_trace_stats(vals: np.ndarray) -> tuple[float | None, float | None, float | None]:
+    finite = vals[np.isfinite(vals)]
+    if finite.size == 0:
+        return None, None, None
+    return (
+        round(float(finite[-1]), 4),
+        round(float(np.min(finite)), 4),
+        round(float(np.max(finite)), 4),
+    )
+
+
+def build_accel_scope_frame(
+    rx,
+    *,
+    window_s: float = 20.0,
+    max_points: int = MAX_HISTORY_POINTS,
+    cal_obj: dict | None = None,
+    aux_baseline_v: list[float] | tuple[float, ...] | np.ndarray | None = None,
+    sg_snapshot: np.ndarray | None = None,
+) -> dict | None:
+    """Slice AI 13..15 from `rx` and return calibrated (or ADXL354 0.40 V/g) acceleration in g.
+
+    Returns `None` if no snapshot samples are available.
+    """
+    d = sg_snapshot
+    if d is None and rx is not None:
+        snap_fn = getattr(rx, "snapshot", None)
+        if callable(snap_fn):
+            d = snap_fn(int(max(window_s, 1.0) * 1000 * 1.1))
+    if d is None or len(d) == 0:
+        return None
+
+    t_col = d[:, _COL["t"]]
+    t_last = float(t_col[-1]) if math.isfinite(float(t_col[-1])) else None
+    if t_last is not None:
+        mask = np.isfinite(t_col) & (t_col >= t_last - window_s)
+        if mask.any():
+            d = d[mask]
+            t_col = d[:, _COL["t"]]
+
+    max_pts = max(1, int(max_points))
+    step = max(1, -(-len(d) // max_pts))
+    ds = d[::-1][::step][::-1]  # decimate while preserving newest sample
+    t_ref = float(t_col[-1]) if (len(t_col) and math.isfinite(float(t_col[-1]))) else 0.0
+    rel_t = _clean_array(ds[:, _COL["t"]] - t_ref, 3)
+
+    base_v: np.ndarray | None = None
+    if aux_baseline_v is not None:
+        try:
+            b_arr = np.asarray(aux_baseline_v, dtype=np.float64)
+            if b_arr.shape == (3,) and np.all(np.isfinite(b_arr)):
+                base_v = b_arr
+        except (TypeError, ValueError):
+            base_v = None
+    if base_v is None:
+        win_ai = d[:, _AUX_IDX].astype(np.float64)
+        med = np.zeros(3, dtype=np.float64)
+        for j in range(3):
+            col_j = win_ai[:, j]
+            fin = col_j[np.isfinite(col_j)]
+            med[j] = float(np.median(fin)) if fin.size > 0 else 0.0
+        base_v = med
+
+    ai = ds[:, _AUX_IDX].astype(np.float64)
+    ai_d = ai - base_v[None, :]
+
+    S_mat: np.ndarray | None = None
+    if isinstance(cal_obj, dict) and cal_obj.get("S_ms2_per_v") is not None:
+        try:
+            s_arr = np.asarray(cal_obj["S_ms2_per_v"], dtype=np.float64)
+            if (
+                s_arr.ndim == 2
+                and s_arr.shape in ((2, 3), (3, 3))
+                and np.all(np.isfinite(s_arr))
+                and np.any(s_arr != 0.0)
+            ):
+                S_mat = s_arr
+        except (TypeError, ValueError):
+            S_mat = None
+
+    g0 = float(protocol.GRAVITY_M_S2)
+    v_per_g = float(gui_state_mod.ADXL354_DEFAULT_V_PER_G)
+
+    if S_mat is not None and S_mat.shape == (3, 3):
+        acc_g = (ai_d @ S_mat.T) / g0
+        cal_mode = "calibrated"
+        scale_note = "Calibrated 3×3 S (g)"
+        raw_traces = (
+            ("sway_g", "Sway", acc_g[:, 0]),
+            ("surge_g", "Surge", acc_g[:, 1]),
+            ("heave_g", "Heave", acc_g[:, 2]),
+        )
+    elif S_mat is not None and S_mat.shape == (2, 3):
+        acc_xy_g = (ai_d @ S_mat.T) / g0
+        ai15_g = ai_d[:, 2] / v_per_g
+        cal_mode = "calibrated_2d"
+        scale_note = "Calibrated 2×3 S + AI15 0.40 V/g"
+        raw_traces = (
+            ("sway_g", "Sway", acc_xy_g[:, 0]),
+            ("surge_g", "Surge", acc_xy_g[:, 1]),
+            ("ai15_g", "AI 15 (Z)", ai15_g),
+        )
+    else:
+        acc_g = ai_d / v_per_g
+        cal_mode = "uncalibrated"
+        scale_note = "Uncalibrated 0.40 V/g (ADXL354 ±2g)"
+        raw_traces = (
+            ("ai13_g", "AI 13 (X)", acc_g[:, 0]),
+            ("ai14_g", "AI 14 (Y)", acc_g[:, 1]),
+            ("ai15_g", "AI 15 (Z)", acc_g[:, 2]),
+        )
+
+    traces = []
+    for tid, label, vals in raw_traces:
+        last_v, min_v, max_v = _accel_trace_stats(vals)
+        traces.append({
+            "id": tid,
+            "label": label,
+            "unit": "g",
+            "v": _clean_array(vals, 4),
+            "last": last_v,
+            "min": min_v,
+            "max": max_v,
+        })
+
+    return {
+        "cal_mode": cal_mode,
+        "scale_note": scale_note,
+        "window_s": float(window_s),
+        "t": rel_t,
+        "traces": traces,
     }
 
 
@@ -372,6 +514,7 @@ def build_payload(
     return_mode: int | str | None = None,
     scope_registry: scope.ScopeRegistry | None = None,
     scope_channels: list[str] | tuple[str, ...] | None = None,
+    accel_scope_open: bool = False,
     include_history: bool = True,
     max_points: int = MAX_HISTORY_POINTS,
 ) -> dict:
@@ -483,6 +626,7 @@ def build_payload(
             },
             "history": None,
             "scope": scope_frame,
+            "accel_scope": None,
         }
 
     ai12 = forces.from_state(s)
@@ -583,6 +727,7 @@ def build_payload(
 
     history = None
     scope_frame = None
+    accel_scope_frame = None
     raw_snap = None
     if include_history:
         snap_fn = getattr(rx, "snapshot", None)
@@ -670,12 +815,22 @@ def build_payload(
                 max_points=max_points,
                 sg_snapshot=raw_snap,
             )
+        if accel_scope_open:
+            accel_scope_frame = build_accel_scope_frame(
+                rx,
+                window_s=window_s,
+                max_points=max_points,
+                cal_obj=active_accel_cal,
+                aux_baseline_v=aux_baseline_v,
+                sg_snapshot=raw_snap,
+            )
 
     return {
         "scene": scene_frame,
         "summary": summary,
         "history": history,
         "scope": scope_frame,
+        "accel_scope": accel_scope_frame,
     }
 
 
@@ -935,12 +1090,14 @@ class DashboardServer:
         subject: dict | None = None,
         home_xyz_mm=None,
         scope_registry: scope.ScopeRegistry | None = None,
+        gui_state: dict | None = None,
         status_fn=None,
         tick_fn=None,
         on_command=None,
         on_protocol_load=None,
         on_metadata=None,
         on_options=None,
+        on_gui_state_save=None,
         open_window: bool = True,
         window_title: str | None = None,
         web_dir: Path | None = None,
@@ -966,6 +1123,7 @@ class DashboardServer:
         self.on_protocol_load = on_protocol_load
         self.on_metadata = on_metadata
         self.on_options = on_options
+        self._on_gui_state_save = on_gui_state_save
         self._open_window = bool(open_window)
         self._window_title = window_title or (
             f"Hexapod — {self.protocol_name}" if self.protocol_name else "Hexapod Live"
@@ -1018,7 +1176,22 @@ class DashboardServer:
             "home_xyz_mm": _clean_home3(home_xyz_mm),
             "return_mode": 0,
         }
-        self._scope_channels: list[str] = []
+        self._gui_state: dict = (
+            gui_state_mod.deep_merge(gui_state_mod.DEFAULT_GUI_STATE, gui_state)
+            if isinstance(gui_state, dict)
+            else copy.deepcopy(gui_state_mod.DEFAULT_GUI_STATE)
+        )
+        accel_cfg = self._gui_state.get("accel_scope") if isinstance(self._gui_state.get("accel_scope"), dict) else {}
+        self._accel_scope_open: bool = bool(accel_cfg.get("open", False))
+        scope_cfg = self._gui_state.get("scope") if isinstance(self._gui_state.get("scope"), dict) else {}
+        init_scope_channels: list[str] = []
+        if bool(scope_cfg.get("open", False)):
+            for ch in scope_cfg.get("channels") or ():
+                if isinstance(ch, str) and ch.strip() and ch.strip() not in init_scope_channels:
+                    init_scope_channels.append(ch.strip())
+                if len(init_scope_channels) >= scope.MAX_ACTIVE_CHANNELS:
+                    break
+        self._scope_channels: list[str] = init_scope_channels
         self._last_full_msg: str | None = None
         self._frame_idx = 0
         self._stop = threading.Event()
@@ -1090,6 +1263,7 @@ class DashboardServer:
             pname = str(self._pushed_state.get("protocol_name") or self.protocol_name)
             ppath = str(self._pushed_state.get("protocol_path") or self.protocol_path)
             home_xyz = list(self._pushed_state.get("home_xyz_mm") or [0.0, 0.0, 0.0])
+            gs_copy = copy.deepcopy(self._gui_state)
         return build_geometry(
             controls_enabled=self.controls_enabled,
             protocol_name=pname,
@@ -1099,6 +1273,7 @@ class DashboardServer:
             subject=subj,
             scope_catalog=self.scope_registry.catalog(),
             home_xyz_mm=home_xyz,
+            gui_state=gs_copy,
         )
 
     def set_state(
@@ -1243,10 +1418,41 @@ class DashboardServer:
             self._need_history.add(c)
         return list(cleaned)
 
+    def set_accel_scope_open(self, is_open: bool) -> bool:
+        flag = bool(is_open)
+        with self._state_lock:
+            self._accel_scope_open = flag
+            if isinstance(self._gui_state.get("accel_scope"), dict):
+                self._gui_state["accel_scope"]["open"] = flag
+            else:
+                self._gui_state["accel_scope"] = gui_state_mod.deep_merge(
+                    gui_state_mod.DEFAULT_GUI_STATE["accel_scope"], {"open": flag}
+                )
+        for c in list(self.clients):
+            self._need_history.add(c)
+        if self.clients and self.loop is not None:
+            try:
+                msg_str = _dumps_json(self.build_current_payload(include_history=True))
+                self._last_full_msg = msg_str
+                self.loop.add_callback(self._broadcast, msg_str, True)
+            except Exception:
+                pass
+        return flag
+
+    def update_gui_state(self, patch: dict) -> dict:
+        with self._state_lock:
+            if isinstance(patch, dict):
+                self._gui_state = gui_state_mod.deep_merge(self._gui_state, patch)
+                accel_patch = patch.get("accel_scope")
+                if isinstance(accel_patch, dict) and "open" in accel_patch:
+                    self._accel_scope_open = bool(accel_patch["open"])
+            return copy.deepcopy(self._gui_state)
+
     def _read_status_fields(self) -> dict:
         with self._state_lock:
             state = dict(self._pushed_state)
             state["scope_channels"] = list(self._scope_channels)
+            state["accel_scope_open"] = bool(self._accel_scope_open)
         if callable(self.status_fn):
             res = self.status_fn()
             if isinstance(res, dict):
@@ -1318,6 +1524,7 @@ class DashboardServer:
             return_mode=st.get("return_mode"),
             scope_registry=self.scope_registry,
             scope_channels=st.get("scope_channels"),
+            accel_scope_open=bool(st.get("accel_scope_open", False)),
             include_history=include_history,
         )
 
@@ -1388,7 +1595,7 @@ class DashboardServer:
                         print(f"dashboard set_options error: {type(e).__name__}: {e}", file=sys.stderr)
                 return True
             return False
-        if cmd == "scope_set":
+        if cmd in ("scope_set", "scope_select"):
             channels = data.get("channels")
             if isinstance(channels, list):
                 self.set_scope_channels(channels)
@@ -1397,6 +1604,20 @@ class DashboardServer:
         if cmd == "scope_clear":
             self.scope_registry.clear()
             return True
+        if cmd == "accel_scope_toggle":
+            self.set_accel_scope_open(bool(data.get("open", False)))
+            return True
+        if cmd == "save_gui_state":
+            patch = data.get("patch")
+            if isinstance(patch, dict):
+                self.update_gui_state(patch)
+                if callable(self._on_gui_state_save):
+                    try:
+                        self._on_gui_state_save(copy.deepcopy(patch))
+                    except Exception as e:
+                        print(f"dashboard save_gui_state error: {type(e).__name__}: {e}", file=sys.stderr)
+                return True
+            return False
         return False
 
     def make_app(self):
