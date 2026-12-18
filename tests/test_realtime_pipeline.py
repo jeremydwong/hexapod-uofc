@@ -735,6 +735,252 @@ class TestRealtimeStack(unittest.TestCase):
         sess.set_options({"start_delay_s": True})
         self.assertEqual(sess.start_delay_s, 5.0)
 
+    def test_shm_bus_home_xyz_and_start_code_compat(self):
+        bus = ShmBus.create(window_s=1.0, ring_capacity=500)
+        try:
+            cmd = ShmCommanderView(bus)
+            pose = ShmPoseView(bus)
+            # Defaults
+            self.assertEqual(bus.home_xyz_mm, (0.0, 0.0, 0.0))
+            self.assertEqual(cmd.home_xyz_mm, (0.0, 0.0, 0.0))
+            self.assertEqual(pose.home_xyz_mm, (0.0, 0.0, 0.0))
+            self.assertEqual(bus.start_code, 0)
+            self.assertFalse(bus.start_flag)
+
+            # home_xyz_mm roundtrip
+            cmd.home_xyz_mm = (12.5, -8.25, -20.0)
+            self.assertEqual(bus.home_xyz_mm, (12.5, -8.25, -20.0))
+            self.assertEqual(pose.home_xyz_mm, (12.5, -8.25, -20.0))
+
+            # start_code 0/1/2 + backward-compatible start_flag
+            cmd.start_code = 2
+            self.assertEqual(bus.start_code, 2)
+            self.assertTrue(bus.start_flag)
+            self.assertTrue(cmd.start_flag)
+            cmd.start_flag = False
+            self.assertEqual(bus.start_code, 0)
+            self.assertFalse(cmd.start_flag)
+            cmd.start_flag = True
+            self.assertEqual(bus.start_code, 1)
+            self.assertTrue(cmd.start_flag)
+        finally:
+            bus.close()
+            bus.unlink()
+
+    def test_protocol_waypoints_home_bound_and_two_stage_relay_worker(self):
+        import threading
+        from uofc_hexa.expt import relay, relay_worker
+        from uofc_hexa.expt.fsm import S_IDLE
+        from uofc_hexa.hexapod import test_from_park as tfp
+
+        # 1. protocol_waypoints with stationkeep + custom home [0, 0, -20]
+        sk_trials = [
+            {"axis": 1, "distance_mm": 60.0, "return_mode": 1, "start_sway_mm": 0.0, "start_surge_mm": 0.0},
+            {"axis": 2, "distance_mm": 50.0, "return_mode": 1, "start_sway_mm": 0.0, "start_surge_mm": 60.0},
+            {"axis": 1, "distance_mm": -60.0, "return_mode": 1, "start_sway_mm": 50.0, "start_surge_mm": 60.0},
+        ]
+        wps = relay.protocol_waypoints(sk_trials, home=(0.0, 0.0, -20.0))
+        names = [n for n, _ in wps]
+        # Intermediate stationkeep rows have NO "home", last row forces "home"!
+        self.assertEqual(names, ["trial 1", "trial 2", "trial 3", "home"])
+        np.testing.assert_allclose(wps[0][1], [0.0, 60.0, -20.0])
+        np.testing.assert_allclose(wps[1][1], [50.0, 60.0, -20.0])
+        np.testing.assert_allclose(wps[2][1], [50.0, 0.0, -20.0])
+        np.testing.assert_allclose(wps[3][1], [0.0, 0.0, -20.0])
+
+        # Resumed slice starting off-home adds "start 1"; non-zero home_xy adds ("home z", (0,0,z)) + ("home", home)
+        wps_xy = relay.protocol_waypoints(sk_trials[1:], home=(20.0, -10.0, -20.0))
+        names_xy = [n for n, _ in wps_xy]
+        self.assertEqual(names_xy[0], "start 1")
+        np.testing.assert_allclose(wps_xy[0][1], [20.0, 50.0, -20.0])
+        self.assertEqual(names_xy[-2:], ["home z", "home"])
+        np.testing.assert_allclose(wps_xy[-2][1], [0.0, 0.0, -20.0])
+        np.testing.assert_allclose(wps_xy[-1][1], [20.0, -10.0, -20.0])
+
+        # 2. Bound safety fix: |home_z| + cal_heave_amp (20 + 45 = 65) + margin (15) = 80 mm even for tiny protocols!
+        tiny_trials = [{"axis": 1, "distance_mm": 20.0, "return_mode": 0}]
+        tiny_wps = relay.protocol_waypoints(tiny_trials, home=(0.0, 0.0, -20.0))
+        b = relay.compute_relay_bound(tiny_wps, home=(0.0, 0.0, -20.0), margin_mm=15.0, wake_heave_mm=5.0, cal_heave_amp_mm=45.0)
+        self.assertGreaterEqual(b, 80.0)
+
+        # 3. precheck_path origin parameter starts & ends paused at origin
+        dev = relay_worker.MockDevice(bound=b, run_byte=0)
+        try:
+            sent_poses = []
+            orig_send = dev.send
+
+            def _rec_send(xyz, pause=False):
+                sent_poses.append((np.asarray(xyz, float).copy(), bool(pause)))
+                return orig_send(xyz, pause=pause)
+
+            dev.send = _rec_send
+            rej = tfp.precheck_path(dev, tiny_wps, origin=(0.0, 0.0, -20.0))
+            self.assertEqual(rej, [])
+            np.testing.assert_allclose(sent_poses[0][0], [0.0, 0.0, -20.0])
+            np.testing.assert_allclose(sent_poses[-1][0], [0.0, 0.0, -20.0])
+            self.assertTrue(sent_poses[-1][1])
+        finally:
+            dev.close()
+
+        # 4. Two-stage lift with non-zero home_xy, cmd = home + sp, kneel -> change home -> lift to new home, relay_rt.json
+        with tempfile.TemporaryDirectory() as td:
+            rt_json = Path(td) / "relay_rt.json"
+            bus = ShmBus.create(window_s=2.0, ring_capacity=500)
+            pose_view = ShmPoseView(bus)
+            stop_feeder = threading.Event()
+            sp_holder = [0.0, 0.0, 0.0]
+
+            def _feed():
+                seq = 0
+                while not stop_feeder.is_set():
+                    seq += 1
+                    raw = packet.pack({
+                        "magic": packet.MAGIC, "version": packet.VERSION,
+                        "seq": float(seq), "t": seq * 0.01, "state": float(S_IDLE),
+                        "host_ok": 1.0, "sp_sway": sp_holder[0], "sp_surge": sp_holder[1], "sp_heave": sp_holder[2],
+                    })
+                    bus.write_state(
+                        raw, host_mono_s=time.monotonic(), received=seq, lost=0, bad=0,
+                        rate_hz=100.0, max_gap_ms=10.0, seq_gaps=0, cmd_sent=1, io_alive=1,
+                    )
+                    time.sleep(0.01)
+
+            feeder = threading.Thread(target=_feed, daemon=True)
+            feeder.start()
+            worker = threading.Thread(
+                target=relay_worker.run_relay_worker,
+                kwargs={
+                    "shm_name": bus.name,
+                    "ring_capacity": bus.ring_capacity,
+                    "trials": tiny_trials,
+                    "home_xyz_mm": (20.0, -10.0, -20.0),
+                    "lift_rate": 600.0,
+                    "rate_hz": 100.0,
+                    "read_every": 1,
+                    "mock_device": True,
+                    "lift_hold_s": 0.05,
+                    "rt_info_path": str(rt_json),
+                    "disable_gc": False,
+                },
+                daemon=True,
+            )
+            worker.start()
+
+            def _wait(pred, timeout_s=8.0):
+                t0 = time.perf_counter()
+                while time.perf_counter() - t0 < timeout_s:
+                    if pred():
+                        return True
+                    time.sleep(0.02)
+                return False
+
+            try:
+                self.assertTrue(_wait(lambda: pose_view.ready and pose_view.platform_mode == "ready"))
+                self.assertIsNone(pose_view.fault)
+                # At home (20, -10, -20)
+                snap0 = bus.read_relay()
+                np.testing.assert_allclose(snap0["cmd_xyz"], [20.0, -10.0, -20.0], atol=0.5)
+                # relay_rt.json has home_xyz_mm
+                rt_data = json.loads(rt_json.read_text(encoding="utf-8"))
+                self.assertEqual(rt_data["home_xyz_mm"], [20.0, -10.0, -20.0])
+
+                # Apply relative Speedgoat sp = (0, +25, 0) -> cmd = home + sp = (20, +15, -20)
+                sp_holder[1] = 25.0
+                self.assertTrue(_wait(lambda: abs(bus.read_relay()["cmd_xyz"][1] - 15.0) < 0.5))
+                sp_holder[1] = 0.0
+                self.assertTrue(_wait(lambda: abs(bus.read_relay()["cmd_xyz"][1] - (-10.0)) < 0.5))
+
+                # Cal heave (±45 mm around home_z=-20 -> reaches -65 mm) must NOT fault!
+                tok_h = pose_view.request_heave_cal()
+                self.assertTrue(_wait(lambda: pose_view.wake_ack == tok_h))
+                self.assertIsNone(pose_view.fault)
+
+                # Kneel -> update bus.home_xyz_mm to (0, 0, -15) -> Ready Position lifts to new home!
+                tok_k = pose_view.request_kneel()
+                self.assertTrue(_wait(lambda: pose_view.kneel_ack == tok_k and pose_view.platform_mode == "knelt"))
+                bus.home_xyz_mm = (0.0, 0.0, -15.0)
+                tok_l = pose_view.request_ready_position()
+                self.assertTrue(_wait(lambda: pose_view.lift_ack == tok_l and pose_view.platform_mode == "ready"))
+                np.testing.assert_allclose(bus.read_relay()["cmd_xyz"], [0.0, 0.0, -15.0], atol=0.5)
+                rt_data2 = json.loads(rt_json.read_text(encoding="utf-8"))
+                self.assertEqual(rt_data2["home_xyz_mm"], [0.0, 0.0, -15.0])
+            finally:
+                bus.relay_stop = True
+                stop_feeder.set()
+                worker.join(timeout=5.0)
+                feeder.join(timeout=2.0)
+                bus.close()
+                bus.unlink()
+
+    def test_session_report_home_offset_and_stationkeep_segmentation(self):
+        from uofc_hexa.expt import session_report
+        from uofc_hexa.expt.fsm import S_HOMED, S_MOVETGT, S_PRE_COP, S_WAIT_COP
+
+        with tempfile.TemporaryDirectory() as td:
+            npz_path = Path(td) / "sk_home_session.npz"
+            n = 3000
+            t = np.arange(n, dtype=np.float64) * 0.001
+            seq = np.arange(1, n + 1, dtype=np.float64)
+            fields = list(packet.FIELDS)
+            col = {f: i for i, f in enumerate(fields)}
+            data = np.zeros((n, len(fields)), dtype=np.float32)
+            data[:, col["t"]] = t.astype(np.float32)
+            data[:, col["seq"]] = seq.astype(np.float32)
+            data[:, col["host_ok"]] = 1.0
+            data[:, col["state"]] = float(S_HOMED)
+            data[:, col["trial"]] = 1.0
+            # Stationkeep Trial 1: onset @ 500 ms, arrival @ 900 ms, WAIT_COP 900..1500 ms -> Trial 2 S_PRE_COP (no S_RETURN!)
+            data[500:900, col["state"]] = float(S_MOVETGT)
+            data[500, col["events"]] = 1.0
+            data[900:1500, col["state"]] = float(S_WAIT_COP)
+            data[900, col["events"]] = 2.0
+            data[1500:, col["state"]] = float(S_PRE_COP)
+            data[1500:, col["trial"]] = 2.0
+
+            sp_su = np.zeros(n, dtype=np.float64)
+            sp_su[500:900] = np.linspace(0.0, 60.0, 400)
+            sp_su[900:] = 60.0
+            data[:, col["sp_surge"]] = sp_su.astype(np.float32)
+
+            home = np.array([15.0, -10.0, -20.0], dtype=np.float64)
+            pose_abs = np.zeros((n, 3), dtype=np.float32)
+            pose_abs[:, 0] = home[0]
+            pose_abs[:, 1] = home[1] + sp_su
+            pose_abs[:, 2] = home[2]
+            cmd_abs = pose_abs.copy()
+            cmd_abs[100:200, 2] = home[2] + 5.0  # wake heave around home_z = -20 -> -15 mm!
+
+            meta = {
+                "name": "sk_home_session",
+                "home_xyz_mm": home.tolist(),
+                "rt_info": {"relay_worker": {"home_xyz_mm": home.tolist()}},
+                "protocol": {
+                    "home_xyz_mm": home.tolist(),
+                    "builder": {
+                        "stationkeep_stats": {
+                            "Block1": {
+                                "n": 2, "boundary_forced_n": 0, "boundary_forced_pct": 0.0,
+                                "max_excursion_mm": 60.0, "min_margin_mm": 120.0, "nodes": 4, "backtracks": 0,
+                            }
+                        }
+                    },
+                },
+            }
+            np.savez(
+                npz_path,
+                t=t, seq=seq, host_t=t, data=data, fields=np.array(fields),
+                pose_1khz_mm=pose_abs, cmd_1khz_mm=cmd_abs,
+                meta_json=json.dumps(meta),
+            )
+            res = session_report.analyze_session(npz_path)
+            self.assertEqual(res["home_xyz_mm"], [15.0, -10.0, -20.0])
+            self.assertTrue(res["wake_detected"])
+            self.assertEqual(len(res["trials"]), 1)
+            self.assertAlmostEqual(res["trials"][0]["arr_err_mm"], 0.0, delta=0.1)
+            self.assertFalse(res["trials"][0]["soft_start"])
+            self.assertEqual(res["trials"][0]["wait_exit_idx"], 1500)
+            self.assertAlmostEqual(res["trials"][0]["recovery_s"], 0.6, delta=0.01)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -145,6 +145,25 @@ def _clean_pair(xy, ndigits: int = 1) -> list[float] | None:
     return [x, y]
 
 
+def _clean_home3(val, ndigits: int = 2) -> list[float]:
+    if val is None:
+        return [0.0, 0.0, 0.0]
+    try:
+        out = [_clean_float(val[i], ndigits, 0.0) for i in range(3)]
+        return [0.0 if v is None else v for v in out]
+    except (TypeError, IndexError):
+        return [0.0, 0.0, 0.0]
+
+
+def _clean_return_mode(val) -> int:
+    if val is None:
+        return 0
+    if isinstance(val, str):
+        low = val.strip().lower()
+        return 1 if low in ("1", "return_stationkeep", "stationkeep", "no_return") else 0
+    return 1 if _clean_int(val, 0) != 0 else 0
+
+
 def _clean_array(arr, ndigits: int = 2) -> list[float | None]:
     a = np.asarray(arr, dtype=float)
     if a.size == 0:
@@ -219,6 +238,7 @@ def build_geometry(
     protocols: list[dict] | None = None,
     subject: dict | None = None,
     scope_catalog: list[dict] | None = None,
+    home_xyz_mm=None,
 ) -> dict:
     """Build the static geometry & metadata payload served at GET /api/geometry."""
     return {
@@ -236,6 +256,7 @@ def build_geometry(
         "protocols": list(protocols) if protocols is not None else [],
         "subject": dict(subject) if isinstance(subject, dict) else {"name": "", "height_cm": None, "leg_length_cm": None},
         "scope_catalog": list(scope_catalog) if scope_catalog is not None else [],
+        "home_xyz_mm": _clean_home3(home_xyz_mm),
         "window_s": float(window_s),
     }
 
@@ -346,6 +367,8 @@ def build_payload(
     compensate_forces: bool = True,
     active_accel_cal: dict | None = None,
     aux_baseline_v: list[float] | tuple[float, ...] | None = None,
+    home_xyz_mm=None,
+    return_mode: int | str | None = None,
     scope_registry: scope.ScopeRegistry | None = None,
     scope_channels: list[str] | tuple[str, ...] | None = None,
     include_history: bool = True,
@@ -362,6 +385,9 @@ def build_payload(
     clean_baseline = _clean_pair(cop_baseline_mm, 1)
     clean_grade = _clean_last_grade(last_grade)
     clean_accel_cal = _clean_accel_cal(accel_cal)
+    raw_home = home_xyz_mm if home_xyz_mm is not None else getattr(pose_src, "home_xyz_mm", None)
+    clean_home = _clean_home3(raw_home)
+    clean_ret_mode = _clean_return_mode(return_mode)
     resolved_has_relay = (pose_src is not None) if has_relay is None else bool(has_relay)
     if platform_mode is None:
         resolved_pm = str(getattr(pose_src, "platform_mode", "ready") or "ready")
@@ -379,6 +405,7 @@ def build_payload(
     s = getattr(rx, "last", None) if rx is not None else None
     if s is None:
         scene_frame = scene3d.frame(clean_pose, None, None)
+        scene_frame["home"] = clean_home
         if clean_pose is None and dev_state is not None:
             scene_frame["state"] = int(dev_state)
         scope_frame = (
@@ -448,6 +475,8 @@ def build_payload(
                 "last_grade": clean_grade,
                 "compensate_forces": bool(compensate_forces),
                 "compensate_forces_active": False,
+                "home_xyz_mm": clean_home,
+                "return_mode": clean_ret_mode,
                 "scope_catalog_ver": scope_cat_ver,
             },
             "history": None,
@@ -475,6 +504,7 @@ def build_payload(
     sp_vals = [s.sp_sway, s.sp_surge, s.sp_heave]
     sp_mm = sp_vals if all(math.isfinite(float(v)) for v in sp_vals) else None
     scene_frame = scene3d.frame(clean_pose, sp_mm, plates)
+    scene_frame["home"] = clean_home
     if clean_pose is None and dev_state is not None:
         scene_frame["state"] = int(dev_state)
 
@@ -543,6 +573,8 @@ def build_payload(
         "last_grade": clean_grade,
         "compensate_forces": bool(compensate_forces),
         "compensate_forces_active": bool(comp_active),
+        "home_xyz_mm": clean_home,
+        "return_mode": clean_ret_mode,
         "scope_catalog_ver": scope_cat_ver,
     }
 
@@ -898,6 +930,7 @@ class DashboardServer:
         protocol_dirs: list[Path | str] | None = None,
         protocol_picker=None,
         subject: dict | None = None,
+        home_xyz_mm=None,
         scope_registry: scope.ScopeRegistry | None = None,
         status_fn=None,
         tick_fn=None,
@@ -978,6 +1011,8 @@ class DashboardServer:
             "audio_cues": False,
             "grade_feedback": False,
             "last_grade": None,
+            "home_xyz_mm": _clean_home3(home_xyz_mm),
+            "return_mode": 0,
         }
         self._scope_channels: list[str] = []
         self._last_full_msg: str | None = None
@@ -1050,6 +1085,7 @@ class DashboardServer:
             subj = dict(self._pushed_state.get("subject") or {})
             pname = str(self._pushed_state.get("protocol_name") or self.protocol_name)
             ppath = str(self._pushed_state.get("protocol_path") or self.protocol_path)
+            home_xyz = list(self._pushed_state.get("home_xyz_mm") or [0.0, 0.0, 0.0])
         return build_geometry(
             controls_enabled=self.controls_enabled,
             protocol_name=pname,
@@ -1058,6 +1094,7 @@ class DashboardServer:
             protocols=self.list_protocols() if self.controls_enabled else [],
             subject=subj,
             scope_catalog=self.scope_registry.catalog(),
+            home_xyz_mm=home_xyz,
         )
 
     def set_state(
@@ -1100,6 +1137,8 @@ class DashboardServer:
         compensate_forces: bool | None = None,
         active_accel_cal=...,
         aux_baseline_v=...,
+        home_xyz_mm=None,
+        return_mode: int | str | None = None,
     ) -> None:
         """Optionally push UI status fields thread-safely (alternative to passing `status_fn`)."""
         with self._state_lock:
@@ -1179,6 +1218,10 @@ class DashboardServer:
                 self._pushed_state["active_accel_cal"] = active_accel_cal if isinstance(active_accel_cal, dict) else None
             if aux_baseline_v is not ...:
                 self._pushed_state["aux_baseline_v"] = list(aux_baseline_v) if aux_baseline_v is not None else None
+            if home_xyz_mm is not None:
+                self._pushed_state["home_xyz_mm"] = _clean_home3(home_xyz_mm)
+            if return_mode is not None:
+                self._pushed_state["return_mode"] = _clean_return_mode(return_mode)
 
     def set_scope_channels(self, channels: list[str] | tuple[str, ...]) -> list[str]:
         cleaned: list[str] = []
@@ -1211,6 +1254,7 @@ class DashboardServer:
                     "paused_mid_run", "pausing", "next_block_name", "next_trial_num",
                     "total_protocol_trials", "audio_cues", "grade_feedback", "last_grade",
                     "compensate_forces", "active_accel_cal", "aux_baseline_v",
+                    "home_xyz_mm", "return_mode",
                 ):
                     if key in res:
                         state[key] = res[key]
@@ -1262,6 +1306,8 @@ class DashboardServer:
             compensate_forces=bool(st.get("compensate_forces", True)),
             active_accel_cal=st.get("active_accel_cal"),
             aux_baseline_v=st.get("aux_baseline_v"),
+            home_xyz_mm=st.get("home_xyz_mm"),
+            return_mode=st.get("return_mode"),
             scope_registry=self.scope_registry,
             scope_channels=st.get("scope_channels"),
             include_history=include_history,
@@ -1398,12 +1444,12 @@ class DashboardServer:
                     not st.get("can_load_protocol", False)
                     or st.get("running", False)
                     or st.get("cop_measuring", False)
-                    or pm in ("kneeling", "knelt", "lifting", "held")
+                    or pm in ("kneeling", "lifting", "held")
                 ):
                     self.set_status(409)
                     err_msg = (
-                        "Lift platform to Ready Position before browsing"
-                        if pm in ("kneeling", "knelt", "lifting", "held")
+                        "Finish or park platform transition before browsing"
+                        if pm in ("kneeling", "lifting", "held")
                         else "Stop the running protocol before browsing"
                     )
                     self.write(_dumps_json({"cancelled": True, "error": err_msg}))

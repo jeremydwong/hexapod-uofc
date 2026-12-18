@@ -74,6 +74,25 @@ def _safe_float(val: Any, default: float = float("nan")) -> float:
         return default
 
 
+def _extract_home_xyz_mm(meta: dict[str, Any]) -> np.ndarray:
+    """Read `[sway, surge, heave]` mm home pose from relay_rt / session / protocol meta (default zeros)."""
+    rt_relay = ((meta.get("rt_info") or {}).get("relay_worker") or {}) if isinstance(meta, dict) else {}
+    proto_meta = (meta.get("protocol") or {}) if isinstance(meta, dict) else {}
+    for cand in (
+        rt_relay.get("home_xyz_mm") if isinstance(rt_relay, dict) else None,
+        meta.get("home_xyz_mm") if isinstance(meta, dict) else None,
+        proto_meta.get("home_xyz_mm") if isinstance(proto_meta, dict) else None,
+    ):
+        if isinstance(cand, (list, tuple, np.ndarray)) and len(cand) == 3:
+            try:
+                arr = np.asarray(cand, dtype=np.float64)
+                if np.all(np.isfinite(arr)):
+                    return arr
+            except (TypeError, ValueError):
+                pass
+    return np.zeros(3, dtype=np.float64)
+
+
 def analyze_session(npz_path: str | Path) -> dict[str, Any]:
     """Load a recorded `.npz` session and compute drop audits, trial kinematics, and AI 13-15 analysis."""
     path = Path(npz_path).expanduser().resolve()
@@ -101,11 +120,15 @@ def analyze_session(npz_path: str | Path) -> dict[str, Any]:
         cop_mm = np.column_stack([data[:, col["cop_x"]], data[:, col["cop_y"]]])
 
     # Aligned 1 kHz pose & cmd (if hexapod relay ran)
+    home_xyz = _extract_home_xyz_mm(meta)
     has_pose = "pose_1khz_mm" in z and len(z["pose_1khz_mm"]) == n_samples
-    cmd_1k = z["cmd_1khz_mm"].astype(np.float64) if ("cmd_1khz_mm" in z and len(z["cmd_1khz_mm"]) == n_samples) else np.column_stack([
+    has_cmd_1k = "cmd_1khz_mm" in z and len(z["cmd_1khz_mm"]) == n_samples
+    cmd_1k = z["cmd_1khz_mm"].astype(np.float64) if has_cmd_1k else np.column_stack([
         data[:, col["sp_sway"]], data[:, col["sp_surge"]], data[:, col["sp_heave"]]
     ])
     pose_1k = z["pose_1khz_mm"].astype(np.float64) if has_pose else np.full((n_samples, 3), np.nan)
+    pose_rel_1k = pose_1k - home_xyz[None, :]
+    cmd_rel_1k = (cmd_1k - home_xyz[None, :]) if has_cmd_1k else cmd_1k.copy()
     rpy_deg = (
         np.rad2deg(z["rpy_1khz_rad"].astype(np.float64))
         if ("rpy_1khz_rad" in z and len(z["rpy_1khz_rad"]) == n_samples)
@@ -208,15 +231,28 @@ def analyze_session(npz_path: str | Path) -> dict[str, Any]:
     fz_median_N = float(np.median(data[:, col["fz_total"]])) if "fz_total" in col else float(np.median(F_tot[:, 2]))
 
     ev = data[:, col["events"]].astype(int) if "events" in col else np.zeros(n_samples, dtype=int)
+    st_arr = np.rint(data[:, col["state"]]).astype(int) if "state" in col else np.zeros(n_samples, dtype=int)
+    tr_arr = np.rint(data[:, col["trial"]]).astype(int) if "trial" in col else np.zeros(n_samples, dtype=int)
     onsets = _debounced_events(ev, 1, 100)
     sp_sw, sp_su = data[:, col["sp_sway"]], data[:, col["sp_surge"]]
-    act_sw, act_su = pose_1k[:, 0], pose_1k[:, 1]
-    wake_detected = bool(np.nanmax(cmd_1k[:, 2]) > 1.0) if n_samples else False
+    act_sw, act_su = pose_rel_1k[:, 0], pose_rel_1k[:, 1]
+    wake_detected = bool(np.nanmax(cmd_rel_1k[:, 2]) > 1.0) if n_samples else False
 
     trials_info: list[dict[str, Any]] = []
     for k, oi in enumerate(onsets):
         arrs = np.flatnonzero((ev[oi:] & 2) != 0)
         ai = oi + int(arrs[0]) if len(arrs) else min(n_samples - 1, oi + 600)
+        # Segment trial end on WAIT_COP exit (state leaves {MOVETGT=2, WAIT_COP=3} or trial increments),
+        # working identically for both return_always (S_RETURN) and return_stationkeep (no S_RETURN).
+        oi_tr = int(tr_arr[oi]) if n_samples else 0
+        post_st = st_arr[oi:]
+        post_tr = tr_arr[oi:]
+        in_act = (post_st == 2) | (post_st == 3)
+        if oi_tr > 0:
+            in_act = in_act & (post_tr == oi_tr)
+        exits = np.flatnonzero(~in_act)
+        wait_exit_idx = (oi + int(exits[0])) if len(exits) else (n_samples - 1)
+        recovery_s = float(t[wait_exit_idx] - t[ai]) if wait_exit_idx >= ai else float("nan")
         dur_ms = float((t[ai] - t[oi]) * 1000.0)
         d_su = float(sp_su[ai] - sp_su[oi])
         d_sw = float(sp_sw[ai] - sp_sw[oi])
@@ -224,7 +260,10 @@ def analyze_session(npz_path: str | Path) -> dict[str, Any]:
         sp_ax = sp_su if axis_name == "surge" else sp_sw
         act_ax = act_su if axis_name == "surge" else act_sw
         dist_mm = d_su if axis_name == "surge" else d_sw
-        check_i = min(n_samples - 1, ai + 250)
+        check_end = min(n_samples - 1, ai + 250)
+        if wait_exit_idx > ai:
+            check_end = min(check_end, wait_exit_idx - 1)
+        check_i = max(ai, check_end)
         arr_err_mm = float(abs(sp_ax[check_i] - act_ax[check_i])) if has_pose and np.isfinite(act_ax[check_i]) else float("nan")
 
         win = slice(oi, min(n_samples, oi + 2500))
@@ -249,10 +288,12 @@ def analyze_session(npz_path: str | Path) -> dict[str, Any]:
         trials_info.append({
             "trial": k + 1,
             "onset_idx": int(oi),
+            "wait_exit_idx": int(wait_exit_idx),
             "onset_s": float(t_rel[oi]),
             "axis": axis_name,
             "distance_mm": dist_mm,
             "duration_ms": dur_ms,
+            "recovery_s": recovery_s,
             "lag10_ms": lag10,
             "lag50_ms": lag50,
             "arr_err_mm": arr_err_mm,
@@ -287,7 +328,7 @@ def analyze_session(npz_path: str | Path) -> dict[str, Any]:
         live_chs = [ch for ch, arr in ai_aux.items() if float(np.std(arr)) > 1e-4]
         if live_chs:
             st = data[:, col["state"]].astype(int)
-            still = ((st == 0) | (st == 1) | (st == 3) | (st == 5)) & (np.abs(cmd_1k[:, 2]) < 0.1)
+            still = ((st == 0) | (st == 1) | (st == 3) | (st == 5)) & (np.abs(cmd_rel_1k[:, 2]) < 0.1)
             if int(np.sum(still)) < 200:
                 still = np.ones(n_samples, dtype=bool)
 
@@ -464,11 +505,16 @@ def analyze_session(npz_path: str | Path) -> dict[str, Any]:
                     "comp": comp,
                 })
 
+    proto_builder = ((meta.get("protocol") or {}).get("builder") or {}) if isinstance(meta, dict) else {}
+    stationkeep_stats = proto_builder.get("stationkeep_stats") if isinstance(proto_builder, dict) else None
+
     return {
         "path": path,
         "stem": path.stem,
         "size_mb": path.stat().st_size / 1e6,
         "meta": meta,
+        "home_xyz_mm": [float(v) for v in home_xyz],
+        "stationkeep_stats": stationkeep_stats if isinstance(stationkeep_stats, dict) else None,
         "subject": meta.get("subject") or {},
         "protocol_name": str(meta.get("name") or path.stem),
         "t": t,
@@ -478,7 +524,9 @@ def analyze_session(npz_path: str | Path) -> dict[str, Any]:
         "data": data,
         "cop_mm": cop_mm,
         "cmd_1k": cmd_1k,
+        "cmd_rel_1k": cmd_rel_1k,
         "pose_1k": pose_1k,
+        "pose_rel_1k": pose_rel_1k,
         "rpy_deg": rpy_deg,
         "has_pose": has_pose,
         "relay": relay,
@@ -505,15 +553,17 @@ def _plot_overview(res: dict[str, Any], out_svg: Path) -> Path:
     fig.suptitle(f"Session Overview — {res['stem']}", fontsize=13, fontweight="bold")
 
     ax = axes[0]
+    pose_rel = res.get("pose_rel_1k", res["pose_1k"])
+    cmd_rel = res.get("cmd_rel_1k", res["cmd_1k"])
     ax.plot(tr, data[:, col["sp_surge"]], lw=1.4, color="#2563eb", label="Cmd surge (SG)")
     if res["has_pose"]:
-        ax.plot(tr, res["pose_1k"][:, 1], lw=1.2, color="#ef4444", label="Act surge (SDK)")
+        ax.plot(tr, pose_rel[:, 1], lw=1.2, color="#ef4444", label="Act surge − home (SDK)")
     if float(np.max(np.abs(data[:, col["sp_sway"]]))) > 1.0:
         ax.plot(tr, data[:, col["sp_sway"]], lw=1.1, ls=":", color="#0891b2", label="Cmd sway (SG)")
         if res["has_pose"]:
-            ax.plot(tr, res["pose_1k"][:, 0], lw=1.0, ls=":", color="#f97316", label="Act sway (SDK)")
+            ax.plot(tr, pose_rel[:, 0], lw=1.0, ls=":", color="#f97316", label="Act sway − home (SDK)")
     if res["wake_detected"]:
-        ax.plot(tr, res["cmd_1k"][:, 2] * 5.0, lw=1.0, ls="--", color="#10b981", label="Wake heave ×5 (mm)")
+        ax.plot(tr, cmd_rel[:, 2] * 5.0, lw=1.0, ls="--", color="#10b981", label="Wake heave ×5 (mm)")
     for ti in res["trials"]:
         ax.axvline(ti["onset_s"], color="#94a3b8", ls=":", lw=0.8)
     ax.set_ylabel("Position (mm)")
@@ -850,7 +900,8 @@ def _plot_surge_pos_and_forces(res: dict[str, Any], out_svg: Path) -> Path | Non
 
     sp_su = data[:, col["sp_surge"]].astype(np.float64)
     has_pose = bool(res.get("has_pose"))
-    pose_su = res["pose_1k"][:, 1].astype(np.float64) if has_pose else np.full(n, np.nan)
+    pose_rel = res.get("pose_rel_1k", res["pose_1k"])
+    pose_su = pose_rel[:, 1].astype(np.float64) if has_pose else np.full(n, np.nan)
 
     cal_comp = res.get("cal_comp")
     cal_obj = res.get("cal_obj") or {}
@@ -1823,6 +1874,35 @@ def generate_html_report(
         else '<div class="kpi"><div class="kpi-lbl">AI 13–15 Accel</div><div class="kpi-val muted">Unplugged</div><div class="kpi-sub">No live aux accel</div></div>'
     )
 
+    home_xyz_list = res.get("home_xyz_mm") or [0.0, 0.0, 0.0]
+    home_meta_html = (
+        f" &nbsp;|&nbsp; Home: <strong>[{home_xyz_list[0]:g}, {home_xyz_list[1]:g}, {home_xyz_list[2]:g}] mm</strong>"
+        if any(abs(float(v)) > 1e-6 for v in home_xyz_list)
+        else ""
+    )
+    sk_stats = res.get("stationkeep_stats")
+    sk_html = ""
+    if isinstance(sk_stats, dict) and sk_stats:
+        sk_rows = []
+        for blk_name, st_d in sk_stats.items():
+            if not isinstance(st_d, dict):
+                continue
+            sk_rows.append(
+                f"<tr><td>{html.escape(str(blk_name))}</td>"
+                f"<td>{st_d.get('n', '—')}</td>"
+                f"<td>{st_d.get('boundary_forced_n', 0)} ({_fmt_num(_safe_float(st_d.get('boundary_forced_pct')), '.1f', '%')})</td>"
+                f"<td>{_fmt_num(_safe_float(st_d.get('max_excursion_mm')), '.1f', ' mm')}</td>"
+                f"<td>{_fmt_num(_safe_float(st_d.get('min_margin_mm')), '.1f', ' mm')}</td>"
+                f"<td>{st_d.get('nodes', '—')} / {st_d.get('backtracks', '—')}</td></tr>"
+            )
+        if sk_rows:
+            sk_html = (
+                '<section class="card"><h2>Stationkeep Walk Summary</h2>'
+                "<table><thead><tr><th>Block</th><th>Trials</th><th>Boundary-Forced</th>"
+                "<th>Max Excursion</th><th>Min Reach Margin</th><th>Nodes / Backtracks</th></tr></thead>"
+                f"<tbody>{''.join(sk_rows)}</tbody></table></section>"
+            )
+
     doc_html = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1897,7 +1977,7 @@ def generate_html_report(
       <div>
         <h1>Hexapod Session Report — {html.escape(res['stem'])}</h1>
         <div class="meta-line">
-          Protocol: <strong>{html.escape(res['protocol_name'])}</strong> &nbsp;|&nbsp;
+          Protocol: <strong>{html.escape(res['protocol_name'])}</strong>{home_meta_html} &nbsp;|&nbsp;
           Subject: <strong>{html.escape(subj_name)}</strong> (Height: {html.escape(subj_h)}, Leg: {html.escape(subj_leg)}) &nbsp;|&nbsp;
           Load: <strong>{res['fz_median_N']:.0f} N</strong> &nbsp;|&nbsp;
           Active window: <strong>{res['duration_s']:.1f} s</strong> ({res['size_mb']:.2f} MB)
@@ -1984,6 +2064,7 @@ def generate_html_report(
       </table>
     </section>
 
+    {sk_html}
     {inertial_html}
     {''.join(figs_html)}
     {appendix_html}

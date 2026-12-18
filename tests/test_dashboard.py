@@ -811,14 +811,17 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         self.assertTrue(cmd.start_flag)
         self.assertFalse(session.ui_state()["wake_active"])
 
-        # Reach last trial of BlockA (trial 2) entering S_RETURN -> auto-pause pulls start_flag = False
+        # Reach last trial of BlockA (trial 2) in S_MOVETGT/S_RETURN -> auto-pause sends start_code = 2
         rx.last = _make_state(S_RETURN, 2, trials)
         session.poll()
-        self.assertFalse(cmd.start_flag)
+        self.assertEqual(cmd.start_code, 2)
+        self.assertTrue(cmd.start_flag)
 
-        # Speedgoat returns home -> S_IDLE -> Session loads BlockB onto trial_queue & sets paused_between_blocks
+        # Speedgoat returns home -> S_IDLE -> Session drops start_code = 0, loads BlockB & sets paused_between_blocks
         rx.last = _make_state(S_IDLE, 2, trials)
         session.poll()
+        self.assertEqual(cmd.start_code, 0)
+        self.assertFalse(cmd.start_flag)
         self.assertTrue(session.paused_between_blocks)
         self.assertEqual(len(session.trials), 2)
         pushed_b = tq.get_nowait()
@@ -986,12 +989,18 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
                 self.assertEqual(code, 409)
                 self.assertEqual(len(picker_calls), calls_before)
 
-                # 5. Locked while knelt -> 409 Conflict and picker NOT invoked
-                srv.set_state(running=False, can_load_protocol=True, platform_mode="knelt")
+                # 5. Locked while transitioning/held -> 409 Conflict and picker NOT invoked; allowed while knelt
+                srv.set_state(running=False, can_load_protocol=True, platform_mode="held")
                 code, body = _post_browse()
                 self.assertEqual(code, 409)
-                self.assertIn("Ready Position", body["error"])
+                self.assertIn("transition", body["error"].lower())
                 self.assertEqual(len(picker_calls), calls_before)
+
+                picker_result[0] = str(valid_proto)
+                srv.set_state(running=False, can_load_protocol=True, platform_mode="knelt")
+                code, body = _post_browse()
+                self.assertEqual(code, 200)
+                self.assertFalse(body["cancelled"])
             finally:
                 srv.close()
 
@@ -1114,7 +1123,7 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         self.assertFalse(ui_h["can_load_protocol"])
         self.assertTrue(ui_h["can_quit"])
 
-        # Complete kneel from HELD -> KNELT
+        # Complete kneel from HELD -> KNELT (protocol load allowed while knelt to change home height; motion/cal locked!)
         self.assertTrue(session.kneel())
         relay_stub.platform_mode = "knelt"
         session.poll()
@@ -1124,7 +1133,8 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         self.assertFalse(ui_knelt["can_kneel"])
         self.assertFalse(ui_knelt["can_start"])
         self.assertFalse(ui_knelt["can_measure_cop"])
-        self.assertFalse(ui_knelt["can_load_protocol"])
+        self.assertFalse(ui_knelt["can_cal_accel"])
+        self.assertTrue(ui_knelt["can_load_protocol"])
         self.assertTrue(ui_knelt["can_quit"])
 
         # Hardware 0xB2 yellow KNEEL button blocks Ready Position with clear error
@@ -1194,23 +1204,27 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
 
         # Start full 4-trial protocol
         session.start()
+        self.assertEqual(cmd.start_code, 1)
         self.assertTrue(cmd.start_flag)
-        # Enter Trial 1 WAIT_COP -> click Pause! Must NOT drop start_flag yet (don't cut recovery short!)
+        # Enter Trial 1 WAIT_COP -> click Pause! Sends FSM-native start_code = 2 (never cuts recovery short!)
         rx.last = _make_state(S_WAIT_COP, 1, trials, 3.0)
         session.poll()
         self.assertTrue(session.ui_state()["can_pause"])
         self.assertTrue(session.pause())
         self.assertTrue(session.pause_requested)
-        self.assertTrue(cmd.start_flag)  # still True while in WAIT_COP!
+        self.assertEqual(cmd.start_code, 2)
+        self.assertTrue(cmd.start_flag)
 
-        # Trial 1 enters S_RETURN -> poll() drops start_flag = False
+        # Trial 1 enters S_RETURN -> start_code remains 2 until Speedgoat enters S_IDLE
         rx.last = _make_state(S_RETURN, 1, trials, 5.0)
         session.poll()
-        self.assertFalse(cmd.start_flag)
+        self.assertEqual(cmd.start_code, 2)
 
-        # Speedgoat finishes RETURN, increments tr -> 2, enters S_IDLE -> Session reloads trials[1:] (3 left)
+        # Speedgoat finishes RETURN, increments tr -> 2, enters S_IDLE -> Session drops start_code=0, stages trials[1:]
         rx.last = _make_state(S_IDLE, 2, trials, 6.0)
         session.poll()
+        self.assertEqual(cmd.start_code, 0)
+        self.assertFalse(cmd.start_flag)
         self.assertTrue(session.paused_mid_run)
         self.assertEqual(session.active_start_idx, 1)
         self.assertEqual(len(session.trials), 3)
@@ -1224,16 +1238,19 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
         session.poll()
         self.assertTrue(session.ui_state()["can_start"])
         session.start()
-        self.assertTrue(cmd.start_flag)
+        self.assertEqual(cmd.start_code, 1)
         self.assertFalse(session.paused_mid_run)
 
-        # Pause during S_HOMED on local trial 2 (global trial 3) -> drops start_flag immediately -> resumes at global trial 3!
+        # Complete local trial 1 (global Trial 2) via MOVETGT/WAIT_COP, then Pause during local trial 2 S_HOMED (global Trial 3)
+        rx.last = _make_state(S_WAIT_COP, 1, pushed, 8.0)
+        session.poll()
         rx.last = _make_state(S_HOMED, 2, pushed, 10.0)
         session.poll()
         self.assertTrue(session.pause())
-        self.assertFalse(cmd.start_flag)  # immediate drop in S_HOMED!
+        self.assertEqual(cmd.start_code, 2)
         rx.last = _make_state(S_IDLE, 2, pushed, 10.1)
         session.poll()
+        self.assertEqual(cmd.start_code, 0)
         self.assertTrue(session.paused_mid_run)
         self.assertEqual(session.active_start_idx, 2)  # global Trial 3 (0-based index 2)!
         pushed2 = tq.get_nowait()
@@ -1461,6 +1478,208 @@ class TestRunExptAndLiveViewIntegration(unittest.TestCase):
             feeder.join(timeout=2.0)
             bus.close()
             bus.unlink()
+
+    def test_stationkeep_pause_resume_home_guard_v2_diag_and_dashboard_home(self):
+        import tempfile
+        from uofc_hexa.expt.fsm import S_HOMED, S_PRE_COP, S_WAIT_COP
+
+        spec_low = {
+            "name": "sk_low_home",
+            "home_xyz_mm": [0.0, 0.0, -20.0],
+            "defaults": {
+                "random_s": 0.5, "peak_speed_mm_s": 200.0, "thresh_seconds_cop_stable": 1.0,
+                "cop_radius_mm": 30.0, "cop_sd_mm": 10.0, "max_wait_s": 5.0,
+                "grade_feedback": True,
+            },
+            "trials": [
+                {"axis": "surge", "distance_mm": 60.0, "return_mode": "return_stationkeep",
+                 "start_sway_mm": 0.0, "start_surge_mm": 0.0, "min_pre_s": 0.0},
+                {"axis": "sway", "distance_mm": 40.0, "return_mode": "return_stationkeep",
+                 "start_sway_mm": 0.0, "start_surge_mm": 60.0, "min_pre_s": 1.0},
+                {"axis": "surge", "distance_mm": -60.0, "return_mode": "return_always",
+                 "start_sway_mm": 40.0, "start_surge_mm": 60.0, "min_pre_s": 1.0},
+            ],
+        }
+        _, trials = run_expt.protocol.validate_spec(spec_low)
+        home_low = (0.0, 0.0, -20.0)
+
+        def _make_state(state_code, tr_num, cur_trials, sg_t, t_state=0.05, *, home=home_low, cmd_seq=50.0, n_loaded=None):
+            vals = {f: 0.0 for f in packet.FIELDS}
+            nl = len(cur_trials) if n_loaded is None else n_loaded
+            vals.update({
+                "magic": packet.MAGIC, "version": packet.VERSION, "t": float(sg_t),
+                "state": float(state_code), "trial": float(tr_num), "t_state": float(t_state),
+                "n_trials": float(len(cur_trials)), "n_loaded": float(nl),
+                "n_rejected": 0.0, "table_sum": command.table_sum(cur_trials, home),
+                "host_ok": 1.0, "cmd_seq": float(cmd_seq),
+            })
+            return packet.State(*[vals[f] for f in packet.FIELDS])
+
+        class _FakeRelay:
+            def __init__(self):
+                self.ready = True
+                self.fault = None
+                self.blind = None
+                self.platform_mode = "ready"
+                self.home_xyz_mm = home_low
+                self.pose = (np.array(home_low), np.zeros(3), lm.STATE_REF_RUN_DONE)
+
+        grade_calls: list[dict] = []
+        spoken_calls: list[tuple[str, dict]] = []
+
+        class _FakeVoice:
+            def __init__(self):
+                self._queue = audio._AudioQueue(name="test-sk-q")
+
+            def speak(self, text, **kwargs):
+                spoken_calls.append((text, kwargs))
+
+        def _fake_grade(seg, onset_sg_t, *, arrival_sg_t=None, return_sg_t=None, trial_num=1, **kw):
+            grade_calls.append({"onset": onset_sg_t, "arrival": arrival_sg_t, "ret": return_sg_t, "trial": trial_num})
+            return {"trial_num": trial_num, "grade": "Good", "score": 72, "spoken_text": "Good"}
+
+        rx = SimpleNamespace(
+            last=_make_state(S_IDLE, 1, trials, 1.0),
+            bad=0,
+            sock=SimpleNamespace(getsockname=lambda: ("0.0.0.0", 25000)),
+            snapshot=lambda _n=None: np.zeros((100, len(packet.FIELDS)), dtype="<f8"),
+        )
+        cmd = SimpleNamespace(start_flag=False, start_code=0, home_xyz_mm=(0.0, 0.0, 0.0), sent=0)
+        relay_stub = _FakeRelay()
+        tq: queue.SimpleQueue = queue.SimpleQueue()
+        session = run_expt.Session(
+            rx, cmd, trials, False, False,
+            relay=relay_stub,
+            protocol_name="sk_low_home",
+            protocol_spec=spec_low,
+            trial_queue=tq,
+            wake_motion=False,
+            no_audio=False,
+            voice_engine=_FakeVoice(),
+            cue_scheduler=None,
+            grade_fn=_fake_grade,
+        )
+        self.assertEqual(session.home_xyz_mm, home_low)
+        self.assertEqual(cmd.home_xyz_mm, home_low)
+
+        # 1. Host diagnostic if cmd_seq stays 0 after >=50 v2 packets sent
+        cmd.sent = 60
+        rx.last = _make_state(S_IDLE, 1, trials, 1.1, cmd_seq=0.0, n_loaded=0)
+        session.poll()
+        self.assertIn("build_expt_rt", session.status)
+        self.assertIn("v2", session.status)
+
+        # 2. Stationkeep trial 1 grades on WAIT_COP exit -> S_PRE_COP trial 2 (NO S_RETURN!) as droppable=True
+        rx.last = _make_state(S_IDLE, 1, trials, 1.5, cmd_seq=80.0)
+        session.poll()
+        session.start()
+        self.assertEqual(cmd.start_code, 1)
+        rx.last = _make_state(S_MOVETGT, 1, trials, 2.02, 0.02)
+        session.poll()
+        rx.last = _make_state(S_WAIT_COP, 1, trials, 2.55, 0.05)
+        session.poll()
+        self.assertEqual(len(grade_calls), 0)
+        # Stationkeep transitions straight to Trial 2 S_PRE_COP at t = 4.00 (no S_RETURN!)
+        rx.last = _make_state(S_PRE_COP, 2, trials, 4.03, 0.03)
+        session.poll()
+        self.assertEqual(len(grade_calls), 1)
+        self.assertEqual(grade_calls[0]["trial"], 1)
+        self.assertAlmostEqual(grade_calls[0]["ret"], 4.00, places=4)
+        self.assertEqual(len(spoken_calls), 1)
+        self.assertEqual(spoken_calls[0][0], "Good")
+        self.assertTrue(spoken_calls[0][1].get("droppable"))
+
+        # 3. Pause during Trial 2 S_PRE_COP -> start_code=2 -> S_IDLE -> stages trials[1:] VERBATIM keeping start_surge_mm=60!
+        self.assertTrue(session.pause())
+        self.assertEqual(cmd.start_code, 2)
+        rx.last = _make_state(S_IDLE, 2, trials, 5.0)
+        session.poll()
+        self.assertEqual(cmd.start_code, 0)
+        self.assertTrue(session.paused_mid_run)
+        self.assertEqual(session.active_start_idx, 1)
+        staged = tq.get_nowait()
+        self.assertEqual(len(staged), 2)
+        self.assertAlmostEqual(staged[0]["start_surge_mm"], 60.0)
+        self.assertAlmostEqual(staged[0]["start_sway_mm"], 0.0)
+        self.assertEqual(int(staged[0]["return_mode"]), 1)
+        self.assertAlmostEqual(staged[1]["start_sway_mm"], 40.0)
+        self.assertAlmostEqual(staged[1]["start_surge_mm"], 60.0)
+
+        # 4. relay.blind uses start_code = 2 while active, drops to 0 on S_IDLE
+        rx.last = _make_state(S_IDLE, 1, staged, 5.2)
+        session.poll()
+        session.start()
+        rx.last = _make_state(S_WAIT_COP, 1, staged, 6.0)
+        relay_stub.blind = "readback dead 30 s"
+        session.poll()
+        self.assertEqual(cmd.start_code, 2)
+        rx.last = _make_state(S_IDLE, 1, staged, 7.0)
+        session.poll()
+        self.assertEqual(cmd.start_code, 0)
+        relay_stub.blind = None
+        session.stop()
+
+        # 5. Home-change reload guard: blocked when READY, allowed for Cal Accel (no home_xyz_mm), allowed when KNELT!
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            proto_zero = td_path / "home_zero.json"
+            proto_zero.write_text(json.dumps({
+                "name": "home_zero",
+                "home_xyz_mm": [0.0, 0.0, 0.0],
+                "defaults": spec_low["defaults"],
+                "trials": [{"axis": "surge", "distance_mm": 50.0}],
+            }), encoding="utf-8")
+            proto_cal = td_path / "cal_no_home.json"
+            proto_cal.write_text(json.dumps({
+                "name": "cal_no_home",
+                "defaults": spec_low["defaults"],
+                "trials": [{"axis": "surge", "distance_mm": 40.0}],
+            }), encoding="utf-8")
+
+            rx.last = _make_state(S_IDLE, 1, trials, 8.0)
+            session.poll()
+            # (a) Different home while READY -> refused cleanly!
+            ok_diff, msg_diff = session.reload_protocol(proto_zero)
+            self.assertFalse(ok_diff)
+            self.assertEqual(msg_diff, "Kneel first to change home height")
+            self.assertEqual(session.status, "Kneel first to change home height")
+            self.assertEqual(session.home_xyz_mm, home_low)
+
+            # (b) Cal Accel (omits home_xyz_mm) inherits active session home while READY!
+            ok_cal, _ = session.reload_protocol(proto_cal)
+            self.assertTrue(ok_cal)
+            self.assertEqual(session.home_xyz_mm, home_low)
+
+            # (c) Kneel -> KNELT -> different home ALLOWED!
+            relay_stub.platform_mode = "knelt"
+            relay_stub.ready = False
+            session.poll()
+            self.assertTrue(session.can_load_protocol())
+            ok_knelt, _ = session.reload_protocol(proto_zero)
+            self.assertTrue(ok_knelt)
+            self.assertEqual(session.home_xyz_mm, (0.0, 0.0, 0.0))
+            self.assertEqual(cmd.home_xyz_mm, (0.0, 0.0, 0.0))
+
+        # 6. Dashboard /api/geometry exposes home_xyz_mm, summary exposes return_mode + home_xyz_mm, scene has home
+        srv = dashboard.DashboardServer(
+            rx,
+            relay_stub,
+            controls_enabled=True,
+            home_xyz_mm=[0.0, 0.0, -20.0],
+            open_window=False,
+            bind=False,
+        )
+        srv.set_state(home_xyz_mm=[10.0, -5.0, -20.0], return_mode=1)
+        app = srv.make_app()
+        code, _hdrs, raw = _dispatch_tornado_get(app, "/api/geometry")
+        self.assertEqual(code, 200)
+        geom_json = json.loads(raw.decode("utf-8"))
+        self.assertEqual(geom_json["home_xyz_mm"], [10.0, -5.0, -20.0])
+
+        payload = srv.build_current_payload(include_history=False)
+        self.assertEqual(payload["summary"]["home_xyz_mm"], [10.0, -5.0, -20.0])
+        self.assertEqual(payload["summary"]["return_mode"], 1)
+        self.assertEqual(payload["scene"]["home"], [10.0, -5.0, -20.0])
 
 
 if __name__ == "__main__":
