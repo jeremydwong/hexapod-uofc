@@ -5026,9 +5026,47 @@
     }
   }
 
+  // ==================== Keepalive Presence Socket (auto-closes terminal when window closes) ====================
+
+  let _aliveWs = null;
+  let _aliveReconnectTimer = null;
+  let _pageClosing = false;
+
+  function connectAliveSocket() {
+    if (_pageClosing || typeof WebSocket !== "function") return;
+    try {
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      const ws = new WebSocket(proto + location.host + "/ws/alive");
+      _aliveWs = ws;
+      ws.onclose = () => {
+        if (_aliveWs === ws) _aliveWs = null;
+        if (!_pageClosing) {
+          clearTimeout(_aliveReconnectTimer);
+          _aliveReconnectTimer = setTimeout(connectAliveSocket, 1000);
+        }
+      };
+      ws.onerror = () => { /* onclose handles reconnect */ };
+    } catch (_err) { /* ignore */ }
+  }
+
+  function notifyBuilderClosing() {
+    if (_pageClosing) return;
+    _pageClosing = true;
+    clearTimeout(_aliveReconnectTimer);
+    try {
+      if (_aliveWs && _aliveWs.readyState <= 1) _aliveWs.close(1000, "window closed");
+    } catch (_err) { /* ignore */ }
+    try {
+      if (navigator.sendBeacon) navigator.sendBeacon("/api/closing", "");
+    } catch (_err) { /* ignore */ }
+  }
+  window.addEventListener("pagehide", notifyBuilderClosing);
+  window.addEventListener("beforeunload", notifyBuilderClosing);
+
   // ==================== Boot ====================
 
   bindEvents();
+  connectAliveSocket();
   drawTimelineCanvas();
   drawMiniDistPlots();
   scheduleKinRedraw();

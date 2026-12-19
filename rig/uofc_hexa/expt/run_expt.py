@@ -2770,7 +2770,12 @@ def main(argv: list[str] | None = None):
                     poll_thread.join(timeout=2.0)
                 else:
                     if not args.no_browser:
-                        dash_srv.window_info = dashboard.open_dashboard_window(dash_srv.url, title=win_title)
+                        dash_srv.window_info = dashboard.open_dashboard_window(
+                            dash_srv.url,
+                            title=win_title,
+                            maximized=True,
+                            profile_name="hexapod_expt_app",
+                        )
                     disconnected_since: float | None = None
                     while not session.finished and not dash_srv.close_requested.is_set():
                         if drain_commands(cmd_queue, session, dash_srv):

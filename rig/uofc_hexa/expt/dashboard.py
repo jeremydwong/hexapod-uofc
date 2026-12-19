@@ -879,6 +879,10 @@ def open_dashboard_window(
     title: str = "Hexapod Live",
     width: int = 1520,
     height: int = 920,
+    *,
+    maximized: bool = False,
+    fullscreen: bool = False,
+    profile_name: str | None = None,
 ) -> dict:
     """Open the dashboard in a frameless Chromium/Edge/Chrome `--app` window, falling back to browser."""
     del title  # Chromium `--app` uses the page <title>
@@ -887,9 +891,22 @@ def open_dashboard_window(
         cmd = [
             exe,
             f"--app={url}",
-            f"--window-size={int(width)},{int(height)}",
             "--new-window",
         ]
+        if profile_name:
+            import tempfile
+            prof_dir = Path(tempfile.gettempdir()) / str(profile_name)
+            cmd.extend([
+                f"--user-data-dir={prof_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ])
+        if fullscreen:
+            cmd.append("--start-fullscreen")
+        elif maximized:
+            cmd.append("--start-maximized")
+        else:
+            cmd.append(f"--window-size={int(width)},{int(height)}")
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -910,6 +927,8 @@ def run_pywebview_window(
     width: int = 1520,
     height: int = 920,
     on_closed=None,
+    *,
+    maximized: bool = True,
 ) -> bool:
     """Optionally open the dashboard in a native pywebview window (blocks until closed).
 
@@ -930,7 +949,10 @@ def run_pywebview_window(
         if callable(on_closed):
             on_closed()
 
-    win = webview.create_window(title, url, width=int(width), height=int(height))
+    try:
+        win = webview.create_window(title, url, width=int(width), height=int(height), maximized=bool(maximized))
+    except TypeError:
+        win = webview.create_window(title, url, width=int(width), height=int(height))
     events = getattr(win, "events", None)
     if events is not None and hasattr(events, "closed"):
         events.closed += _handle_closed
@@ -1921,7 +1943,12 @@ class DashboardServer:
             self._thread = threading.Thread(target=self._run, daemon=True, name="dashboard-producer")
             self._thread.start()
         if self._open_window and self.window_info is None and self.url is not None:
-            self.window_info = open_dashboard_window(self.url, title=self._window_title)
+            self.window_info = open_dashboard_window(
+                self.url,
+                title=self._window_title,
+                maximized=True,
+                profile_name="hexapod_expt_app",
+            )
         return self
 
     def stop(self) -> None:

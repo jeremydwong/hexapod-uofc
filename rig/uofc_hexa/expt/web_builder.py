@@ -1051,6 +1051,9 @@ class BuilderWebServer:
 
         self.close_requested = threading.Event()
         self._closed = False
+        self._clients: set = set()
+        self.client_ever_connected = False
+        self._closing_hint_ts: float | None = None
         self._server_thread: threading.Thread | None = None
         self.loop = None
         self.server = None
@@ -1061,6 +1064,10 @@ class BuilderWebServer:
         self.app = self.make_app()
         if bind:
             self._start_http_server(int(port))
+
+    @property
+    def client_count(self) -> int:
+        return len(self._clients)
 
     def _apply_saved_defaults(self, cfg: dict) -> dict:
         """Overlay remembered Setup defaults from `expt_builder_state.json` onto a starter preset."""
@@ -1127,6 +1134,7 @@ class BuilderWebServer:
         """Construct and return the Tornado Application (also usable directly in unit tests)."""
         import tornado.ioloop
         import tornado.web
+        import tornado.websocket
 
         srv = self
         web_dir = self.web_dir
@@ -1175,6 +1183,7 @@ class BuilderWebServer:
 
         class InitHandler(tornado.web.RequestHandler):
             def get(self):
+                srv._closing_hint_ts = None
                 try:
                     st_path = str((srv._state_path or gui_state_mod.default_builder_state_path(create=False)))
                 except OSError:
@@ -1469,6 +1478,26 @@ class BuilderWebServer:
                         "error": str(exc),
                     }, status=400)
 
+        class AliveWSHandler(tornado.websocket.WebSocketHandler):
+            def check_origin(self, origin):
+                return True
+
+            def open(self):
+                srv._clients.add(self)
+                srv.client_ever_connected = True
+                srv._closing_hint_ts = None
+
+            def on_message(self, message):
+                pass
+
+            def on_close(self):
+                srv._clients.discard(self)
+
+        class ClosingHandler(tornado.web.RequestHandler):
+            def post(self):
+                srv._closing_hint_ts = time.perf_counter()
+                _write_json(self, {"ok": True})
+
         class ShutdownHandler(tornado.web.RequestHandler):
             def post(self):
                 _write_json(self, {"ok": True})
@@ -1479,12 +1508,14 @@ class BuilderWebServer:
         logging.getLogger("tornado.access").setLevel(logging.ERROR)
         return tornado.web.Application([
             (r"/", IndexHandler),
+            (r"/ws/alive", AliveWSHandler),
             (r"/api/init", InitHandler),
             (r"/api/state", StateHandler),
             (r"/api/preset", PresetHandler),
             (r"/api/open", OpenHandler),
             (r"/api/build", BuildHandler),
             (r"/api/save", SaveHandler),
+            (r"/api/closing", ClosingHandler),
             (r"/api/shutdown", ShutdownHandler),
             (r"/favicon\.ico", IconHandler),
             (r"/web/(.*)", NoCacheStaticHandler, {"path": str(web_dir)}),
@@ -1559,8 +1590,9 @@ def run_web_builder(
     open_browser: bool = True,
     *,
     preset_name: str | None = None,
+    disconnect_grace_s: float = 1.2,
 ) -> None:
-    """Launch the 3D HTML Experiment Builder web server (blocks until shutdown or Ctrl-C)."""
+    """Launch the 3D HTML Experiment Builder web server (blocks until window closes or Ctrl-C)."""
     srv = BuilderWebServer(
         protocol_path=protocol_path,
         preset_name=preset_name,
@@ -1574,9 +1606,27 @@ def run_web_builder(
             title="Hexapod Experiment Builder",
             width=1520,
             height=920,
+            profile_name="hexapod_builder_app",
         )
+    disconnected_since: float | None = None
+    grace = max(0.1, float(disconnect_grace_s))
     try:
         while not srv.close_requested.is_set():
+            if open_browser:
+                if srv.client_ever_connected:
+                    if srv.client_count == 0:
+                        if disconnected_since is None:
+                            disconnected_since = time.perf_counter()
+                        elif time.perf_counter() - disconnected_since >= grace:
+                            print("Builder window closed — shutting down", flush=True)
+                            srv.close_requested.set()
+                            break
+                    else:
+                        disconnected_since = None
+                elif srv._closing_hint_ts is not None and (time.perf_counter() - srv._closing_hint_ts) >= grace:
+                    print("Builder window closed — shutting down", flush=True)
+                    srv.close_requested.set()
+                    break
             time.sleep(0.1)
     except KeyboardInterrupt:
         pass

@@ -668,6 +668,69 @@ class TestBuilderHttpEndpoints(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_builder_auto_closes_when_client_disconnects_and_window_flags(self):
+        import asyncio
+        import threading
+        import time
+        from unittest import mock
+        from tornado.websocket import websocket_connect
+        from uofc_hexa.expt import dashboard
+
+        # 1. Verify open_dashboard_window passes --start-maximized / --start-fullscreen & isolated profile
+        launched_cmds: list[list[str]] = []
+
+        def _fake_popen(cmd, **_kw):
+            launched_cmds.append(list(cmd))
+            return mock.MagicMock()
+
+        with (
+            mock.patch.object(dashboard, "_find_app_browser", return_value="/usr/bin/msedge"),
+            mock.patch.object(dashboard.subprocess, "Popen", side_effect=_fake_popen),
+        ):
+            dashboard.open_dashboard_window("http://127.0.0.1:7070/", maximized=True, profile_name="hexapod_expt_app")
+            dashboard.open_dashboard_window("http://127.0.0.1:7070/", fullscreen=True, profile_name="hexapod_expt_app")
+
+        self.assertIn("--start-maximized", launched_cmds[0])
+        self.assertIn("--no-first-run", launched_cmds[0])
+        self.assertTrue(any(a.startswith("--user-data-dir=") and "hexapod_expt_app" in a for a in launched_cmds[0]))
+        self.assertIn("--start-fullscreen", launched_cmds[1])
+
+        # 2. Verify run_web_builder exits cleanly once /ws/alive disconnects past grace window
+        opened_url: list[str] = []
+        done = threading.Event()
+
+        def _fake_open(url, **_kw):
+            opened_url.append(url)
+            return {"mode": "app", "proc": None, "exe": None}
+
+        def _runner():
+            with mock.patch.object(dashboard, "open_dashboard_window", side_effect=_fake_open):
+                web_builder.run_web_builder(
+                    port=7125,
+                    open_browser=True,
+                    preset_name="predictability_2x2",
+                    disconnect_grace_s=0.25,
+                )
+            done.set()
+
+        t = threading.Thread(target=_runner, daemon=True)
+        t.start()
+
+        deadline = time.monotonic() + 5.0
+        while not opened_url and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(opened_url, "Builder server did not start")
+
+        ws_url = opened_url[0].replace("http://", "ws://").rstrip("/") + "/ws/alive"
+
+        async def _connect_and_close():
+            ws = await websocket_connect(ws_url)
+            await asyncio.sleep(0.1)
+            ws.close()
+
+        asyncio.run(_connect_and_close())
+        self.assertTrue(done.wait(timeout=3.0), "run_web_builder did not exit after browser window closed")
+
 
 if __name__ == "__main__":
     unittest.main()
