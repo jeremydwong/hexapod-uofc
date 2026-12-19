@@ -1755,8 +1755,9 @@ body {
   flex: 0 0 var(--timeline-h);
   height: var(--timeline-h);
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 10px;
   padding: 5px 10px 6px 10px;
   background: var(--bg-bar);
   border-top: 1px solid var(--border-subtle);
@@ -1764,6 +1765,145 @@ body {
 
 #timeline-bar.disabled {
   background: #0f1620;
+}
+
+.tl-main-col {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tl-outcomes-col {
+  flex: 0 0 368px;
+  width: 368px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border-subtle);
+}
+#timeline-bar.disabled .tl-outcomes-col {
+  opacity: 0.48;
+}
+
+.tl-out-hdr {
+  flex: 0 0 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.tl-out-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #93c5fd;
+  white-space: nowrap;
+}
+
+.tl-out-plots {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.tl-mini-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: #0c131c;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  overflow: hidden;
+  cursor: pointer;
+}
+.tl-mini-card:hover {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+#timeline-bar.disabled .tl-mini-card {
+  cursor: default;
+}
+
+.tl-mini-hdr {
+  flex: 0 0 15px;
+  height: 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 5px;
+  background: rgba(24, 35, 48, 0.72);
+  border-bottom: 1px solid rgba(36, 51, 68, 0.65);
+  font-size: 9px;
+  font-weight: 600;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.tl-mini-canvas-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  position: relative;
+}
+.tl-mini-canvas-wrap canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.dist-modal-dialog {
+  width: min(980px, 92vw);
+  height: min(640px, 86vh);
+}
+.dist-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  overflow: hidden;
+}
+.dist-modal-plots {
+  flex: 1 1 0;
+  min-height: 220px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.dist-lg-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #0c131c;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.dist-lg-canvas-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  position: relative;
+}
+.dist-lg-canvas-wrap canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.dist-table-wrap {
+  flex: 0 0 auto;
+  max-height: 190px;
+}
+
+@media (max-width: 1440px) {
+  .tl-outcomes-col {
+    flex: 0 0 300px;
+    width: 300px;
+  }
 }
 
 .tl-controls {

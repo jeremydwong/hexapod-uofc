@@ -275,6 +275,35 @@ class TestTimelineEngine(unittest.TestCase):
         self.assertEqual(pose["kind"], "idle")
         self.assertEqual(pose["xyz_mm"], [0.0, 0.0, -20.0])
 
+    def test_four_beep_timeline_emits_all_beep_times_and_post_beep_delay(self):
+        tts = [{"id": "fwd", "label": "Forward", "axis": "surge", "distance_mm": 60.0, "peak_speed_mm_s": 200.0}]
+        spec = protocol.build_protocol_spec(
+            name="four_beeps",
+            description="",
+            defaults=protocol.DEFAULT_DEFAULTS,
+            trial_types=tts,
+            blocks=[{
+                "name": "FourBeeps",
+                "condition": "4b",
+                "order_mode": "predictable_blocked",
+                "delay_mode": "fixed",
+                "delay_s": 0.5,
+                "beeps": 4,
+                "beep_gap_s": 0.5,
+                "counts": {"fwd": 2},
+            }],
+            seed=1,
+        )
+        tl = web_builder.build_experiment_timeline(spec)
+        homeds = [s for s in tl["segments"] if s["kind"] == "homed"]
+        self.assertEqual(len(homeds), 2)
+        for hseg in homeds:
+            # 3 gaps * 0.5 s + 0.5 s post-beep delay = 2.0 s total HOMED wait
+            self.assertAlmostEqual(hseg["t1"] - hseg["t0"], 2.0, places=5)
+            self.assertEqual(len(hseg["beep_times"]), 4)
+            for k, bt in enumerate(hseg["beep_times"]):
+                self.assertAlmostEqual(bt, hseg["t0"] + k * 0.5, places=6)
+
 
 class TestGeometryPayload(unittest.TestCase):
     def test_geometry_and_reach_payload_structure(self):

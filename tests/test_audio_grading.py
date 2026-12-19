@@ -701,6 +701,42 @@ class TestPostTrialGrading(unittest.TestCase):
                        trial_spec={"axis": "surge", "distance_mm": 60.0, "beeps": 2, "beep_gap_s": 0.5, "random_s": 1.0, "voice_cue": "direction"})
         self.assertEqual(spoken, ["Forward"])
 
+    def test_multi_beep_3_and_4_beeps_wav_and_scheduler(self):
+        # 4-beep WAV at 0.5 s gap: onset at 0.0, 0.5, 1.0, 1.5 s + final dur 130 ms = 1.630 s
+        wav4 = audio._make_multi_beep_wav_bytes(n_beeps=4, gap_s=0.5, freq1_hz=660.0, dur1_ms=110, freq2_hz=880.0, dur2_ms=130)
+        with wave.open(io.BytesIO(wav4), "rb") as wf:
+            rate = wf.getframerate()
+            frames = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2")
+        self.assertAlmostEqual(len(frames) / rate, 1.630, delta=0.002)
+        for onset in (0.0, 0.5, 1.0, 1.5):
+            seg = frames[int((onset + 0.03) * rate):int((onset + 0.08) * rate)]
+            self.assertGreater(int(np.max(np.abs(seg))), 1000)
+        # Quiet between beep 2 and beep 3 (~0.8 s)
+        self.assertEqual(int(np.max(np.abs(frames[int(0.75 * rate):int(0.85 * rate)]))), 0)
+
+        # TrialCueScheduler plays 1 single multi-beep WAV for 4 beeps and measures foreperiod from beep_4
+        multi_calls = []
+        with mock.patch.object(
+            audio, "play_multi_beep_sync",
+            side_effect=lambda n_beeps, gap_s, *a, **kw: (multi_calls.append((n_beeps, gap_s)), True)[1],
+        ):
+            sched = audio.TrialCueScheduler(enabled=True)
+            tspec = {"axis": "surge", "distance_mm": 60.0, "beeps": 4, "beep_gap_s": 0.5, "random_s": 2.0, "post_beep_delay_s": 0.5}
+            ev1 = sched.on_state(S_HOMED, trial_idx=1, t_state=0.01, sg_t=10.01, trial_spec=tspec)
+            ev2 = sched.on_state(S_HOMED, trial_idx=1, t_state=0.51, sg_t=10.51, trial_spec=tspec)
+            ev3 = sched.on_state(S_HOMED, trial_idx=1, t_state=1.01, sg_t=11.01, trial_spec=tspec)
+            ev4 = sched.on_state(S_HOMED, trial_idx=1, t_state=1.51, sg_t=11.51, trial_spec=tspec)
+            sched._audio_queue.drain(timeout_s=2.0)
+            sched.on_state(S_MOVETGT, trial_idx=1, t_state=0.0, sg_t=12.01, trial_spec=tspec)
+
+        all_ev = ev1 + ev2 + ev3 + ev4
+        self.assertEqual([e["kind"] for e in all_ev], ["beep_1", "beep_2", "beep_3", "beep_4"])
+        self.assertEqual(multi_calls, [(4, 0.5)])
+        self.assertAlmostEqual(all_ev[-1]["sg_t"], 11.51, places=3)
+        self.assertEqual(len(sched.trial_timing), 1)
+        self.assertAlmostEqual(sched.trial_timing[0]["last_beep_sg_t"], 11.51, places=3)
+        self.assertAlmostEqual(sched.trial_timing[0]["foreperiod_actual_s"], 0.50, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

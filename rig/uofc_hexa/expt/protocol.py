@@ -1132,10 +1132,10 @@ def _resolve_trial_audio_fields(
         beeps_raw = block_cfg.get("beeps")
     if beeps_raw is not None and beeps_raw != "":
         beeps = int(beeps_raw)
-        if beeps not in (0, 1, 2):
-            raise ValueError(f"beeps must be 0, 1, or 2 (got {beeps_raw!r})")
+        if beeps not in (0, 1, 2, 3, 4):
+            raise ValueError(f"beeps must be 0, 1, 2, 3, or 4 (got {beeps_raw!r})")
     elif cues_enabled and cues.get("beeps") is not None:
-        beeps = min(2, max(0, int(cues.get("beeps", 0))))
+        beeps = min(4, max(0, int(cues.get("beeps", 0))))
     else:
         beeps = 0
 
@@ -1576,7 +1576,11 @@ def generate_block_trials(
         if axis_raw not in AXES:
             raise ValueError(f"trial type {tid!r}: invalid axis {axis_raw!r}")
         axis_name = AXIS_NAMES[AXES[axis_raw]]
-        delay_s = _sample_delay(block_cfg, rng)
+        post_beep_delay_s = _sample_delay(block_cfg, rng)
+        beeps, beep_gap_s, voice_cue, grade_feedback = _resolve_trial_audio_fields(tt, block_cfg, cues)
+        is_quiet = (abs(float(tt["distance_mm"])) < 1e-6) or (str(tt.get("trial_kind") or "") == "quiet_stance")
+        beep_span_s = float(max(0, beeps - 1) * beep_gap_s) if (beeps >= 2 and not is_quiet) else 0.0
+        total_homed_s = round(beep_span_s + post_beep_delay_s, 3)
 
         if rmode == 1:
             is_last = idx == n_seq - 1
@@ -1591,7 +1595,7 @@ def generate_block_trials(
         trial: dict = {
             "axis": axis_name,
             "distance_mm": round(float(tt["distance_mm"]), 3),
-            "random_s": delay_s,
+            "random_s": total_homed_s,
             "return_mode": trial_rmode,
             "start_sway_mm": round(float(sw0), 3) + 0.0,
             "start_surge_mm": round(float(su0), 3) + 0.0,
@@ -1617,10 +1621,10 @@ def generate_block_trials(
         trial["trial_type"] = str(tt["id"])
         trial["delay_mode"] = delay_mode
 
-        beeps, beep_gap_s, voice_cue, grade_feedback = _resolve_trial_audio_fields(tt, block_cfg, cues)
         if beeps > 0:
             trial["beeps"] = beeps
             trial["beep_gap_s"] = round(beep_gap_s, 3)
+            trial["post_beep_delay_s"] = round(post_beep_delay_s, 3)
         if voice_cue:
             trial["voice_cue"] = voice_cue
         if grade_feedback:
@@ -1840,7 +1844,8 @@ def infer_builder_config(spec: dict) -> dict:
         axis_name = AXIS_NAMES[AXES[merged["axis"]]]
         dist = round(float(merged["distance_mm"]), 3)
         speed = round(float(merged["peak_speed_mm_s"]), 3)
-        delay = round(float(merged.get("random_s", 0.0)), 3)
+        raw_post = t.get("post_beep_delay_s")
+        delay = round(float(raw_post if raw_post is not None else merged.get("random_s", 0.0)), 3)
         label_override = str(t.get("label") or "").strip()
 
         key = (axis_name, dist, speed, label_override)
@@ -1950,7 +1955,7 @@ def infer_builder_config(spec: dict) -> dict:
             blk_dict["delay_max_s"] = round(hi, 2)
 
         if gb["beeps"]:
-            blk_dict["beeps"] = min(2, max(0, gb["beeps"][0]))
+            blk_dict["beeps"] = min(4, max(0, gb["beeps"][0]))
         if gb["beep_gaps"]:
             blk_dict["beep_gap_s"] = round(gb["beep_gaps"][0], 3)
         if gb["voice_cues"]:

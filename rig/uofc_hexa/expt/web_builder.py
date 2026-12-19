@@ -550,11 +550,11 @@ def build_experiment_timeline(
         else:
             wait_cop_s = thresh_stable
 
-        # Resolve per-trial audio beep timing
+        # Resolve per-trial audio beep timing (0..4 evenly-spaced warning beeps)
         if t.get("beeps") is not None and t.get("beeps") != "":
-            beeps = max(0, min(2, int(t["beeps"])))
+            beeps = max(0, min(4, int(t["beeps"])))
         elif cues is not None and bool(cues.get("enabled", True)) and cues.get("beeps") is not None:
-            beeps = max(0, min(2, int(cues.get("beeps", 0))))
+            beeps = max(0, min(4, int(cues.get("beeps", 0))))
         else:
             beeps = 0
 
@@ -582,6 +582,7 @@ def build_experiment_timeline(
             *,
             beep1_t: float | None = None,
             beep2_t: float | None = None,
+            beep_times: list[float] | None = None,
         ) -> None:
             nonlocal t_now
             t0_r = round(t_now, 6)
@@ -608,6 +609,7 @@ def build_experiment_timeline(
                 "boundary_forced": bool(bforced),
                 "beep1_t": beep1_t,
                 "beep2_t": beep2_t,
+                "beep_times": beep_times if beep_times is not None else [],
                 "quiet_stance": bool(quiet_stance),
                 "label": label,
             })
@@ -634,11 +636,12 @@ def build_experiment_timeline(
             if pre_dur > 1e-9:
                 _emit("pre_cop", pre_dur, cur_xyz, cur_xyz, peak_speed)
 
-        # 3. HOMED foreperiod (with warning beep timestamps)
+        # 3. HOMED foreperiod (with evenly-spaced warning beep timestamps + post-final-beep delay)
         if random_s > 1e-9:
-            b1 = round(t_now, 6) if beeps >= 1 else None
-            b2 = round(t_now + beep_gap_s, 6) if beeps >= 2 else None
-            _emit("homed", random_s, cur_xyz, cur_xyz, peak_speed, beep1_t=b1, beep2_t=b2)
+            b_times = [round(t_now + k * beep_gap_s, 6) for k in range(beeps)] if (beeps >= 1 and not quiet_stance) else []
+            b1 = b_times[0] if len(b_times) >= 1 else None
+            b2 = b_times[1] if len(b_times) >= 2 else None
+            _emit("homed", random_s, cur_xyz, cur_xyz, peak_speed, beep1_t=b1, beep2_t=b2, beep_times=b_times)
 
         # 4. MOVETGT perturbation (5th-order smoothstep; skipped when distance == 0)
         if abs(dist_mm) >= 1e-6:

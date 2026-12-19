@@ -95,6 +95,36 @@ def _make_sine_wav_bytes(freq_hz: float, duration_ms: int, volume: float = 0.45,
     return _pcm_samples_to_wav_bytes(_make_sine_pcm(freq_hz, duration_ms, volume, sample_rate), sample_rate)
 
 
+def _make_multi_beep_wav_bytes(
+    n_beeps: int = 2,
+    gap_s: float = 0.5,
+    freq1_hz: float = 660.0,
+    dur1_ms: int = 110,
+    freq2_hz: float = 880.0,
+    dur2_ms: int = 130,
+    volume: float = 0.35,
+    sample_rate: int = 44100,
+) -> bytes:
+    """Pre-render `n_beeps` evenly-spaced tones into ONE sample-exact 16-bit mono WAV.
+
+    Beeping cadence: `n_beeps - 1` tones at `freq1_hz` followed by the final tone at `freq2_hz`,
+    with exact onset-to-onset spacing `gap_s` (clamped so silence >= 10 ms between tones).
+    """
+    n = max(1, min(8, int(n_beeps)))
+    if n == 1:
+        return _make_sine_wav_bytes(freq1_hz, dur1_ms, volume, sample_rate)
+    p1 = _make_sine_pcm(freq1_hz, dur1_ms, volume, sample_rate)
+    p_last = _make_sine_pcm(freq2_hz, dur2_ms, volume, sample_rate)
+    silence_s = max(0.01, float(gap_s) - (len(p1) / float(sample_rate)))
+    silence = np.zeros(max(1, int(round(silence_s * sample_rate))), dtype="<i2")
+    parts: list[np.ndarray] = []
+    for _ in range(n - 1):
+        parts.append(p1)
+        parts.append(silence)
+    parts.append(p_last)
+    return _pcm_samples_to_wav_bytes(np.concatenate(parts), sample_rate)
+
+
 def _make_double_beep_wav_bytes(
     gap_s: float = 0.5,
     freq1_hz: float = 660.0,
@@ -104,21 +134,15 @@ def _make_double_beep_wav_bytes(
     volume: float = 0.35,
     sample_rate: int = 44100,
 ) -> bytes:
-    """Pre-render beep1 + silence + beep2 into ONE sample-exact 16-bit mono WAV.
-
-    `gap_s` is the onset-to-onset interval between beep 1 and beep 2 (clamped so silence >= 10 ms).
-    """
-    p1 = _make_sine_pcm(freq1_hz, dur1_ms, volume, sample_rate)
-    p2 = _make_sine_pcm(freq2_hz, dur2_ms, volume, sample_rate)
-    silence_s = max(0.01, float(gap_s) - (len(p1) / float(sample_rate)))
-    silence = np.zeros(max(1, int(round(silence_s * sample_rate))), dtype="<i2")
-    return _pcm_samples_to_wav_bytes(np.concatenate([p1, silence, p2]), sample_rate)
+    """Pre-render beep1 + silence + beep2 into ONE sample-exact 16-bit mono WAV."""
+    return _make_multi_beep_wav_bytes(2, gap_s, freq1_hz, dur1_ms, freq2_hz, dur2_ms, volume, sample_rate)
 
 
-_DOUBLE_WAV_CACHE: dict[tuple[int, int, int, int, int, int], tuple[bytes, Path]] = {}
+_DOUBLE_WAV_CACHE: dict[tuple[int, int, int, int, int, int, int], tuple[bytes, Path]] = {}
 
 
-def _cached_double_beep_wav(
+def _cached_multi_beep_wav(
+    n_beeps: int = 2,
     gap_s: float = 0.5,
     freq1_hz: float = 660.0,
     dur1_ms: int = 110,
@@ -126,8 +150,10 @@ def _cached_double_beep_wav(
     dur2_ms: int = 130,
     volume: float = 0.35,
 ) -> tuple[bytes, Path]:
-    """Return `(wav_bytes, cached_path)` for a sample-exact pre-rendered two-beep WAV."""
+    """Return `(wav_bytes, cached_path)` for a sample-exact pre-rendered `n_beeps` WAV."""
+    n = max(1, min(8, int(n_beeps)))
     key = (
+        n,
         int(round(gap_s * 1000)),
         int(round(freq1_hz)),
         int(round(dur1_ms)),
@@ -139,14 +165,26 @@ def _cached_double_beep_wav(
         cached = _DOUBLE_WAV_CACHE.get(key)
         if cached is not None and cached[1].exists():
             return cached
-        wav_bytes = _make_double_beep_wav_bytes(gap_s, freq1_hz, dur1_ms, freq2_hz, dur2_ms, volume)
+        wav_bytes = _make_multi_beep_wav_bytes(n, gap_s, freq1_hz, dur1_ms, freq2_hz, dur2_ms, volume)
         cache_dir = Path(tempfile.gettempdir()) / "uofc_hexa_audio"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        path = cache_dir / f"dbeep_{key[1]}hz_{key[2]}ms_gap{key[0]}ms_{key[3]}hz_{key[4]}ms_{key[5]}.wav"
+        path = cache_dir / f"mbeep_{n}x_{key[2]}hz_{key[3]}ms_gap{key[1]}ms_{key[4]}hz_{key[5]}ms_{key[6]}.wav"
         if not path.exists():
             path.write_bytes(wav_bytes)
         _DOUBLE_WAV_CACHE[key] = (wav_bytes, path)
         return wav_bytes, path
+
+
+def _cached_double_beep_wav(
+    gap_s: float = 0.5,
+    freq1_hz: float = 660.0,
+    dur1_ms: int = 110,
+    freq2_hz: float = 880.0,
+    dur2_ms: int = 130,
+    volume: float = 0.35,
+) -> tuple[bytes, Path]:
+    """Return `(wav_bytes, cached_path)` for a sample-exact pre-rendered two-beep WAV."""
+    return _cached_multi_beep_wav(2, gap_s, freq1_hz, dur1_ms, freq2_hz, dur2_ms, volume)
 
 
 def _cached_wav_path(freq_hz: float, duration_ms: int, volume: float = 0.45) -> Path:
@@ -277,6 +315,37 @@ def play_wav_bytes_sync(wav_bytes: bytes, *, cache_path: Path | None = None, asy
         return False
 
 
+def play_multi_beep_sync(
+    n_beeps: int = 2,
+    gap_s: float = 0.5,
+    freq1_hz: float = 660.0,
+    dur1_ms: int = 110,
+    freq2_hz: float = 880.0,
+    dur2_ms: int = 130,
+    volume: float = 0.35,
+    *,
+    async_win: bool = False,
+) -> bool:
+    """Play a sample-exact pre-rendered multi-beep WAV synchronously (with per-tone fallback, never raises)."""
+    n = max(1, min(8, int(n_beeps)))
+    try:
+        wav_bytes, path = _cached_multi_beep_wav(n, gap_s, freq1_hz, dur1_ms, freq2_hz, dur2_ms, volume)
+        if play_wav_bytes_sync(wav_bytes, cache_path=path, async_win=async_win):
+            return True
+    except Exception:
+        pass
+    try:
+        for i in range(n):
+            is_last = (i == n - 1) and (n >= 2)
+            play_beep_sync(freq2_hz if is_last else freq1_hz, dur2_ms if is_last else dur1_ms, volume)
+            if i < n - 1:
+                wait_s = max(0.01, float(gap_s) - (float(dur1_ms) / 1000.0))
+                time.sleep(wait_s)
+        return True
+    except Exception:
+        return False
+
+
 def play_double_beep_sync(
     gap_s: float = 0.5,
     freq1_hz: float = 660.0,
@@ -288,20 +357,7 @@ def play_double_beep_sync(
     async_win: bool = False,
 ) -> bool:
     """Play a sample-exact pre-rendered two-beep WAV synchronously (with two-tone fallback, never raises)."""
-    try:
-        wav_bytes, path = _cached_double_beep_wav(gap_s, freq1_hz, dur1_ms, freq2_hz, dur2_ms, volume)
-        if play_wav_bytes_sync(wav_bytes, cache_path=path, async_win=async_win):
-            return True
-    except Exception:
-        pass
-    try:
-        play_beep_sync(freq1_hz, dur1_ms, volume)
-        wait_s = max(0.01, float(gap_s) - (float(dur1_ms) / 1000.0))
-        time.sleep(wait_s)
-        play_beep_sync(freq2_hz, dur2_ms, volume)
-        return True
-    except Exception:
-        return False
+    return play_multi_beep_sync(2, gap_s, freq1_hz, dur1_ms, freq2_hz, dur2_ms, volume, async_win=async_win)
 
 
 def play_double_beep(
@@ -671,11 +727,13 @@ class TrialCueScheduler:
         self._voice_text: str = ""
         self._beep1_fired: bool = False
         self._beep2_fired: bool = False
+        self._beeps_fired_count: int = 0
         self._voice_fired: bool = False
         self._double_wav_issued: bool = False
         self._beep1_t_state: float = 0.0
         self._beep1_sg_t: float | None = None
         self._beep2_sg_t: float | None = None
+        self._last_beep_sg_t: float | None = None
         self._entry_sg_t: float | None = None
         self._onset_recorded_for_trial: int | None = None
         self._active_trial_events: list[dict[str, Any]] = []
@@ -692,11 +750,13 @@ class TrialCueScheduler:
         self._voice_text = ""
         self._beep1_fired = False
         self._beep2_fired = False
+        self._beeps_fired_count = 0
         self._voice_fired = False
         self._double_wav_issued = False
         self._beep1_t_state = 0.0
         self._beep1_sg_t = None
         self._beep2_sg_t = None
+        self._last_beep_sg_t = None
         self._entry_sg_t = None
         self._onset_recorded_for_trial = None
         self._active_trial_events = []
@@ -711,8 +771,9 @@ class TrialCueScheduler:
                 droppable=False,
             )
 
-    def _emit_double_beep(self, gap_s: float) -> bool:
-        """Emit a single pre-rendered sample-exact two-beep WAV; returns True if combined WAV was used."""
+    def _emit_multi_beep(self, n_beeps: int, gap_s: float) -> bool:
+        """Emit a single pre-rendered sample-exact `n_beeps` WAV; returns True if combined WAV was used."""
+        n = max(2, min(8, int(n_beeps)))
         if self._play_double_beep_fn is not None:
             self._play_double_beep_fn(
                 gap_s,
@@ -727,7 +788,8 @@ class TrialCueScheduler:
             self._play_beep_fn(self.BEEP1_FREQ_HZ, self.BEEP1_DURATION_MS)
             return False
         self._audio_queue.submit(
-            lambda: play_double_beep_sync(
+            lambda: play_multi_beep_sync(
+                n,
                 gap_s,
                 self.BEEP1_FREQ_HZ,
                 self.BEEP1_DURATION_MS,
@@ -741,6 +803,9 @@ class TrialCueScheduler:
         )
         return True
 
+    def _emit_double_beep(self, gap_s: float) -> bool:
+        return self._emit_multi_beep(2, gap_s)
+
     def _resolve_trial_cue_cfg(self, trial_spec: dict[str, Any] | None) -> tuple[int, float, float, str]:
         spec = trial_spec if isinstance(trial_spec, dict) else {}
         defaults_enabled = bool(self.default_cues.get("enabled", True)) if self.default_cues else False
@@ -749,7 +814,7 @@ class TrialCueScheduler:
         if raw_beeps is None and defaults_enabled:
             raw_beeps = self.default_cues.get("beeps", 0)
         try:
-            n_beeps = max(0, min(2, int(raw_beeps or 0)))
+            n_beeps = max(0, min(4, int(raw_beeps or 0)))
         except (TypeError, ValueError):
             n_beeps = 0
 
@@ -775,10 +840,12 @@ class TrialCueScheduler:
             random_s = 0.0
 
         gap = max(0.05, gap)
-        if random_s > 0.2:
-            # Clamp so both warning beeps fit inside the pre-perturbation S_HOMED window.
-            max_gap = max(0.12, random_s - 0.15)
-            gap = min(gap, max_gap)
+        if n_beeps >= 2 and random_s > 0.2:
+            # Safety clamp ONLY if the total beep train would overflow random_s (legacy protocols).
+            n_gaps = n_beeps - 1
+            if n_gaps * gap > (random_s - 0.15):
+                max_gap = max(0.12, (random_s - 0.15) / n_gaps)
+                gap = min(gap, max_gap)
 
         raw_vc = spec.get("voice_cue")
         if raw_vc is None and defaults_enabled:
@@ -802,10 +869,10 @@ class TrialCueScheduler:
         entry_t = self._entry_sg_t
         gate_delay_s = round(onset_sg_t - (entry_t + self._random_s), 6) if entry_t is not None else None
 
-        ref_cue_t = self._beep2_sg_t
+        ref_cue_t = self._last_beep_sg_t
         if ref_cue_t is None and self._beep1_sg_t is not None:
             if self._n_beeps >= 2 and self._double_wav_issued:
-                ref_cue_t = round(self._beep1_sg_t + self._beep_gap_s, 6)
+                ref_cue_t = round(self._beep1_sg_t + (self._n_beeps - 1) * self._beep_gap_s, 6)
             else:
                 ref_cue_t = self._beep1_sg_t
         foreperiod_actual_s = round(onset_sg_t - ref_cue_t, 6) if ref_cue_t is not None else None
@@ -822,8 +889,11 @@ class TrialCueScheduler:
             "entry_sg_t": entry_t,
             "onset_sg_t": onset_sg_t,
             "random_s": round(self._random_s, 6),
+            "n_beeps": int(self._n_beeps),
+            "beep_gap_s": round(self._beep_gap_s, 6),
             "beep1_sg_t_cmd": self._beep1_sg_t,
             "beep2_sg_t": self._beep2_sg_t,
+            "last_beep_sg_t": ref_cue_t,
             "foreperiod_actual_s": foreperiod_actual_s,
             "gate_delay_s": gate_delay_s,
             "gate_delayed": gate_delayed,
@@ -860,11 +930,13 @@ class TrialCueScheduler:
             self._n_beeps, self._beep_gap_s, self._random_s, self._voice_text = self._resolve_trial_cue_cfg(trial_spec)
             self._beep1_fired = False
             self._beep2_fired = False
+            self._beeps_fired_count = 0
             self._voice_fired = False
             self._double_wav_issued = False
             self._beep1_t_state = t_st
             self._beep1_sg_t = None
             self._beep2_sg_t = None
+            self._last_beep_sg_t = None
             self._entry_sg_t = round(float(entry_sg_t) if entry_sg_t is not None else (t_sg - t_st), 6)
             self._onset_recorded_for_trial = None
             self._active_trial_events = []
@@ -899,10 +971,12 @@ class TrialCueScheduler:
 
         if not self._beep1_fired and self._n_beeps >= 1:
             self._beep1_fired = True
+            self._beeps_fired_count = 1
             self._beep1_t_state = t_st
             self._beep1_sg_t = round(t_sg, 6)
+            self._last_beep_sg_t = self._beep1_sg_t
             if self._n_beeps >= 2:
-                self._double_wav_issued = self._emit_double_beep(self._beep_gap_s)
+                self._double_wav_issued = self._emit_multi_beep(self._n_beeps, self._beep_gap_s)
             else:
                 self._emit_single_beep(self.BEEP1_FREQ_HZ, self.BEEP1_DURATION_MS)
             ev = {
@@ -921,40 +995,49 @@ class TrialCueScheduler:
             if self._double_wav_issued:
                 ev["combined_wav"] = True
                 ev["beep_gap_s"] = round(self._beep_gap_s, 6)
+                ev["n_beeps"] = int(self._n_beeps)
             self.events.append(ev)
             self._active_trial_events.append(ev)
             fired.append(ev)
 
-        if self._beep1_fired and not self._beep2_fired and self._n_beeps >= 2:
-            if (t_st - self._beep1_t_state) >= (self._beep_gap_s - 1e-9):
+        while self._beep1_fired and self._beeps_fired_count < self._n_beeps:
+            next_k = self._beeps_fired_count + 1  # 2, 3, 4
+            due_offset = (next_k - 1) * self._beep_gap_s
+            if (t_st - self._beep1_t_state) < (due_offset - 1e-9):
+                break
+            self._beeps_fired_count = next_k
+            is_final = (next_k == self._n_beeps)
+            freq_k = self.BEEP2_FREQ_HZ if is_final else self.BEEP1_FREQ_HZ
+            dur_k = self.BEEP2_DURATION_MS if is_final else self.BEEP1_DURATION_MS
+            if not self._double_wav_issued:
+                self._emit_single_beep(freq_k, dur_k)
+                beep_k_sg_t = round(t_sg, 6)
+                beep_k_cmd_t = round(t_sg, 6)
+            else:
+                beep_k_sg_t = round((self._beep1_sg_t or t_sg) + due_offset, 6)
+                beep_k_cmd_t = self._beep1_sg_t
+            if next_k == 2:
                 self._beep2_fired = True
-                if not self._double_wav_issued:
-                    self._emit_single_beep(self.BEEP2_FREQ_HZ, self.BEEP2_DURATION_MS)
-                    beep2_sg_t = round(t_sg, 6)
-                    beep2_cmd_t = round(t_sg, 6)
-                else:
-                    # Sample-exact offset from the combined beep-gap-beep WAV commanded at beep_1
-                    beep2_sg_t = round((self._beep1_sg_t or t_sg) + self._beep_gap_s, 6)
-                    beep2_cmd_t = self._beep1_sg_t
-                self._beep2_sg_t = beep2_sg_t
-                ev = {
-                    "trial": tr,
-                    "kind": "beep_2",
-                    "sg_t": beep2_sg_t,
-                    "sg_t_cmd": beep2_cmd_t,
-                    "entry_sg_t": self._entry_sg_t,
-                    "onset_sg_t": None,
-                    "foreperiod_actual_s": None,
-                    "gate_delay_s": None,
-                    "host_t": round(float(time.monotonic()), 6),
-                    "t_state": round(t_st, 6),
-                    "label": f"{int(self.BEEP2_FREQ_HZ)} Hz",
-                }
-                if self._double_wav_issued:
-                    ev["combined_wav"] = True
-                self.events.append(ev)
-                self._active_trial_events.append(ev)
-                fired.append(ev)
+                self._beep2_sg_t = beep_k_sg_t
+            self._last_beep_sg_t = beep_k_sg_t
+            ev = {
+                "trial": tr,
+                "kind": f"beep_{next_k}",
+                "sg_t": beep_k_sg_t,
+                "sg_t_cmd": beep_k_cmd_t,
+                "entry_sg_t": self._entry_sg_t,
+                "onset_sg_t": None,
+                "foreperiod_actual_s": None,
+                "gate_delay_s": None,
+                "host_t": round(float(time.monotonic()), 6),
+                "t_state": round(t_st, 6),
+                "label": f"{int(freq_k)} Hz",
+            }
+            if self._double_wav_issued:
+                ev["combined_wav"] = True
+            self.events.append(ev)
+            self._active_trial_events.append(ev)
+            fired.append(ev)
 
         return fired
 

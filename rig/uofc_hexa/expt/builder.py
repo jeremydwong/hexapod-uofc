@@ -1393,7 +1393,7 @@ class ExperimentBuilderApp:
         r_beep.grid(row=0, column=0, columnspan=2, sticky=tk.EW, pady=PAD_S)
         ttk.Label(r_beep, text="Warning Beeps:").grid(row=0, column=0, sticky=tk.W, padx=(0, PAD_S))
         self.cb_blk_beeps = ttk.Combobox(
-            r_beep, textvariable=self.var_blk_beeps, values=("0", "1", "2"),
+            r_beep, textvariable=self.var_blk_beeps, values=("0", "1", "2", "3", "4"),
             state="readonly", width=4,
         )
         self.cb_blk_beeps.grid(row=0, column=1, sticky=tk.W, padx=(0, PAD_L))
@@ -2725,13 +2725,13 @@ class ExperimentBuilderApp:
                 if beeps_raw is None:
                     if self.var_cues_enabled.get():
                         try:
-                            beeps_val = min(2, max(0, int(self.var_cues_beeps.get().strip())))
+                            beeps_val = min(4, max(0, int(self.var_cues_beeps.get().strip())))
                         except ValueError:
                             beeps_val = 0
                     else:
                         beeps_val = 0
                 else:
-                    beeps_val = min(2, max(0, int(beeps_raw)))
+                    beeps_val = min(4, max(0, int(beeps_raw)))
                 self.var_blk_beeps.set(str(beeps_val))
 
                 gap_raw = blk.get("beep_gap_s")
@@ -2895,7 +2895,7 @@ class ExperimentBuilderApp:
 
         # Per-block audio cues & post-trial grading
         try:
-            blk["beeps"] = min(2, max(0, int(self.var_blk_beeps.get().strip())))
+            blk["beeps"] = min(4, max(0, int(self.var_blk_beeps.get().strip())))
         except ValueError:
             pass
         try:

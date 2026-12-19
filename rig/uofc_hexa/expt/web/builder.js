@@ -1095,6 +1095,7 @@
     inpBlkNSd: document.getElementById("inp-blk-n-sd"),
     selBlkBeeps: document.getElementById("sel-blk-beeps"),
     inpBlkBeepGap: document.getElementById("inp-blk-beep-gap"),
+    blkRhythmHint: document.getElementById("blk-rhythm-hint"),
     selBlkVoice: document.getElementById("sel-blk-voice"),
     rowBlkVoiceCustom: document.getElementById("row-blk-voice-custom"),
     inpBlkVoiceCustom: document.getElementById("inp-blk-voice-custom"),
@@ -1178,6 +1179,23 @@
     tlHoverTip: document.getElementById("tl-hover-tip"),
     tlSlider: document.getElementById("tl-slider"),
 
+    // Built Delay Outcome Mini-Plots & Expanded Modal
+    tlOutcomesCol: document.getElementById("tl-outcomes-col"),
+    btnDistExpand: document.getElementById("btn-dist-expand"),
+    cardDistDelay: document.getElementById("card-dist-delay"),
+    cardDistRatio: document.getElementById("card-dist-ratio"),
+    distDelayStat: document.getElementById("dist-delay-stat"),
+    distRatioStat: document.getElementById("dist-ratio-stat"),
+    cvDistDelay: document.getElementById("cv-dist-delay"),
+    cvDistRatio: document.getElementById("cv-dist-ratio"),
+    distModal: document.getElementById("dist-modal"),
+    btnDistModalClose: document.getElementById("btn-dist-modal-close"),
+    cvDistLgDelay: document.getElementById("cv-dist-lg-delay"),
+    cvDistLgRatio: document.getElementById("cv-dist-lg-ratio"),
+    distLgDelayMeta: document.getElementById("dist-lg-delay-meta"),
+    distLgRatioMeta: document.getElementById("dist-lg-ratio-meta"),
+    distTableBody: document.getElementById("dist-table-body"),
+
     // Modal
     inspectModal: document.getElementById("inspect-modal"),
     mtabTable: document.getElementById("mtab-table"),
@@ -1257,6 +1275,14 @@
     acc: new HiDPICanvas(dom.cvKinAcc, scheduleKinRedraw),
   };
   const tlSurface = new HiDPICanvas(dom.cvTimeline, () => drawTimelineCanvas());
+  const distDelaySurface = new HiDPICanvas(dom.cvDistDelay, () => drawMiniDistPlots());
+  const distRatioSurface = new HiDPICanvas(dom.cvDistRatio, () => drawMiniDistPlots());
+  const distLgDelaySurface = new HiDPICanvas(dom.cvDistLgDelay, () => {
+    if (dom.distModal && !dom.distModal.classList.contains("hidden")) drawExpandedDistPlots();
+  });
+  const distLgRatioSurface = new HiDPICanvas(dom.cvDistLgRatio, () => {
+    if (dom.distModal && !dom.distModal.classList.contains("hidden")) drawExpandedDistPlots();
+  });
 
   // ==================== Config Normalization & Dirty Tracking ====================
 
@@ -2033,6 +2059,70 @@
     dom.btnBlkDel.disabled = blocks.length <= 1;
   }
 
+  function effectiveBlockBeepsAndGap(blk) {
+    const cues = state.config.cues;
+    const cuesOn = Boolean(cues && cues.enabled);
+    const hasBlkBeeps = blk && blk.beeps !== undefined && blk.beeps !== null && blk.beeps !== "";
+    const beeps = hasBlkBeeps
+      ? Math.max(0, Math.min(4, Math.round(Number(blk.beeps) || 0)))
+      : (cuesOn ? Math.max(0, Math.min(4, Math.round(Number(cues.beeps) || 0))) : 0);
+    const hasBlkGap = blk && blk.beep_gap_s !== undefined && blk.beep_gap_s !== null && blk.beep_gap_s !== "";
+    const gapS = hasBlkGap
+      ? Math.max(0, Number(blk.beep_gap_s) || 0)
+      : (cuesOn ? Math.max(0, Number(cues.interval_s != null ? cues.interval_s : 0.5)) : 0.5);
+    return { beeps, gapS };
+  }
+
+  function updateBlockRhythmHint(blk) {
+    if (!dom.blkRhythmHint || !blk) return;
+    const el = dom.blkRhythmHint;
+    el.classList.remove("warn", "err");
+    if (isBlockQuietOnly(blk)) {
+      el.textContent = "Quiet stance block — no perturbation beeps.";
+      return;
+    }
+    const { beeps, gapS } = effectiveBlockBeepsAndGap(blk);
+    const dm = blk.delay_mode || "none";
+    let dLo = 0, dHi = 0, dTxt = "0s";
+    if (dm === "fixed") {
+      dLo = dHi = Math.max(0, Number(blk.delay_s) || 0);
+      dTxt = dLo.toFixed(2).replace(/\.?0+$/, "") + "s";
+    } else if (dm === "random_uniform" || dm === "random_exponential" || dm === "random_normal") {
+      dLo = Math.max(0, Number(blk.delay_min_s) || 0);
+      dHi = Math.max(dLo, Number(blk.delay_max_s) || dLo);
+      dTxt = "[" + dLo.toFixed(2).replace(/\.?0+$/, "") + "–" + dHi.toFixed(2).replace(/\.?0+$/, "") + "s]";
+    }
+    const gTxt = gapS.toFixed(2).replace(/\.?0+$/, "") + "s";
+    const spanS = beeps >= 2 ? (beeps - 1) * gapS : 0;
+
+    if (beeps === 0) {
+      el.textContent = "No warning beeps · Delay " + dTxt + " → MOVE";
+      return;
+    }
+
+    const parts = [];
+    for (let i = 1; i <= beeps; i++) parts.push("B" + i);
+    const chain = parts.join(" — " + gTxt + " — ");
+    let ratioStr = "";
+    if (beeps >= 2 && gapS > 1e-6) {
+      const rLo = dLo / gapS;
+      const rHi = dHi / gapS;
+      ratioStr = dHi > dLo + 1e-6
+        ? (" (" + rLo.toFixed(1) + "×–" + rHi.toFixed(1) + "× gap)")
+        : (" (" + rLo.toFixed(1) + "× gap)");
+      if (dm !== "none" && dLo < gapS - 1e-6) {
+        el.classList.add("warn");
+        ratioStr += " · min < gap";
+      }
+    }
+    const totLo = spanS + dLo;
+    const totHi = spanS + dHi;
+    const totTxt = totHi > totLo + 1e-6
+      ? ("total " + totLo.toFixed(2).replace(/\.?0+$/, "") + "–" + totHi.toFixed(2).replace(/\.?0+$/, "") + "s")
+      : ("total " + totLo.toFixed(2).replace(/\.?0+$/, "") + "s");
+    el.textContent = chain + " — " + dTxt + " → MOVE" + ratioStr + " · " + totTxt;
+  }
+
   function updateDelayModeFieldsVisibility(mode) {
     dom.delayFieldsNone.classList.toggle("hidden", mode !== "none");
     dom.delayFieldsFixed.classList.toggle("hidden", mode !== "fixed");
@@ -2142,6 +2232,7 @@
     dom.selBlkBeeps.value = (blk.beeps !== undefined && blk.beeps !== null && blk.beeps !== "")
       ? String(blk.beeps) : "";
     dom.inpBlkBeepGap.value = String(blk.beep_gap_s != null ? blk.beep_gap_s : 0.5);
+    updateBlockRhythmHint(blk);
 
     const vc = String(blk.voice_cue || "").trim();
     if (!vc) {
@@ -2830,12 +2921,15 @@
     dom.btnTlNext.disabled = !enabled;
     dom.tlSlider.disabled = !enabled;
     dom.tlSpeedSeg.querySelectorAll(".mini-seg-btn").forEach((b) => { b.disabled = !enabled; });
+    if (dom.btnDistExpand) dom.btnDistExpand.disabled = !enabled;
+    if (dom.tlOutcomesCol) dom.tlOutcomesCol.classList.toggle("is-disabled", !enabled);
     if (!enabled) {
       state.playing = false;
       updatePlayBtn();
       dom.tlTime.textContent = "00:00.0 / 00:00.0";
       dom.tlActiveSeg.textContent = "--";
       dom.tlPoseReadout.textContent = "[+0.0, +0.0, +0.0] mm";
+      drawMiniDistPlots();
     }
   }
 
@@ -3031,6 +3125,484 @@
     ctx.fill();
   }
 
+  // ==================== Built Delay Outcome Distributions (Gaussian / KDE) ====================
+
+  const DELAY_MODE_SHORT = {
+    none: "None",
+    fixed: "Fixed",
+    random_uniform: "Uniform",
+    random_exponential: "Exponential",
+    random_normal: "Trunc. Normal",
+  };
+
+  function arrayStats(vals) {
+    if (!vals || vals.length === 0) return null;
+    const sorted = vals.slice().sort((a, b) => a - b);
+    const n = sorted.length;
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += sorted[i];
+    const mean = sum / n;
+    let sq = 0;
+    for (let i = 0; i < n; i++) {
+      const d = sorted[i] - mean;
+      sq += d * d;
+    }
+    const sd = n > 1 ? Math.sqrt(sq / (n - 1)) : 0;
+    const median = n % 2 === 1 ? sorted[(n - 1) >> 1] : 0.5 * (sorted[(n >> 1) - 1] + sorted[n >> 1]);
+    return { n, min: sorted[0], max: sorted[n - 1], mean, sd, median };
+  }
+
+  function extractBuiltDelayStats(spec) {
+    if (!spec || !Array.isArray(spec.trials) || spec.trials.length === 0) return null;
+    const globalCues = spec.cues && typeof spec.cues === "object" && spec.cues.enabled !== false ? spec.cues : null;
+    const cfgBlocks = (state.config && Array.isArray(state.config.blocks)) ? state.config.blocks : [];
+
+    const byKey = new Map();
+    const groups = [];
+
+    for (let i = 0; i < spec.trials.length; i++) {
+      const t = spec.trials[i];
+      if (!t || t.trial_kind === "quiet_stance") continue;
+      const bName = String(t.block || "Block 1").trim();
+      let grp = byKey.get(bName);
+      if (!grp) {
+        const bIdx = groups.length;
+        const cfgBlk = cfgBlocks.find((b) => String(b.name || "").trim() === bName) || cfgBlocks[bIdx] || null;
+        grp = {
+          idx: bIdx,
+          name: bName,
+          color: BLOCK_PALETTE[bIdx % BLOCK_PALETTE.length],
+          delayMode: cfgBlk ? (cfgBlk.delay_mode || "fixed") : "",
+          beeps: null,
+          gapS: null,
+          postDelays: [],
+          ratios: [],
+        };
+        byKey.set(bName, grp);
+        groups.push(grp);
+      }
+
+      const beeps = t.beeps != null
+        ? Math.max(0, Math.round(Number(t.beeps) || 0))
+        : (globalCues ? Math.max(0, Math.round(Number(globalCues.beeps) || 0)) : 0);
+      const gapS = t.beep_gap_s != null
+        ? Math.max(0, Number(t.beep_gap_s) || 0)
+        : (globalCues ? Math.max(0, Number(globalCues.interval_s != null ? globalCues.interval_s : 0.5)) : 0.5);
+
+      const beepSpanS = beeps >= 2 ? (beeps - 1) * gapS : 0;
+      const postDelay = t.post_beep_delay_s != null
+        ? Math.max(0, Number(t.post_beep_delay_s) || 0)
+        : Math.max(0, (Number(t.random_s) || 0) - beepSpanS);
+
+      if (grp.beeps == null) grp.beeps = beeps;
+      if (grp.gapS == null) grp.gapS = gapS;
+      grp.postDelays.push(postDelay);
+      if (beeps >= 2 && gapS > 1e-6) {
+        grp.ratios.push(postDelay / gapS);
+      }
+    }
+
+    const allDelays = [];
+    const allRatios = [];
+    const randDelays = [];
+    const randRatios = [];
+    const uniqueGaps = new Set();
+
+    for (const g of groups) {
+      g.delayStats = arrayStats(g.postDelays);
+      g.ratioStats = arrayStats(g.ratios);
+      g.isRandom = Boolean(g.delayStats && (g.delayStats.max - g.delayStats.min) > 1e-4);
+      if (!g.delayMode) g.delayMode = g.isRandom ? "random_uniform" : "fixed";
+      if (g.beeps >= 2 && g.gapS > 1e-6) uniqueGaps.add(Number(g.gapS.toFixed(4)));
+      for (const v of g.postDelays) {
+        allDelays.push(v);
+        if (g.isRandom) randDelays.push(v);
+      }
+      for (const r of g.ratios) {
+        allRatios.push(r);
+        if (g.isRandom) randRatios.push(r);
+      }
+    }
+
+    return {
+      groups,
+      allDelayStats: arrayStats(allDelays),
+      allRatioStats: arrayStats(allRatios),
+      randDelayStats: arrayStats(randDelays),
+      randRatioStats: arrayStats(randRatios),
+      commonGapS: uniqueGaps.size === 1 ? Array.from(uniqueGaps)[0] : null,
+    };
+  }
+
+  function hexToRgba(hex, alpha) {
+    const h = String(hex || "#38bdf8").replace("#", "");
+    if (h.length !== 6) return "rgba(56, 189, 248, " + alpha + ")";
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    return "rgba(" + r + ", " + g + ", " + b + ", " + alpha + ")";
+  }
+
+  function drawDelayDistributionPlot(surface, seriesList, opts) {
+    if (!surface) return;
+    const ctx = surface.begin("#0b121c");
+    const w = surface.w;
+    const h = surface.h;
+    if (w < 24 || h < 18) return;
+
+    const compact = Boolean(opts && opts.compact);
+    const unit = (opts && opts.unit) || "s";
+    const refVal = opts && isFiniteNum(opts.refVal) ? opts.refVal : null;
+    const refLabel = (opts && opts.refLabel) || "";
+    const emptyMsg = (opts && opts.emptyMsg) || "Build to plot";
+
+    const validSeries = (seriesList || []).filter((s) => s && Array.isArray(s.values) && s.values.length > 0);
+    if (validSeries.length === 0) {
+      ctx.font = (compact ? "9.5px " : "11px ") + FONT_SANS;
+      ctx.fillStyle = "#64748b";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(emptyMsg, w * 0.5, h * 0.5);
+      return;
+    }
+
+    // Determine x-range across all series
+    let rawMin = Infinity;
+    let rawMax = -Infinity;
+    for (const s of validSeries) {
+      for (let i = 0; i < s.values.length; i++) {
+        const v = s.values[i];
+        if (v < rawMin) rawMin = v;
+        if (v > rawMax) rawMax = v;
+      }
+    }
+    if (refVal != null && refVal >= 0 && refVal <= Math.max(rawMax * 1.5, rawMax + 1.0)) {
+      rawMin = Math.min(rawMin, refVal);
+      rawMax = Math.max(rawMax, refVal);
+    }
+
+    const baseSpan = Math.max(rawMax - rawMin, Math.max(0.4, rawMax * 0.25));
+    const xMin = Math.max(0, rawMin - baseSpan * 0.14);
+    const xMax = rawMax + baseSpan * 0.16;
+    const xSpan = Math.max(1e-3, xMax - xMin);
+
+    const padL = compact ? 6 : 36;
+    const padR = compact ? 6 : 12;
+    const padT = compact ? 4 : 12;
+    const padB = compact ? 13 : 22;
+    const plotW = Math.max(10, w - padL - padR);
+    const plotH = Math.max(10, h - padT - padB);
+    const px = (x) => padL + ((x - xMin) / xSpan) * plotW;
+    const py = (normY) => padT + plotH * (1 - clamp(normY, 0, 1.05));
+
+    // Subtle gridlines
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.12)";
+    ctx.lineWidth = 1;
+    const xStep = niceStep(xSpan, compact ? 4 : 7);
+    const xStart = Math.ceil(xMin / xStep) * xStep;
+    ctx.font = (compact ? "8.5px " : "9.5px ") + FONT_MONO;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+
+    for (let xv = xStart; xv <= xMax + 1e-6; xv += xStep) {
+      const xx = px(xv);
+      if (xx < padL + 2 || xx > padL + plotW - 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(xx, padT);
+      ctx.lineTo(xx, padT + plotH);
+      ctx.stroke();
+      ctx.fillStyle = "#64748b";
+      const lbl = fmtTick(xv, xStep) + (compact ? "" : unit);
+      ctx.fillText(lbl, xx, padT + plotH + 2);
+    }
+
+    // Baseline
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+    ctx.beginPath();
+    ctx.moveTo(padL, padT + plotH);
+    ctx.lineTo(padL + plotW, padT + plotH);
+    ctx.stroke();
+
+    if (!compact) {
+      ctx.save();
+      ctx.fillStyle = "#64748b";
+      ctx.font = "9px " + FONT_SANS;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.fillText("Density", padL - 5, padT + 6);
+      ctx.restore();
+    }
+
+    // Reference vertical dashed line (e.g., 1.0x beat or gap)
+    if (refVal != null && refVal >= xMin && refVal <= xMax) {
+      const rx = px(refVal);
+      ctx.save();
+      ctx.strokeStyle = "rgba(245, 158, 11, 0.72)";
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(rx, padT);
+      ctx.lineTo(rx, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (refLabel) {
+        ctx.font = (compact ? "8px " : "9px ") + FONT_MONO;
+        ctx.fillStyle = "#fbbf24";
+        const alignRight = rx > padL + plotW * 0.72;
+        ctx.textAlign = alignRight ? "right" : "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(refLabel, alignRight ? rx - 3 : rx + 3, padT + 1);
+      }
+      ctx.restore();
+    }
+
+    // Plot each series: subtle histogram bars + smooth Gaussian KDE curve + rug marks
+    const N = compact ? 76 : 140;
+    const invSqrt2Pi = 1.0 / Math.sqrt(2.0 * Math.PI);
+
+    for (const s of validSeries) {
+      const vals = s.values;
+      const n = vals.length;
+      const st = arrayStats(vals);
+      const isFixed = !st || (st.max - st.min) < 1e-5;
+      const col = s.color || "#38bdf8";
+
+      // 1. Histogram bars (for random series, or narrow bar for fixed)
+      if (!isFixed) {
+        const nBins = compact ? 12 : 20;
+        const counts = new Array(nBins).fill(0);
+        for (let i = 0; i < n; i++) {
+          const b = Math.min(nBins - 1, Math.max(0, Math.floor(((vals[i] - xMin) / xSpan) * nBins)));
+          counts[b]++;
+        }
+        const maxC = Math.max(1, ...counts);
+        const bwPx = plotW / nBins;
+        ctx.fillStyle = hexToRgba(col, compact ? 0.14 : 0.16);
+        for (let b = 0; b < nBins; b++) {
+          if (counts[b] <= 0) continue;
+          const bh = (counts[b] / maxC) * plotH * 0.72;
+          ctx.fillRect(padL + b * bwPx + 0.5, padT + plotH - bh, Math.max(1, bwPx - 1), bh);
+        }
+      }
+
+      // 2. Smooth Gaussian KDE curve (peak-normalized per series so fixed spikes and broad curves coexist clearly)
+      const bw = isFixed
+        ? Math.max(xSpan * (compact ? 0.028 : 0.018), 0.02)
+        : Math.max(xSpan * 0.045, 1.06 * Math.max(st.sd, 1e-4) * Math.pow(n, -0.2));
+
+      const ys = new Array(N);
+      let yPeak = 1e-12;
+      for (let k = 0; k < N; k++) {
+        const x = xMin + (k / (N - 1)) * xSpan;
+        let acc = 0;
+        for (let i = 0; i < n; i++) {
+          const z = (x - vals[i]) / bw;
+          if (z > -4.5 && z < 4.5) acc += Math.exp(-0.5 * z * z);
+        }
+        const dens = (acc * invSqrt2Pi) / (n * bw);
+        ys[k] = dens;
+        if (dens > yPeak) yPeak = dens;
+      }
+
+      const peakScale = isFixed ? 0.90 : 0.86;
+      ctx.beginPath();
+      for (let k = 0; k < N; k++) {
+        const xx = padL + (k / (N - 1)) * plotW;
+        const yy = py((ys[k] / yPeak) * peakScale);
+        if (k === 0) ctx.moveTo(xx, yy);
+        else ctx.lineTo(xx, yy);
+      }
+
+      // Filled area under curve
+      ctx.save();
+      ctx.lineTo(padL + plotW, padT + plotH);
+      ctx.lineTo(padL, padT + plotH);
+      ctx.closePath();
+      ctx.fillStyle = hexToRgba(col, compact ? 0.16 : 0.13);
+      ctx.fill();
+      ctx.restore();
+
+      // Stroke KDE curve
+      ctx.beginPath();
+      for (let k = 0; k < N; k++) {
+        const xx = padL + (k / (N - 1)) * plotW;
+        const yy = py((ys[k] / yPeak) * peakScale);
+        if (k === 0) ctx.moveTo(xx, yy);
+        else ctx.lineTo(xx, yy);
+      }
+      ctx.strokeStyle = col;
+      ctx.lineWidth = compact ? 1.5 : 2.0;
+      ctx.stroke();
+
+      // 3. Realized sample rug ticks along baseline
+      ctx.strokeStyle = hexToRgba(col, 0.72);
+      ctx.lineWidth = 1;
+      const rugH = compact ? 3 : 5;
+      for (let i = 0; i < n; i++) {
+        const rx = px(vals[i]);
+        ctx.beginPath();
+        ctx.moveTo(rx, padT + plotH);
+        ctx.lineTo(rx, padT + plotH - rugH);
+        ctx.stroke();
+      }
+    }
+
+    // Legend in expanded modal
+    if (!compact && validSeries.length > 0) {
+      ctx.save();
+      ctx.font = "10px " + FONT_SANS;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      let ly = padT + 9;
+      for (let i = 0; i < Math.min(validSeries.length, 6); i++) {
+        const s = validSeries[i];
+        const lbl = s.name + " (n=" + s.values.length + ")";
+        const tw = ctx.measureText(lbl).width;
+        const rx = padL + plotW - 4;
+        ctx.fillStyle = "rgba(11, 18, 28, 0.78)";
+        ctx.fillRect(rx - tw - 16, ly - 6, tw + 18, 12);
+        ctx.fillStyle = s.color || "#38bdf8";
+        ctx.fillRect(rx - tw - 12, ly - 3, 7, 6);
+        ctx.fillStyle = "#e2e8f0";
+        ctx.fillText(lbl, rx - 1, ly);
+        ly += 14;
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawMiniDistPlots() {
+    const stats = extractBuiltDelayStats(state.builtSpec);
+    if (!stats || !state.builtTimeline) {
+      if (dom.distDelayStat) dom.distDelayStat.textContent = "--";
+      if (dom.distRatioStat) dom.distRatioStat.textContent = "--";
+      drawDelayDistributionPlot(distDelaySurface, [], { compact: true, emptyMsg: "Build to view" });
+      drawDelayDistributionPlot(distRatioSurface, [], { compact: true, emptyMsg: "Build to view" });
+      return;
+    }
+
+    const delaySeries = stats.groups.map((g) => ({ name: g.name, color: g.color, values: g.postDelays }));
+    const ratioSeries = stats.groups
+      .filter((g) => g.ratios.length > 0)
+      .map((g) => ({ name: g.name, color: g.color, values: g.ratios }));
+
+    const dSt = stats.randDelayStats || stats.allDelayStats;
+    const rSt = stats.randRatioStats || stats.allRatioStats;
+
+    if (dom.distDelayStat) {
+      dom.distDelayStat.textContent = dSt
+        ? (dSt.max - dSt.min > 1e-4
+          ? (dSt.min.toFixed(1) + "–" + dSt.max.toFixed(1) + "s (μ " + dSt.mean.toFixed(2) + ")")
+          : ("fixed " + dSt.mean.toFixed(2) + "s"))
+        : "--";
+    }
+    if (dom.distRatioStat) {
+      dom.distRatioStat.textContent = rSt
+        ? (rSt.max - rSt.min > 1e-4
+          ? (rSt.min.toFixed(1) + "–" + rSt.max.toFixed(1) + "× (μ " + rSt.mean.toFixed(1) + "×)")
+          : ("fixed " + rSt.mean.toFixed(1) + "×"))
+        : "n/a (<2 beeps)";
+    }
+
+    drawDelayDistributionPlot(distDelaySurface, delaySeries, {
+      compact: true,
+      unit: "s",
+      refVal: stats.commonGapS,
+      refLabel: stats.commonGapS != null ? "gap" : "",
+      emptyMsg: "No delays",
+    });
+    drawDelayDistributionPlot(distRatioSurface, ratioSeries, {
+      compact: true,
+      unit: "×",
+      refVal: ratioSeries.length > 0 ? 1.0 : null,
+      refLabel: "1×",
+      emptyMsg: "Requires ≥2 beeps",
+    });
+  }
+
+  function drawExpandedDistPlots() {
+    const stats = extractBuiltDelayStats(state.builtSpec);
+    if (!stats) return;
+
+    const delaySeries = stats.groups.map((g) => ({ name: g.name, color: g.color, values: g.postDelays }));
+    const ratioSeries = stats.groups
+      .filter((g) => g.ratios.length > 0)
+      .map((g) => ({ name: g.name, color: g.color, values: g.ratios }));
+
+    if (dom.distLgDelayMeta) {
+      const st = stats.allDelayStats;
+      dom.distLgDelayMeta.textContent = st
+        ? ("n=" + st.n + " · range " + st.min.toFixed(2) + "–" + st.max.toFixed(2) + " s · median " + st.median.toFixed(2) + " s")
+        : "--";
+    }
+    if (dom.distLgRatioMeta) {
+      const st = stats.allRatioStats;
+      dom.distLgRatioMeta.textContent = st
+        ? ("n=" + st.n + " · range " + st.min.toFixed(2) + "–" + st.max.toFixed(2) + "× · median " + st.median.toFixed(2) + "×")
+        : "No multi-beep blocks";
+    }
+
+    drawDelayDistributionPlot(distLgDelaySurface, delaySeries, {
+      compact: false,
+      unit: "s",
+      refVal: stats.commonGapS,
+      refLabel: stats.commonGapS != null ? ("gap " + stats.commonGapS.toFixed(2) + "s") : "",
+      emptyMsg: "No perturbation trials built",
+    });
+    drawDelayDistributionPlot(distLgRatioSurface, ratioSeries, {
+      compact: false,
+      unit: "×",
+      refVal: ratioSeries.length > 0 ? 1.0 : null,
+      refLabel: "1.0× beat",
+      emptyMsg: "Requires ≥2 warning beeps with Gap > 0 s",
+    });
+
+    if (dom.distTableBody) {
+      dom.distTableBody.innerHTML = "";
+      for (const g of stats.groups) {
+        const dSt = g.delayStats;
+        const rSt = g.ratioStats;
+        const tr = document.createElement("tr");
+        const modeTxt = DELAY_MODE_SHORT[g.delayMode] || g.delayMode || (g.isRandom ? "Random" : "Fixed");
+        const beepsTxt = g.beeps > 0 ? (g.beeps + "b / " + (g.gapS || 0).toFixed(2) + "s") : "0 (Off)";
+        const rangeTxt = dSt
+          ? (dSt.max - dSt.min > 1e-4 ? (dSt.min.toFixed(2) + " – " + dSt.max.toFixed(2)) : dSt.mean.toFixed(2))
+          : "--";
+        const meanSdTxt = dSt ? (dSt.mean.toFixed(2) + " ± " + dSt.sd.toFixed(2)) : "--";
+        const medTxt = dSt ? dSt.median.toFixed(2) : "--";
+        const ratioTxt = rSt
+          ? (rSt.max - rSt.min > 1e-4
+            ? (rSt.min.toFixed(2) + "–" + rSt.max.toFixed(2) + "× (μ " + rSt.mean.toFixed(2) + "×)")
+            : (rSt.mean.toFixed(2) + "×"))
+          : "—";
+
+        tr.innerHTML =
+          "<td><span class='item-dot' style='display:inline-block;margin-right:6px;background:" + g.color + "'></span><span class='blk-name-cell'></span></td>" +
+          "<td>" + g.postDelays.length + "</td>" +
+          "<td>" + beepsTxt + "</td>" +
+          "<td>" + modeTxt + "</td>" +
+          "<td>" + rangeTxt + "</td>" +
+          "<td>" + meanSdTxt + "</td>" +
+          "<td>" + medTxt + "</td>" +
+          "<td>" + ratioTxt + "</td>";
+        tr.querySelector(".blk-name-cell").textContent = g.name;
+        dom.distTableBody.appendChild(tr);
+      }
+    }
+  }
+
+  function openDistModal() {
+    if (!state.builtSpec || !dom.distModal) return;
+    dom.distModal.classList.remove("hidden");
+    distLgDelaySurface.syncSize(true);
+    distLgRatioSurface.syncSize(true);
+    drawExpandedDistPlots();
+  }
+
+  function closeDistModal() {
+    if (dom.distModal) dom.distModal.classList.add("hidden");
+  }
+
   // ==================== Summary Metrics & Inspect Modal ====================
 
   function updateMetricsCard() {
@@ -3134,13 +3706,19 @@
         if (t.voice_cue) cuesParts.push(t.voice_cue);
         if (t.grade_feedback) cuesParts.push("grade");
 
+        const postDelay = t.post_beep_delay_s != null ? Number(t.post_beep_delay_s) : (Number(t.random_s) || 0);
+        const totWait = Number(t.random_s) || 0;
+        const delayTip = Math.abs(totWait - postDelay) > 1e-4
+          ? ("Post-beep delay: " + postDelay.toFixed(2) + " s (total pre-move wait incl. beeps: " + totWait.toFixed(2) + " s)")
+          : ("Post-beep delay: " + postDelay.toFixed(2) + " s");
+
         tr.innerHTML =
           "<td>" + (idx + 1) + "</td>" +
           "<td></td><td></td>" +
           "<td>" + (t.axis || "") + "</td>" +
           "<td>" + fmtSigned(Number(t.distance_mm) || 0, 1) + "</td>" +
           "<td>" + (spd != null ? Math.round(Number(spd)) : "--") + "</td>" +
-          "<td>" + (Number(t.random_s) || 0).toFixed(2) + "</td>" +
+          "<td title='" + delayTip + "'>" + postDelay.toFixed(2) + "</td>" +
           "<td>" + rmode + "</td>" +
           "<td>" + startTxt + "</td>" +
           "<td>" + (Number(t.min_pre_s) || 0).toFixed(1) + "s</td>" +
@@ -3481,6 +4059,10 @@
       setTimelineEnabled(false);
     }
     updateMetricsCard();
+    drawMiniDistPlots();
+    if (dom.distModal && !dom.distModal.classList.contains("hidden")) {
+      drawExpandedDistPlots();
+    }
   }
 
   async function buildExperiment() {
@@ -3671,6 +4253,8 @@
         state.config.cues = null;
       }
       dom.cuesFieldsBox.classList.toggle("hidden", !dom.chkCuesEnabled.checked);
+      const b = state.config.blocks[state.selectedBlkIdx];
+      if (b) updateBlockRhythmHint(b);
       markEdited();
       persistBuilderState();
     };
@@ -4006,6 +4590,7 @@
       const b = curBlk(); if (!b) return;
       b.delay_mode = dom.selBlkDelayMode.value;
       updateDelayModeFieldsVisibility(b.delay_mode);
+      updateBlockRhythmHint(b);
       renderBlocksList();
       markEdited();
     });
@@ -4013,6 +4598,7 @@
     dom.inpBlkDelayS.addEventListener("input", () => {
       const b = curBlk(); if (!b) return;
       b.delay_s = Math.max(0, Number(dom.inpBlkDelayS.value) || 0);
+      updateBlockRhythmHint(b);
       renderBlocksList();
       markEdited();
     });
@@ -4021,6 +4607,7 @@
       const b = curBlk(); if (!b) return;
       b.delay_min_s = Math.max(0, Number(dom.inpBlkUMin.value) || 0);
       b.delay_max_s = Math.max(b.delay_min_s, Number(dom.inpBlkUMax.value) || 0);
+      updateBlockRhythmHint(b);
       renderBlocksList();
       markEdited();
     };
@@ -4039,6 +4626,7 @@
       b.delay_lambda = Number(lam.toFixed(6));
       b.delay_median_s = Number(med.toFixed(4));
       if (document.activeElement !== dom.inpBlkEMed) dom.inpBlkEMed.value = med.toFixed(2);
+      updateBlockRhythmHint(b);
       renderBlocksList();
       markEdited();
     };
@@ -4057,6 +4645,7 @@
         b.delay_lambda = Number(lam.toFixed(6));
         b.delay_median_s = Number(med.toFixed(4));
         dom.inpBlkELam.value = lam.toFixed(4);
+        updateBlockRhythmHint(b);
         renderBlocksList();
         markEdited();
       }
@@ -4069,6 +4658,7 @@
       b.delay_max_s = Math.max(b.delay_min_s + 0.05, Number(dom.inpBlkNMax.value) || 4.0);
       b.delay_mean_s = Number(dom.inpBlkNMean.value) || 2.0;
       b.delay_sd_s = Math.max(0.05, Number(dom.inpBlkNSd.value) || 0.75);
+      updateBlockRhythmHint(b);
       renderBlocksList();
       markEdited();
     };
@@ -4081,11 +4671,13 @@
     dom.selBlkBeeps.addEventListener("change", () => {
       const b = curBlk(); if (!b) return;
       b.beeps = dom.selBlkBeeps.value === "" ? undefined : Number(dom.selBlkBeeps.value);
+      updateBlockRhythmHint(b);
       markEdited();
     });
     dom.inpBlkBeepGap.addEventListener("input", () => {
       const b = curBlk(); if (!b) return;
       b.beep_gap_s = Math.max(0, Number(dom.inpBlkBeepGap.value) || 0);
+      updateBlockRhythmHint(b);
       markEdited();
     });
     dom.selBlkVoice.addEventListener("change", () => {
@@ -4329,6 +4921,17 @@
       dom.tlHoverTip.classList.add("hidden");
     });
 
+    // Built Delay Outcomes Modal bindings
+    if (dom.btnDistExpand) dom.btnDistExpand.addEventListener("click", openDistModal);
+    if (dom.cardDistDelay) dom.cardDistDelay.addEventListener("click", openDistModal);
+    if (dom.cardDistRatio) dom.cardDistRatio.addEventListener("click", openDistModal);
+    if (dom.btnDistModalClose) dom.btnDistModalClose.addEventListener("click", closeDistModal);
+    if (dom.distModal) {
+      dom.distModal.addEventListener("click", (ev) => {
+        if (ev.target === dom.distModal) closeDistModal();
+      });
+    }
+
     // Inspect Modal bindings
     dom.btnModalClose.addEventListener("click", () => dom.inspectModal.classList.add("hidden"));
     dom.inspectModal.addEventListener("click", (ev) => {
@@ -4364,6 +4967,7 @@
 
       if (ev.key === "Escape") {
         dom.inspectModal.classList.add("hidden");
+        closeDistModal();
         dom.litPopover.classList.add("hidden");
         return;
       }
@@ -4426,6 +5030,7 @@
 
   bindEvents();
   drawTimelineCanvas();
+  drawMiniDistPlots();
   scheduleKinRedraw();
   initFromBackend();
   scheduleFrame();

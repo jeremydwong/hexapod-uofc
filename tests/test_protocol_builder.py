@@ -102,14 +102,19 @@ class TestProtocolAndBuilder(unittest.TestCase):
             self.assertEqual(name, cfg["name"])
             self.assertEqual(len(trials), sum(len(s["trials"]) for _, s in per_block))
 
-            # Check PT blocks have fixed 0.5 s delay and UT blocks vary in [0.5, 4.0] s
-            pt_delays = [t["random_s"] for t in loaded_spec["trials"] if "PT" in t.get("block", "")]
-            ut_delays = [t["random_s"] for t in loaded_spec["trials"] if "UT" in t.get("block", "")]
-            self.assertGreater(len(pt_delays), 0)
-            self.assertGreater(len(ut_delays), 0)
-            self.assertTrue(all(abs(d - 0.5) < 1e-9 for d in pt_delays))
-            self.assertTrue(all(0.5 <= d <= 4.0 for d in ut_delays))
-            self.assertGreater(np.std(ut_delays), 0.2)
+            # Check PT blocks have fixed 0.5 s post-beep delay (1.0 s total with 2 beeps @ 0.5 s gap)
+            # and UT blocks vary in [0.5, 4.0] s post-beep ([1.0, 4.5] s total)
+            pt_post = [t["post_beep_delay_s"] for t in loaded_spec["trials"] if "PT" in t.get("block", "")]
+            ut_post = [t["post_beep_delay_s"] for t in loaded_spec["trials"] if "UT" in t.get("block", "")]
+            pt_total = [t["random_s"] for t in loaded_spec["trials"] if "PT" in t.get("block", "")]
+            ut_total = [t["random_s"] for t in loaded_spec["trials"] if "UT" in t.get("block", "")]
+            self.assertGreater(len(pt_post), 0)
+            self.assertGreater(len(ut_post), 0)
+            self.assertTrue(all(abs(d - 0.5) < 1e-9 for d in pt_post))
+            self.assertTrue(all(abs(d - 1.0) < 1e-9 for d in pt_total))
+            self.assertTrue(all(0.5 <= d <= 4.0 for d in ut_post))
+            self.assertTrue(all(1.0 <= d <= 4.5 for d in ut_total))
+            self.assertGreater(np.std(ut_post), 0.2)
 
             # Every per-block JSON saves and validates cleanly
             for slug, bspec in per_block:
@@ -498,11 +503,40 @@ class TestProtocolAndBuilder(unittest.TestCase):
         )
         self.assertTrue(all(t.get("beeps") == 2 and t.get("beep_gap_s") == 0.5 for t in spec_2x2["trials"]))
 
-        # Invalid beeps / negative beep_gap_s raise ValueError
+        # 3-beep and 4-beep blocks add (N - 1) * beep_gap_s to random_s while preserving post_beep_delay_s
+        spec_multi = protocol.build_protocol_spec(
+            "multi_beep_study", "", protocol.DEFAULT_DEFAULTS, tts,
+            [
+                {
+                    "name": "ThreeBeepFixed", "order_mode": "predictable_blocked",
+                    "delay_mode": "fixed", "delay_s": 0.5, "beeps": 3, "beep_gap_s": 0.5,
+                    "counts": {"ant": 2},
+                },
+                {
+                    "name": "FourBeepRandom", "order_mode": "unpredictable_random",
+                    "delay_mode": "random_uniform", "delay_min_s": 0.6, "delay_max_s": 2.0,
+                    "beeps": 4, "beep_gap_s": 0.5, "counts": {"ant": 4},
+                },
+            ],
+            seed=7,
+        )
+        t3 = spec_multi["trials"][:2]
+        t4 = spec_multi["trials"][2:]
+        self.assertTrue(all(t["beeps"] == 3 and abs(t["post_beep_delay_s"] - 0.5) < 1e-9 and abs(t["random_s"] - 1.5) < 1e-9 for t in t3))
+        self.assertTrue(all(t["beeps"] == 4 and 0.6 <= t["post_beep_delay_s"] <= 2.0 and abs(t["random_s"] - (1.5 + t["post_beep_delay_s"])) < 1e-3 for t in t4))
+        # Stripped JSON inference must recover post_beep_delay_s without double-adding beep_span_s!
+        cfg_multi_inf = protocol.infer_builder_config({k: v for k, v in spec_multi.items() if k != "builder"})
+        self.assertEqual(cfg_multi_inf["blocks"][0]["beeps"], 3)
+        self.assertAlmostEqual(cfg_multi_inf["blocks"][0]["delay_s"], 0.5, places=3)
+        self.assertEqual(cfg_multi_inf["blocks"][1]["beeps"], 4)
+        self.assertGreaterEqual(cfg_multi_inf["blocks"][1]["delay_min_s"], 0.6)
+        self.assertLessEqual(cfg_multi_inf["blocks"][1]["delay_max_s"], 2.0)
+
+        # Invalid beeps (> 4) / negative beep_gap_s raise ValueError
         with self.assertRaises(ValueError):
             protocol.build_protocol_spec(
                 "bad_beeps", "", protocol.DEFAULT_DEFAULTS, tts,
-                [{"name": "B", "order_mode": "predictable_blocked", "delay_mode": "none", "beeps": 3, "counts": {"ant": 1}}],
+                [{"name": "B", "order_mode": "predictable_blocked", "delay_mode": "none", "beeps": 5, "counts": {"ant": 1}}],
             )
         with self.assertRaises(ValueError):
             protocol.build_protocol_spec(

@@ -172,11 +172,13 @@
               </div>
               <div id="cues-fields-box" class="form-grid-3 hidden">
                 <label class="field">
-                  <span class="field-lbl">Beeps (0–2)</span>
+                  <span class="field-lbl">Beeps (0–4)</span>
                   <select id="sel-cues-beeps" class="ctrl-select">
                     <option value="0">0 (None)</option>
                     <option value="1">1 Beep</option>
                     <option value="2" selected>2 Beeps</option>
+                    <option value="3">3 Beeps</option>
+                    <option value="4">4 Beeps</option>
                   </select>
                 </label>
                 <label class="field">
@@ -376,8 +378,8 @@
               <!-- Delay Mode (shows ONLY active mode's fields!) -->
               <div class="sub-card">
                 <div class="form-row">
-                  <label class="field flex-1">
-                    <span class="field-lbl">Pre-Perturbation Delay Mode</span>
+                  <label class="field flex-1" title="Delay measured AFTER the final warning beep until perturbation onset">
+                    <span class="field-lbl">Post-Beep Delay Mode (after final beep)</span>
                     <select id="sel-blk-delay-mode" class="ctrl-select">
                       <option value="none">None (0 s)</option>
                       <option value="fixed">Fixed Delay</option>
@@ -459,16 +461,18 @@
               <div class="sub-card">
                 <div class="sub-hdr">Audio Cues &amp; Feedback</div>
                 <div class="form-grid-3">
-                  <label class="field">
-                    <span class="field-lbl">Beeps</span>
+                  <label class="field" title="Number of evenly-spaced warning beeps before the post-beep delay (final beep is higher pitched)">
+                    <span class="field-lbl">Beeps (0–4)</span>
                     <select id="sel-blk-beeps" class="ctrl-select">
                       <option value="">Default</option>
                       <option value="0">0 (Off)</option>
                       <option value="1">1 Beep</option>
                       <option value="2">2 Beeps</option>
+                      <option value="3">3 Beeps</option>
+                      <option value="4">4 Beeps</option>
                     </select>
                   </label>
-                  <label class="field">
+                  <label class="field" title="Even spacing between consecutive warning beeps (s)">
                     <span class="field-lbl">Gap (s)</span>
                     <input id="inp-blk-beep-gap" class="ctrl-input mono" type="number" step="0.1" min="0" max="10" value="0.5">
                   </label>
@@ -481,6 +485,7 @@
                     </select>
                   </label>
                 </div>
+                <div id="blk-rhythm-hint" class="hint-strip mono"></div>
                 <div id="row-blk-voice-custom" class="form-row hidden">
                   <label class="field flex-1">
                     <span class="field-lbl">Custom Spoken Phrase</span>
@@ -702,41 +707,114 @@
     </section>
   </main>
 
-  <!-- ==================== Full-Width Bottom Scrubber & Timeline Bar (~104px) ==================== -->
+  <!-- ==================== Full-Width Bottom Scrubber + Built Delay Outcomes (~112px) ==================== -->
   <footer id="timeline-bar" class="timeline-bar disabled">
-    <div class="tl-controls">
-      <div class="tl-left">
-        <button id="btn-tl-play" class="btn-tl btn-tl-play" type="button" disabled title="Play / Pause 3D timeline preview (Space)">▶ Play</button>
-        <button id="btn-tl-prev" class="btn-tl" type="button" disabled title="Jump to previous trial">⏮ Prev</button>
-        <button id="btn-tl-next" class="btn-tl" type="button" disabled title="Jump to next trial">⏭ Next</button>
+    <div class="tl-main-col">
+      <div class="tl-controls">
+        <div class="tl-left">
+          <button id="btn-tl-play" class="btn-tl btn-tl-play" type="button" disabled title="Play / Pause 3D timeline preview (Space)">▶ Play</button>
+          <button id="btn-tl-prev" class="btn-tl" type="button" disabled title="Jump to previous trial">⏮ Prev</button>
+          <button id="btn-tl-next" class="btn-tl" type="button" disabled title="Jump to next trial">⏭ Next</button>
 
-        <div class="mini-seg tl-speed-seg" id="tl-speed-seg" title="Playback speed">
-          <button type="button" class="mini-seg-btn active" data-speed="1" disabled>1×</button>
-          <button type="button" class="mini-seg-btn" data-speed="3" disabled>3×</button>
-          <button type="button" class="mini-seg-btn" data-speed="10" disabled>10×</button>
+          <div class="mini-seg tl-speed-seg" id="tl-speed-seg" title="Playback speed">
+            <button type="button" class="mini-seg-btn active" data-speed="1" disabled>1×</button>
+            <button type="button" class="mini-seg-btn" data-speed="3" disabled>3×</button>
+            <button type="button" class="mini-seg-btn" data-speed="10" disabled>10×</button>
+          </div>
+
+          <span id="tl-time" class="tl-time mono">00:00.0 / 00:00.0</span>
+          <span id="tl-stale-pill" class="pill-stale hidden">Out of date — click Build to rebuild</span>
         </div>
 
-        <span id="tl-time" class="tl-time mono">00:00.0 / 00:00.0</span>
-        <span id="tl-stale-pill" class="pill-stale hidden">Out of date — click Build to rebuild</span>
+        <div class="tl-right">
+          <span id="tl-active-seg" class="tl-seg-info">--</span>
+          <span id="tl-pose-readout" class="tl-pose mono">[+0.0, +0.0, +0.0] mm</span>
+        </div>
       </div>
 
-      <div class="tl-right">
-        <span id="tl-active-seg" class="tl-seg-info">--</span>
-        <span id="tl-pose-readout" class="tl-pose mono">[+0.0, +0.0, +0.0] mm</span>
+      <div class="tl-track-area">
+        <div class="tl-canvas-wrap" id="tl-canvas-wrap">
+          <canvas id="cv-timeline"></canvas>
+          <div id="tl-disabled-overlay" class="tl-disabled-overlay">
+            <span>Click <strong>▶ Build Experiment</strong> to generate timeline &amp; scrub 3D platform</span>
+          </div>
+          <div id="tl-hover-tip" class="tl-hover-tip hidden"></div>
+        </div>
+        <input id="tl-slider" class="tl-slider" type="range" min="0" max="10000" step="1" value="0" disabled aria-label="Experiment timeline scrubber">
       </div>
     </div>
 
-    <div class="tl-track-area">
-      <div class="tl-canvas-wrap" id="tl-canvas-wrap">
-        <canvas id="cv-timeline"></canvas>
-        <div id="tl-disabled-overlay" class="tl-disabled-overlay">
-          <span>Click <strong>▶ Build Experiment</strong> to generate timeline &amp; scrub 3D platform</span>
-        </div>
-        <div id="tl-hover-tip" class="tl-hover-tip hidden"></div>
+    <!-- Built Random Timing Outcomes (mini Gaussian/KDE plots beside scrub bar) -->
+    <div class="tl-outcomes-col" id="tl-outcomes-col" title="Realized post-beep delay distributions across built trials (click Expand for per-block view)">
+      <div class="tl-out-hdr">
+        <span class="tl-out-title">Built Delay Outcomes</span>
+        <button id="btn-dist-expand" class="btn-mini" type="button" disabled title="Open full per-block delay distribution view">⤢ Expand</button>
       </div>
-      <input id="tl-slider" class="tl-slider" type="range" min="0" max="10000" step="1" value="0" disabled aria-label="Experiment timeline scrubber">
+      <div class="tl-out-plots">
+        <div class="tl-mini-card" id="card-dist-delay" title="Click to expand per-block post-beep delay distributions">
+          <div class="tl-mini-hdr">
+            <span>After Last Beep (s)</span>
+            <span id="dist-delay-stat" class="mono-dim">--</span>
+          </div>
+          <div class="tl-mini-canvas-wrap"><canvas id="cv-dist-delay"></canvas></div>
+        </div>
+        <div class="tl-mini-card" id="card-dist-ratio" title="Click to expand delay / beep-gap ratio distributions (1.0× = on the metronome beat)">
+          <div class="tl-mini-hdr">
+            <span>Delay / Gap (×)</span>
+            <span id="dist-ratio-stat" class="mono-dim">--</span>
+          </div>
+          <div class="tl-mini-canvas-wrap"><canvas id="cv-dist-ratio"></canvas></div>
+        </div>
+      </div>
     </div>
   </footer>
+
+  <!-- ==================== Modal: Expanded Built Delay Distributions (Per-Block) ==================== -->
+  <div id="dist-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dist-modal-title">
+    <div class="modal-dialog dist-modal-dialog">
+      <div class="modal-hdr">
+        <span id="dist-modal-title" class="modal-title">Built Random Delay Distributions (Per Block)</span>
+        <div class="modal-hdr-actions">
+          <button id="btn-dist-modal-close" class="btn-mini" type="button">✕ Close</button>
+        </div>
+      </div>
+      <div class="modal-body dist-modal-body">
+        <div class="dist-modal-plots">
+          <div class="dist-lg-card">
+            <div class="kin-plot-hdr">
+              <span>Post-Final-Beep Delay (s) — Realized Histogram &amp; Smoothed Density</span>
+              <span id="dist-lg-delay-meta" class="mono-dim">--</span>
+            </div>
+            <div class="dist-lg-canvas-wrap"><canvas id="cv-dist-lg-delay"></canvas></div>
+          </div>
+          <div class="dist-lg-card">
+            <div class="kin-plot-hdr">
+              <span>Delay Relative to Inter-Beep Gap (× Gap; 1.0× = on the beat)</span>
+              <span id="dist-lg-ratio-meta" class="mono-dim">--</span>
+            </div>
+            <div class="dist-lg-canvas-wrap"><canvas id="cv-dist-lg-ratio"></canvas></div>
+          </div>
+        </div>
+        <div class="table-wrap dist-table-wrap">
+          <table class="trial-table">
+            <thead>
+              <tr>
+                <th>Block</th>
+                <th>Trials</th>
+                <th>Beeps / Gap</th>
+                <th>Mode</th>
+                <th>Post-Beep Min–Max (s)</th>
+                <th>Mean ± SD (s)</th>
+                <th>Median (s)</th>
+                <th>Ratio to Gap (×)</th>
+              </tr>
+            </thead>
+            <tbody id="dist-table-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- ==================== Modal: Inspect Trial Table / Raw JSON ==================== -->
   <div id="inspect-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="inspect-modal-title">
